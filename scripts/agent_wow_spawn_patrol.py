@@ -1,0 +1,504 @@
+"""Self-learning spawn-coordinate memory and dynamic TSP patrol planner.
+
+Starts in bounded rectangle exploration mode, records encountered/killed mob
+coordinates (clustered into distinct spawn spots), transitions to coordinate
+patrol mode once `min_patrol_spots` distinct spots are recorded, plans a short
+non-crossing patrol tour (Nearest-Neighbor + 2-opt), supports configurable
+spot/attack radii with en-route opportunistic combat, and automatically expands
+into unexplored sectors whenever all memorized spots are on respawn cooldown.
+"""
+import math
+
+
+def _dist2d(a, b):
+    return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
+
+
+def _tour_length(coords, order):
+    n = len(order)
+    if n < 2:
+        return 0.0
+    total = 0.0
+    for i in range(n):
+        total += _dist2d(coords[order[i]], coords[order[(i + 1) % n]])
+    return total
+
+
+def plan_tsp_tour(coords):
+    """Compute a short closed tour (list of indices into coords) via multi-start NN + 2-opt."""
+    n = len(coords)
+    if n <= 2:
+        return list(range(n))
+
+    best_order = None
+    best_len = math.inf
+    starts = range(n) if n <= 24 else range(0, n, max(1, n // 12))
+    for start in starts:
+        unvisited = set(range(n))
+        unvisited.remove(start)
+        order = [start]
+        cur = start
+        while unvisited:
+            nxt = min(unvisited, key=lambda j: (_dist2d(coords[cur], coords[j]), j))
+            order.append(nxt)
+            unvisited.remove(nxt)
+            cur = nxt
+        length = _tour_length(coords, order)
+        if length < best_len - 1e-9:
+            best_len = length
+            best_order = order
+
+    # 2-opt refinement on the closed cycle.
+    order = list(best_order)
+    improved = True
+    passes = 0
+    while improved and passes < 32:
+        improved = False
+        passes += 1
+        for i in range(n - 1):
+            a = order[i]
+            b = order[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                c = order[j]
+                d = order[(j + 1) % n]
+                before = _dist2d(coords[a], coords[b]) + _dist2d(coords[c], coords[d])
+                after = _dist2d(coords[a], coords[c]) + _dist2d(coords[b], coords[d])
+                if after + 1e-6 < before:
+                    order[i + 1 : j + 1] = reversed(order[i + 1 : j + 1])
+                    improved = True
+    return order
+
+
+def generate_frontier_grid(bounds, z_hint, ground_fn=None, *,
+                           spacing=40.0, margin_x=25.0, margin_y=25.0):
+    """Generate interior walkable exploration anchor points covering a rectangle."""
+    x0, x1, y0, y1 = [float(v) for v in bounds]
+    lx0, lx1 = x0 + margin_x, x1 - margin_x
+    ly0, ly1 = y0 + margin_y, y1 - margin_y
+    if lx0 > lx1:
+        lx0 = lx1 = (x0 + x1) / 2.0
+    if ly0 > ly1:
+        ly0 = ly1 = (y0 + y1) / 2.0
+
+    def axis_points(lo, hi, step):
+        span = hi - lo
+        if span <= 1.0:
+            return [round(lo, 2)]
+        count = max(2, int(round(span / step)) + 1)
+        return [round(lo + span * i / (count - 1), 2) for i in range(count)]
+
+    xs = axis_points(lx0, lx1, spacing)
+    ys = axis_points(ly0, ly1, spacing)
+    raw = []
+    # Serpentine order so exploration sweeps cleanly across the rectangle.
+    for row_idx, y in enumerate(reversed(ys)):
+        row_xs = xs if row_idx % 2 == 0 else list(reversed(xs))
+        for x in row_xs:
+            if ground_fn is not None:
+                pt = ground_fn(x, y, z_hint)
+                if pt is None:
+                    continue
+                if not (x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1):
+                    continue
+                raw.append([float(pt[0]), float(pt[1]), float(pt[2])])
+            else:
+                raw.append([float(x), float(y), float(z_hint)])
+    return raw
+
+
+class SpawnPatrolMemory:
+    """Tracks discovered mob coordinates and drives explore -> patrol scheduling."""
+
+    def __init__(self, bounds, *, min_patrol_spots=5, cluster_radius=18.0,
+                 spot_radius=20.0, attack_radius=30.0,
+                 respawn_estimate_seconds=240.0, visit_cooldown_seconds=25.0,
+                 frontier_points=None, expand_when_cooling=True):
+        self.bounds = [float(v) for v in bounds]
+        self.min_patrol_spots = max(1, int(min_patrol_spots))
+        self.cluster_radius = float(cluster_radius)
+        self.spot_radius = float(spot_radius)
+        self.attack_radius = float(attack_radius)
+        self.arrival_radius = max(4.0, min(self.spot_radius, self.attack_radius) * 0.75)
+        self.frontier_arrival_radius = max(self.arrival_radius, min(self.attack_radius * 0.85, 24.0))
+        self.respawn_estimate_seconds = float(respawn_estimate_seconds)
+        self.visit_cooldown_seconds = float(visit_cooldown_seconds)
+        self.expand_when_cooling = bool(expand_when_cooling)
+
+        self.spots = []
+        self.tour = []
+        self.mode = 'explore'
+        self.mode_transitions = []
+        self.frontiers = []
+        self.blocked_until = {}
+        self.last_spot_id = None
+
+        if frontier_points:
+            self.set_frontiers(frontier_points)
+
+    def inside(self, pt):
+        x0, x1, y0, y1 = self.bounds
+        return x0 <= float(pt[0]) <= x1 and y0 <= float(pt[1]) <= y1
+
+    def set_frontiers(self, points):
+        self.frontiers = [
+            {
+                'id': idx + 1,
+                'pos': [float(p[0]), float(p[1]), float(p[2])],
+                'visited': False,
+                'last_visited_at': None,
+            }
+            for idx, p in enumerate(points)
+            if self.inside(p)
+        ]
+
+    def _replan_tour(self):
+        if not self.spots:
+            self.tour = []
+            return
+        coords = [s['nav_pos'] for s in self.spots]
+        indices = plan_tsp_tour(coords)
+        self.tour = [self.spots[i]['id'] for i in indices]
+
+    def _spot_by_id(self, spot_id):
+        for s in self.spots:
+            if s['id'] == spot_id:
+                return s
+        return None
+
+    def record_encounter(self, mob_pos, ground_pos=None, *, now=0.0, killed=False,
+                         guid=None, entry=None, level=None):
+        """Record an encountered/engaged/killed mob coordinate into spawn memory."""
+        mob_xyz = [float(mob_pos[0]), float(mob_pos[1]), float(mob_pos[2])]
+        nav_xyz = (
+            [float(ground_pos[0]), float(ground_pos[1]), float(ground_pos[2])]
+            if ground_pos is not None and self.inside(ground_pos)
+            else mob_xyz
+        )
+        if not self.inside(nav_xyz):
+            return None, False
+
+        matched = None
+        best_dist = math.inf
+        for spot in self.spots:
+            d = _dist2d(spot['pos'], mob_xyz)
+            if d <= self.cluster_radius and d < best_dist:
+                best_dist = d
+                matched = spot
+
+        created = False
+        if matched is not None:
+            matched['last_seen_at'] = float(now)
+            matched['seen_count'] += 1
+            matched['last_visited_at'] = float(now)
+            if ground_pos is not None and self.inside(ground_pos):
+                matched['nav_pos'] = nav_xyz
+            if entry is not None and entry not in matched['entries']:
+                matched['entries'].append(entry)
+            if level is not None and level not in matched['levels']:
+                matched['levels'].append(level)
+            if guid is not None:
+                matched['last_guid'] = str(guid)
+            if killed:
+                matched['kills'] += 1
+                matched['last_killed_at'] = float(now)
+            spot = matched
+        else:
+            spot = {
+                'id': len(self.spots) + 1,
+                'pos': mob_xyz,
+                'nav_pos': nav_xyz,
+                'first_seen_at': float(now),
+                'last_seen_at': float(now),
+                'last_visited_at': float(now),
+                'last_killed_at': float(now) if killed else None,
+                'kills': 1 if killed else 0,
+                'seen_count': 1,
+                'entries': [entry] if entry is not None else [],
+                'levels': [level] if level is not None else [],
+                'last_guid': str(guid) if guid is not None else None,
+            }
+            self.spots.append(spot)
+            created = True
+
+        self.last_spot_id = spot['id']
+        # Mark any frontier close to this encounter as covered.
+        for fp in self.frontiers:
+            if _dist2d(fp['pos'], nav_xyz) <= self.frontier_arrival_radius:
+                fp['visited'] = True
+                fp['last_visited_at'] = float(now)
+
+        if created:
+            self._replan_tour()
+            if self.mode == 'explore' and len(self.spots) >= self.min_patrol_spots:
+                self.mode = 'patrol'
+                self.mode_transitions.append({
+                    'from': 'explore',
+                    'to': 'patrol',
+                    'now': float(now),
+                    'spot_count': len(self.spots),
+                    'tour': list(self.tour),
+                    'tour_yards': round(self.tour_length(), 1),
+                })
+        return spot, created
+
+    def tour_length(self):
+        if len(self.tour) < 2:
+            return 0.0
+        coords = [self._spot_by_id(sid)['nav_pos'] for sid in self.tour]
+        return _tour_length(coords, list(range(len(coords))))
+
+    def mark_nearby_visited(self, here, now):
+        """Mark memorized spots and frontier points already swept from `here`."""
+        for spot in self.spots:
+            if (_dist2d(here, spot['pos']) <= self.arrival_radius
+                    or _dist2d(here, spot['nav_pos']) <= self.arrival_radius):
+                spot['last_visited_at'] = float(now)
+                self.last_spot_id = spot['id']
+        for fp in self.frontiers:
+            if _dist2d(here, fp['pos']) <= self.frontier_arrival_radius:
+                fp['visited'] = True
+                fp['last_visited_at'] = float(now)
+
+    def mark_blocked(self, key, now, ttl=20.0):
+        self.blocked_until[key] = float(now) + float(ttl)
+
+    def mark_blocked_near(self, pos, now, ttl=45.0):
+        for spot in self.spots:
+            if _dist2d(pos, spot['pos']) <= self.cluster_radius or _dist2d(pos, spot['nav_pos']) <= self.cluster_radius:
+                self.mark_blocked(f"spot:{spot['id']}", now, ttl=ttl)
+
+    def _is_blocked(self, key, now):
+        return float(now) < self.blocked_until.get(key, -math.inf)
+
+    def _spot_due(self, spot, now):
+        last_v = spot.get('last_visited_at')
+        if last_v is not None and float(now) - last_v < self.visit_cooldown_seconds:
+            return False
+        last_k = spot.get('last_killed_at')
+        if last_k is not None and float(now) - last_k < self.respawn_estimate_seconds:
+            return False
+        return True
+
+    def _pick_frontier(self, here, now, *, avoid_known_radius=0.0):
+        candidates = []
+        for fp in self.frontiers:
+            key = f"frontier:{fp['id']}"
+            if fp['visited'] or self._is_blocked(key, now):
+                continue
+            if _dist2d(here, fp['pos']) <= self.frontier_arrival_radius:
+                continue
+            if avoid_known_radius > 0.0 and any(
+                _dist2d(fp['pos'], s['pos']) <= avoid_known_radius for s in self.spots
+            ):
+                continue
+            candidates.append(fp)
+        if not candidates:
+            return None
+        # Prefer nearest unvisited frontier point for smooth sweeping, gently favoring
+        # points away from already-known spots during exploration.
+        def score(fp):
+            d_here = _dist2d(here, fp['pos'])
+            near_known_penalty = 0.0
+            if self.spots:
+                d_known = min(_dist2d(fp['pos'], s['pos']) for s in self.spots)
+                if d_known < self.cluster_radius * 1.5:
+                    near_known_penalty = 60.0
+            return (d_here + near_known_penalty, fp['id'])
+        return min(candidates, key=score)
+
+    def next_destination(self, here, now):
+        """Return the next navigation target dict, or None if no valid point exists."""
+        self.mark_nearby_visited(here, now)
+
+        # Phase 1: Explore until `min_patrol_spots` distinct coordinates are learned.
+        if self.mode == 'explore':
+            fp = self._pick_frontier(here, now)
+            if fp is None and self.frontiers:
+                # Completed a full exploration pass; reopen frontiers not blocked.
+                for item in self.frontiers:
+                    item['visited'] = False
+                fp = self._pick_frontier(here, now)
+            if fp is not None:
+                return {
+                    'kind': 'explore',
+                    'key': f"frontier:{fp['id']}",
+                    'frontier_id': fp['id'],
+                    'point': list(fp['pos']),
+                    'mode': 'explore',
+                    'arrival_radius': self.frontier_arrival_radius,
+                }
+            # Fallback if no frontiers configured: cycle any non-blocked spot.
+            if self.spots:
+                spot = min(
+                    self.spots,
+                    key=lambda s: (s.get('last_visited_at') or -math.inf, _dist2d(here, s['nav_pos'])),
+                )
+                return {
+                    'kind': 'patrol',
+                    'key': f"spot:{spot['id']}",
+                    'spot_id': spot['id'],
+                    'point': list(spot['nav_pos']),
+                    'spot_center': list(spot['pos']),
+                    'mode': self.mode,
+                    'arrival_radius': self.arrival_radius,
+                }
+            return None
+
+        # Phase 2: Patrol mode over memorized spots in TSP tour order.
+        if not self.tour:
+            self._replan_tour()
+        tour_spots = [self._spot_by_id(sid) for sid in self.tour]
+        tour_spots = [s for s in tour_spots if s is not None]
+
+        due_spots = [
+            s for s in tour_spots
+            if self._spot_due(s, now)
+            and not self._is_blocked(f"spot:{s['id']}", now)
+            and _dist2d(here, s['nav_pos']) > self.arrival_radius
+        ]
+        if due_spots:
+            # Follow the planned tour starting from the spot closest to `here`,
+            # choosing forward vs backward direction based on the first due spot distance.
+            anchor_idx = min(
+                range(len(tour_spots)),
+                key=lambda i: _dist2d(here, tour_spots[i]['nav_pos']),
+            )
+            n = len(tour_spots)
+            due_ids = {s['id'] for s in due_spots}
+            fwd = next((tour_spots[(anchor_idx + step) % n] for step in range(1, n + 1)
+                        if tour_spots[(anchor_idx + step) % n]['id'] in due_ids), None)
+            bwd = next((tour_spots[(anchor_idx - step) % n] for step in range(1, n + 1)
+                        if tour_spots[(anchor_idx - step) % n]['id'] in due_ids), None)
+            if fwd is not None and bwd is not None:
+                chosen = fwd if _dist2d(here, fwd['nav_pos']) <= _dist2d(here, bwd['nav_pos']) else bwd
+            else:
+                chosen = fwd or bwd or due_spots[0]
+            return {
+                'kind': 'patrol',
+                'key': f"spot:{chosen['id']}",
+                'spot_id': chosen['id'],
+                'point': list(chosen['nav_pos']),
+                'spot_center': list(chosen['pos']),
+                'mode': 'patrol',
+                'arrival_radius': self.arrival_radius,
+            }
+
+        # All memorized spots are recently cleared / on respawn cooldown:
+        # auto-expand to unexplored sectors inside the rectangle to grow supply.
+        if self.expand_when_cooling:
+            fp = self._pick_frontier(here, now, avoid_known_radius=self.cluster_radius * 1.4)
+            if fp is not None:
+                return {
+                    'kind': 'explore_expand',
+                    'key': f"frontier:{fp['id']}",
+                    'frontier_id': fp['id'],
+                    'point': list(fp['pos']),
+                    'mode': 'patrol',
+                    'arrival_radius': self.frontier_arrival_radius,
+                }
+
+        # Entire rectangle explored and all spots cooling: sweep the whole loop
+        # oldest-visited first (respecting visit cooldown when other spots exist)
+        # so a never-killed/blocked spot (last_killed_at=None) cannot hijack patrol
+        # into a 2-spot ping-pong.
+        fallback = [
+            s for s in tour_spots
+            if not self._is_blocked(f"spot:{s['id']}", now)
+            and _dist2d(here, s['nav_pos']) > self.arrival_radius
+        ]
+        if fallback:
+            stale = [
+                s for s in fallback
+                if s.get('last_visited_at') is None
+                or float(now) - float(s['last_visited_at']) >= self.visit_cooldown_seconds
+            ]
+            pool = stale or fallback
+            chosen = min(
+                pool,
+                key=lambda s: (
+                    s.get('last_visited_at') if s.get('last_visited_at') is not None else -math.inf,
+                    s.get('last_killed_at') if s.get('last_killed_at') is not None else math.inf,
+                    _dist2d(here, s['nav_pos']),
+                ),
+            )
+            return {
+                'kind': 'patrol_respawn',
+                'key': f"spot:{chosen['id']}",
+                'spot_id': chosen['id'],
+                'point': list(chosen['nav_pos']),
+                'spot_center': list(chosen['pos']),
+                'mode': 'patrol',
+                'arrival_radius': self.arrival_radius,
+            }
+
+        # Last resort: any unblocked frontier even if previously visited.
+        if self.frontiers:
+            avail = [
+                fp for fp in self.frontiers
+                if not self._is_blocked(f"frontier:{fp['id']}", now)
+                and _dist2d(here, fp['pos']) > self.frontier_arrival_radius
+            ]
+            if avail:
+                fp = min(avail, key=lambda f: (f.get('last_visited_at') or -math.inf, _dist2d(here, f['pos'])))
+                return {
+                    'kind': 'explore_expand',
+                    'key': f"frontier:{fp['id']}",
+                    'frontier_id': fp['id'],
+                    'point': list(fp['pos']),
+                    'mode': self.mode,
+                    'arrival_radius': self.frontier_arrival_radius,
+                }
+        return None
+
+    def to_dict(self):
+        return {
+            'bounds': list(self.bounds),
+            'mode': self.mode,
+            'min_patrol_spots': self.min_patrol_spots,
+            'cluster_radius': self.cluster_radius,
+            'spot_radius': self.spot_radius,
+            'attack_radius': self.attack_radius,
+            'arrival_radius': self.arrival_radius,
+            'respawn_estimate_seconds': self.respawn_estimate_seconds,
+            'tour': list(self.tour),
+            'tour_yards': round(self.tour_length(), 1),
+            'mode_transitions': list(self.mode_transitions),
+            'spots': [dict(s) for s in self.spots],
+            'frontiers_total': len(self.frontiers),
+            'frontiers_visited': sum(1 for fp in self.frontiers if fp['visited']),
+        }
+
+    @classmethod
+    def from_dict(cls, data, *, frontier_points=None):
+        mem = cls(
+            data['bounds'],
+            min_patrol_spots=data.get('min_patrol_spots', 5),
+            cluster_radius=data.get('cluster_radius', 18.0),
+            spot_radius=data.get('spot_radius', 20.0),
+            attack_radius=data.get('attack_radius', 30.0),
+            respawn_estimate_seconds=data.get('respawn_estimate_seconds', 240.0),
+            frontier_points=frontier_points,
+        )
+        for s in data.get('spots', []):
+            # Reset run-local timestamps on reload so spots start ready for patrol.
+            mem.spots.append({
+                'id': int(s['id']),
+                'pos': [float(v) for v in s['pos']],
+                'nav_pos': [float(v) for v in s.get('nav_pos', s['pos'])],
+                'first_seen_at': 0.0,
+                'last_seen_at': 0.0,
+                'last_visited_at': None,
+                'last_killed_at': None,
+                'kills': int(s.get('kills', 0)),
+                'seen_count': int(s.get('seen_count', 1)),
+                'entries': list(s.get('entries', [])),
+                'levels': list(s.get('levels', [])),
+                'last_guid': s.get('last_guid'),
+            })
+        if mem.spots:
+            mem._replan_tour()
+        if len(mem.spots) >= mem.min_patrol_spots:
+            mem.mode = 'patrol'
+        return mem

@@ -1,0 +1,1050 @@
+"""Tests for reusable, zero-.cache-dependency rectangle worker, session, and stage assets."""
+import ast
+import json
+import sys
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
+
+import agent_wow_db_gate as db_gate
+import agent_wow_observed_nav as obs_nav
+import agent_wow_rectangle_worker as worker
+import agent_wow_session as session
+
+PROMOTED_MODULES = [
+    'scripts/leveling_rectangle.py',
+    'scripts/leveling_postcheck.py',
+    'scripts/leveling_chain.py',
+    'scripts/leveling_ops.py',
+    'scripts/agent_wow_rectangle_worker.py',
+    'scripts/agent_wow_db_gate.py',
+    'scripts/agent_wow_run_ledger.py',
+    'scripts/agent_wow_accepted_escape.py',
+    'scripts/agent_wow_direct_escape.py',
+    'scripts/agent_wow_field_guard.py',
+    'scripts/agent_wow_neighbor_policy.py',
+    'scripts/agent_wow_intercept.py',
+    'scripts/agent_wow_surface_plan.py',
+    'scripts/agent_wow_town_service.py',
+]
+
+FORBIDDEN_CACHE_IMPORTS = {
+    'rectangle18_worker',
+    'rectangle18_east_plan',
+    'rectangle18_intercept',
+    'accepted_escape',
+    'diverse18_direct',
+    'exit18_direct',
+    'field_movement_guard',
+    'ne18_policy',
+    'review3255_policy',
+    'region_field_trial_policy',
+    'chain_database',
+}
+
+
+class ReusableRectangleTests(unittest.TestCase):
+    def test_promoted_modules_have_zero_cache_python_imports(self):
+        for rel in PROMOTED_MODULES:
+            tree = ast.parse((ROOT / rel).read_text(encoding='utf-8'))
+            imported = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name.split('.')[0])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module.split('.')[0])
+            leaked = imported & FORBIDDEN_CACHE_IMPORTS
+            self.assertEqual(leaked, set(), f'{rel} still imports .cache modules: {leaked}')
+
+    def test_stage_asset_is_self_contained_and_valid(self):
+        stage_path = ROOT / 'data/stages/18_19_barrens_ne.json'
+        self.assertTrue(stage_path.is_file())
+        raw_text = stage_path.read_text(encoding='utf-8')
+        self.assertNotIn('.cache/', raw_text)
+        stage = json.loads(raw_text)
+        self.assertEqual(stage['stage_id'], '18_19_barrens_ne')
+        self.assertEqual((stage['start_level'], stage['stop_level']), (18, 19))
+        self.assertTrue((ROOT / stage['world_rows_file']).is_file())
+        self.assertGreater(len(stage['base']['out']), 10)
+        self.assertGreater(len(stage['base']['back']), 10)
+
+    def test_level_band_generalization_and_stop_level_readiness(self):
+        plan_18_19 = {'start_level': 18, 'stop_level': 19}
+        self.assertTrue(worker.level_in_stage(18, plan_18_19))
+        self.assertFalse(worker.level_in_stage(19, plan_18_19))
+        self.assertTrue(worker.level_at_or_in_stage(19, plan_18_19))
+        self.assertFalse(worker.level_at_or_in_stage(20, plan_18_19))
+
+        plan_20_25 = {'start_level': 20, 'stop_level': 25}
+        self.assertFalse(worker.level_in_stage(19, plan_20_25))
+        self.assertTrue(worker.level_in_stage(20, plan_20_25))
+        self.assertTrue(worker.level_in_stage(24, plan_20_25))
+        self.assertFalse(worker.level_in_stage(25, plan_20_25))
+        self.assertTrue(worker.level_at_or_in_stage(25, plan_20_25))
+
+    def test_non_default_char_guid_propagates_to_worker_session_and_nav(self):
+        ls = session.LiveSession('test_run', char_guid='42')
+        self.assertEqual(ls.char_guid, '42')
+
+        # ObservedNav must check active_attackers against backend.self_guid, not hardcoded '9'.
+        state = {
+            'self': {'health': 500, 'max_health': 500, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [
+                {'guid': 'mob1', 'type_id': 3, 'health': 200},
+            ],
+            'event_log': [
+                {'kind': 'attack_start', 'attack': {'attacker_guid': 'mob1', 'target_guid': '9'}},
+            ],
+        }
+        backend42 = types.SimpleNamespace(drain=lambda: state, cursor=1, self_guid='42')
+        nav42 = obs_nav.ObservedNav(backend42, '/bin/true', '/tmp', lambda r: None)
+        # Mob attacking GUID '9' must NOT interrupt GUID '42'.
+        self.assertEqual(nav42.checkpoint(), state)
+
+        # Mob attacking GUID '42' MUST interrupt GUID '42'.
+        state['event_log'].append({'kind': 'attack_start', 'attack': {'attacker_guid': 'mob1', 'target_guid': '42'}})
+        with self.assertRaises(obs_nav.PlanningYield):
+            nav42.checkpoint()
+
+    def test_scan_candidates_uses_configured_char_guid_and_live_gray_filter(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_42', ROOT / 'data/stages/18_19_barrens_ne.json', char_guid='42')
+        worker.P['skip_gray_mobs'] = True
+        self.assertEqual(worker.current_char_guid(), '42')
+
+        here = [700.0, -2581.0, 91.4]
+        mob_gray = {
+            'guid': 'm_gray', 'entry': 3248, 'rank': 0, 'level': 12, 'health': 200,
+            'in_combat': False, 'target_guid': None,
+            'movement': {'position_xyzo': [705.0, -2581.0, 91.4, 0.0]},
+        }
+        mob_busy_other = {
+            'guid': 'm_busy', 'entry': 3248, 'rank': 0, 'level': 16, 'health': 300,
+            'in_combat': True, 'target_guid': '9',
+            'movement': {'position_xyzo': [706.0, -2581.0, 91.4, 0.0]},
+        }
+        mob_self = {
+            'guid': 'm_ok', 'entry': 3248, 'rank': 0, 'level': 16, 'health': 300,
+            'in_combat': True, 'target_guid': '42',
+            'movement': {'position_xyzo': [708.0, -2581.0, 91.4, 0.0]},
+        }
+        state = {
+            'self': {'level': 18},
+            'visible_objects': [mob_gray, mob_busy_other, mob_self],
+        }
+        view = worker.scan_candidates(state, here, 0, set(), {}, 0)
+        self.assertEqual([o['guid'] for _, o, _, _ in view], ['m_ok'])
+
+    def test_db_gate_rejects_non_numeric_guid(self):
+        with self.assertRaises(ValueError):
+            db_gate.query_character_state('9; DROP TABLE characters;')
+
+    def test_refresh_guard_stops_on_stop_level_for_any_stage(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_stage', ROOT / 'data/stages/18_19_barrens_ne.json', char_guid='42')
+        worker.P['start_level'] = 20
+        worker.P['stop_level'] = 22
+        state = {
+            'self': {'level': 22, 'health': 600, 'max_health': 600, 'in_combat': True, 'ghost': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [
+                {'guid': 't1', 'health': 100, 'max_health': 400, 'movement': {'position_xyzo': [700, -2581, 91.4, 0]}},
+            ],
+        }
+        proof = types.SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
+        stopped, _ = worker.evaluate_refresh_guard(
+            state, 't1', proof, 0, 100.0, 10.0, 100, True, lambda s, g: True, 5,
+        )
+        self.assertIsNotNone(stopped)
+        self.assertEqual(stopped[0], 'refresh_level_changed')
+
+    def test_reviewed_4127_hyena_allows_distant_and_blocks_close_aggro_or_assist(self):
+        from agent_wow_neighbor_policy import evaluate
+        rows = {4127: {'entry': 4127, 'faction': 38, 'type': 1, 'rank': 0}}
+        here = [687.22, -2676.02, 94.35]
+        target = {'guid': 't1', 'entry': 4127, 'position': [683.63, -2675.30, 94.28]}
+        # Exact r12 geometry: lv16 hyena 31.75yd from player, 28.40yd from target -> safe
+        far = {'guid': 'n_far', 'type_id': 3, 'entry': 4127, 'level': 16, 'rank': 0, 'health': 350,
+               'movement': {'position_xyzo': [660.95, -2658.20, 93.91, 0.0]}}
+        # Close same-faction hyena 11yd from target -> blocked (<13yd assist margin)
+        close_assist = {'guid': 'n_assist', 'type_id': 3, 'entry': 4127, 'level': 15, 'rank': 0, 'health': 330,
+                        'movement': {'position_xyzo': [673.0, -2675.30, 94.28, 0.0]}}
+        # Close to player (17yd < 16+3=19yd aggro+margin) -> blocked
+        close_aggro = {'guid': 'n_aggro', 'type_id': 3, 'entry': 4127, 'level': 16, 'rank': 0, 'health': 350,
+                       'movement': {'position_xyzo': [704.0, -2676.02, 94.35, 0.0]}}
+        state = {'self': {'level': 18}, 'visible_objects': [far, close_assist, close_aggro]}
+        recs = {r['neighbor']: r for r in evaluate(state, target, here, 0, rows, set(), True)}
+        self.assertFalse(recs['n_far']['blocked'])
+        self.assertTrue(recs['n_assist']['blocked'])
+        self.assertTrue(recs['n_aggro']['blocked'])
+
+    def test_snapshot_state_isolates_live_fields_without_deep_copying_history(self):
+        from agent_wow_combat_control import _snapshot_state
+        old_ev = {'sequence': 1, 'kind': 'attack_start'}
+        src = {
+            'self': {'health': 300, 'in_combat': True},
+            'visible_objects': [{'guid': 't1', 'health': 187}],
+            'event_log': [old_ev],
+            'motions': [{'source_sequence': 1}],
+            'errors': [],
+            'transport_poll': {'caught_up': True},
+        }
+        snap = _snapshot_state(src)
+        src['self']['health'] = 100
+        src['visible_objects'][0]['health'] = 0
+        src['event_log'].append({'sequence': 2, 'kind': 'attack_stop'})
+        src['errors'].append('late_err')
+        self.assertEqual(snap['self']['health'], 300)
+        self.assertEqual(snap['visible_objects'][0]['health'], 187)
+        self.assertEqual(len(snap['event_log']), 1)
+        self.assertEqual(snap['errors'], [])
+        # Historical event dict is shared by reference rather than deep-copied.
+        self.assertIs(snap['event_log'][0], old_ev)
+
+    def test_combat_outcome_observe_fast_on_large_event_log(self):
+        import time
+        from agent_wow_combat_outcome import CombatOutcome
+        events = [{'sequence': i, 'kind': 0, 'guid': 'other', 'fields': {'24': 100}} for i in range(1, 4000)]
+        events.append({'sequence': 4000, 'kind': 0, 'guid': 't1', 'fields': {'24': 0}})
+        state = {
+            'session_id': 's1', 'packets': 4000, 'errors': [],
+            'transport_poll': {'caught_up': True},
+            'self': {'guid': '9', 'health': 350, 'ghost': False},
+            'visible_objects': [{'guid': 't1', 'health': 0, 'health_transmitted': True}],
+            'event_log': events,
+        }
+        t0 = time.perf_counter()
+        out = CombatOutcome('s1', 't1', 3990).observe(state)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertEqual(out.terminal, 'dead')
+        self.assertLess(elapsed_ms, 50.0)
+
+    def test_contact_gate_min_health_ratio_allows_hp_advantage_defend_below_70pct(self):
+        b = object.__new__(session.PureNetworkBackend)
+        b.self_guid = '9'
+        b.submitted_position = [758.5, -2520.3, 92.0]
+        b.current_position = None
+        b.observed_position = None
+        b.packets = [{'sequence': 5000, 'monotonic_ms': 1000.0}]
+        b.stream_now = lambda: 1000.0
+        target = {'guid': 'm1', 'type_id': 3, 'health': 150, 'movement': {'position_xyzo': [756.6, -2518.3, 92.0, 0.0]}}
+        b.target = target
+        def make_state(hp, ghost=False):
+            return {
+                'self': {'guid': '9', 'health': hp, 'max_health': 408, 'ghost': ghost, 'in_combat': True},
+                'visible_objects': [target],
+                'event_log': [{'sequence': 5000, 'kind': 'attack_start', 'attack': {'attacker_guid': 'm1', 'target_guid': '9'}}],
+                'transport_poll': {'caught_up': True, 'polled_at_monotonic': 0.0},
+            }
+        # 265 / 408 = 64.9%: rejected by default 0.7 ratio, accepted when caller enforces HP advantage (0.0)
+        b.drain = lambda: make_state(265)
+        self.assertFalse(b._contact_gate(seconds=0)['ready'])
+        self.assertEqual(b._contact_gate(seconds=0)['reason'], 'unsafe contact health')
+        self.assertTrue(b._contact_gate(seconds=0, min_health_ratio=0.0)['ready'])
+        # Dead/ghost still rejected even with min_health_ratio=0.0
+        b.drain = lambda: make_state(0)
+        self.assertFalse(b._contact_gate(seconds=0, min_health_ratio=0.0)['ready'])
+        b.drain = lambda: make_state(265, ghost=True)
+        self.assertFalse(b._contact_gate(seconds=0, min_health_ratio=0.0)['ready'])
+
+    def test_evaluate_recovery_incoming_healthy_lower_level_vs_injured_or_multi(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_inc', ROOT / 'data/stages/18_19_barrens_ne.json', char_guid='9')
+        here = [721.86, -2665.95, 91.98]
+        escape = {'origin': list(here), 'points': [list(here)]}
+        def make_state(self_hp, mobs):
+            vis = []
+            evs = []
+            for idx, (guid, lv, hp) in enumerate(mobs, 1):
+                vis.append({'guid': guid, 'type_id': 3, 'entry': 4127, 'rank': 0, 'level': lv,
+                            'health': hp, 'max_health': hp,
+                            'movement': {'position_xyzo': [723.0, -2665.95, 91.98, 0.0]}})
+                evs.append({'sequence': idx, 'kind': 'attack_start',
+                            'attack': {'attacker_guid': guid, 'target_guid': '9'}})
+            return {
+                'self': {'guid': '9', 'level': 18, 'health': self_hp, 'max_health': 408, 'ghost': False, 'in_combat': True},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': vis,
+                'event_log': evs,
+            }
+        # Exact r14 cursor 2923: 311/408 (76.2%) vs single lv16 hyena (356 HP) -> engage
+        dec, det = worker.evaluate_recovery_incoming(make_state(311, [('m1', 16, 356)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        self.assertEqual(det['reason'], 'healthy_single_lower_level_attacker')
+        # Injured 220/408 (53.9%) vs full lv16 hyena (356 HP) -> retreat
+        dec, det = worker.evaluate_recovery_incoming(make_state(220, [('m1', 16, 356)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'retreat')
+        self.assertEqual(det['reason'], 'self_hp_not_above_enemy')
+        # Healthy 311/408 vs single lv17 (only 1 level below, 380 HP) -> still retreat
+        dec, _ = worker.evaluate_recovery_incoming(make_state(311, [('m1', 17, 380)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'retreat')
+        # Healthy 311/408 vs two mobs (356 + 330 HP) -> retreat
+        dec, _ = worker.evaluate_recovery_incoming(make_state(311, [('m1', 16, 356), ('m2', 15, 330)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'retreat')
+        # Injured 265/408 vs wounded lv14 (187 HP) -> engage via HP advantage
+        dec, det = worker.evaluate_recovery_incoming(make_state(265, [('m1', 14, 187)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        self.assertEqual(det['reason'], 'self_hp_above_enemy')
+
+    def test_stage_default_flags_applied_and_overridable(self):
+        import leveling_rectangle as lr
+        spec = {
+            'stage_id': '18_19_barrens_ne',
+            'field_seconds': 1440,
+            'max_kills': 50,
+            'short_step_approach': True,
+            'reviewed_contact': True,
+            'spawn_memory_file': 'data/stages/18_19_barrens_ne_spawns.json',
+            'default_flags': {
+                'engage_on_contact_trial': True,
+                'bounded_add_trial': True,
+                'skip_gray_mobs': True,
+                'dynamic_patrol': True,
+                'warrior_combat': True,
+            },
+        }
+        empty_args = types.SimpleNamespace(
+            stage_id=None, engage_on_contact_trial=False, contact_benchmark_10m=False,
+            bounded_add_trial=False, field_seconds=None, max_kills=None,
+            skip_gray_mobs=False, dynamic_patrol=False, patrol_min_spots=None,
+            spot_radius=None, attack_radius=None, spawn_memory_file=None,
+            warrior_combat=False, no_stage_defaults=False,
+        )
+        p = dict(spec)
+        lr.apply_runtime_options(spec, p, empty_args)
+        self.assertTrue(p['engage_on_contact_trial'])
+        self.assertTrue(p['bounded_add_trial'])
+        self.assertTrue(p['skip_gray_mobs'])
+        self.assertTrue(p['dynamic_patrol'])
+        self.assertTrue(p['warrior_combat'])
+        self.assertEqual(p['field_seconds'], 1440)
+        self.assertEqual(p['max_kills'], 50)
+        self.assertEqual(p['spawn_memory_file'], 'data/stages/18_19_barrens_ne_spawns.json')
+
+        # --no-stage-defaults ignores stage default_flags and spawn_memory_file
+        raw_args = types.SimpleNamespace(**{**empty_args.__dict__, 'no_stage_defaults': True})
+        p2 = dict(spec)
+        lr.apply_runtime_options(spec, p2, raw_args)
+        self.assertFalse(p2.get('warrior_combat', False))
+        self.assertNotIn('spawn_memory_file', p2)
+
+        # Legacy CLI-only --engage-on-contact-trial without default_flags preserves 120s/2-kill cap
+        legacy_spec = {'field_seconds': 600, 'max_kills': 40, 'short_step_approach': True, 'reviewed_contact': True}
+        cli_args = types.SimpleNamespace(**{**empty_args.__dict__, 'engage_on_contact_trial': True})
+        p3 = dict(legacy_spec)
+        lr.apply_runtime_options(legacy_spec, p3, cli_args)
+        self.assertEqual(p3['field_seconds'], 120)
+        self.assertEqual(p3['max_kills'], 2)
+
+    def test_graceful_stop_signal_handler_first_sets_flag_second_raises(self):
+        import signal
+        state = {'reason': None, 'count': 0, 'epoch': None}
+        prev = worker.install_graceful_stop_handlers(state)
+        try:
+            handler = signal.getsignal(signal.SIGINT)
+            handler(signal.SIGINT, None)
+            self.assertEqual(state['count'], 1)
+            self.assertTrue(state['reason'].startswith('graceful_stop_signal:'))
+            with self.assertRaises(KeyboardInterrupt):
+                handler(signal.SIGINT, None)
+        finally:
+            worker.restore_signal_handlers(prev)
+
+    def test_reviewed_nw_barrens_neighbor_policy_rules(self):
+        from agent_wow_neighbor_policy import evaluate
+        rows = {
+            3682: {'entry': 3682, 'faction': 29, 'type': 7, 'rank': 0},
+            4166: {'entry': 4166, 'faction': 188, 'type': 8, 'rank': 0},
+            3426: {'entry': 3426, 'faction': 189, 'type': 1, 'rank': 0},
+            3245: {'entry': 3245, 'faction': 14, 'type': 1, 'rank': 0},
+            3256: {'entry': 3256, 'faction': 48, 'type': 1, 'rank': 0},
+            3241: {'entry': 3241, 'faction': 16, 'type': 1, 'rank': 0},
+        }
+        here = [700.0, -1900.0, 92.0]
+        target = {'guid': 't_raptor', 'entry': 3256, 'position': [703.0, -1900.0, 92.0]}
+        objs = [
+            {'guid': 'vendor', 'type_id': 3, 'entry': 3682, 'level': 48, 'rank': 0, 'health': 2000,
+             'movement': {'position_xyzo': [702.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'gazelle', 'type_id': 3, 'entry': 4166, 'level': 3, 'rank': 0, 'health': 40,
+             'movement': {'position_xyzo': [701.0, -1901.0, 92.0, 0.0]}},
+            {'guid': 'zhevra_far', 'type_id': 3, 'entry': 3426, 'level': 18, 'rank': 0, 'faction': 189, 'health': 417,
+             'movement': {'position_xyzo': [715.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'zhevra_close', 'type_id': 3, 'entry': 3426, 'level': 18, 'rank': 0, 'faction': 189, 'health': 417,
+             'movement': {'position_xyzo': [705.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'strider_far', 'type_id': 3, 'entry': 3245, 'level': 17, 'rank': 0, 'health': 386,
+             'movement': {'position_xyzo': [726.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'strider_close', 'type_id': 3, 'entry': 3245, 'level': 17, 'rank': 0, 'health': 386,
+             'movement': {'position_xyzo': [717.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'raptor_far', 'type_id': 3, 'entry': 3256, 'level': 18, 'rank': 0, 'health': 417,
+             'movement': {'position_xyzo': [725.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'raptor_assist', 'type_id': 3, 'entry': 3256, 'level': 16, 'rank': 0, 'health': 356,
+             'movement': {'position_xyzo': [714.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'lion_far', 'type_id': 3, 'entry': 3241, 'level': 16, 'rank': 0, 'health': 356,
+             'movement': {'position_xyzo': [725.0, -1900.0, 92.0, 0.0]}},
+            {'guid': 'lion_close', 'type_id': 3, 'entry': 3241, 'level': 16, 'rank': 0, 'health': 356,
+             'movement': {'position_xyzo': [715.0, -1900.0, 92.0, 0.0]}},
+        ]
+        state = {'self': {'level': 19}, 'visible_objects': objs}
+        recs = {r['neighbor']: r for r in evaluate(state, target, here, 0, rows, set(), True)}
+        self.assertFalse(recs['vendor']['blocked'])
+        self.assertFalse(recs['gazelle']['blocked'])
+        self.assertFalse(recs['zhevra_far']['blocked'])
+        self.assertTrue(recs['zhevra_close']['blocked'])
+        self.assertFalse(recs['strider_far']['blocked'])
+        self.assertTrue(recs['strider_close']['blocked'])
+        self.assertFalse(recs['raptor_far']['blocked'])
+        self.assertTrue(recs['raptor_assist']['blocked'])
+        self.assertFalse(recs['lion_far']['blocked'])
+        self.assertTrue(recs['lion_close']['blocked'])
+
+    def test_reviewed_south_barrens_neighbor_policy_rules(self):
+        from agent_wow_neighbor_policy import evaluate
+        rows = {
+            3466: {'entry': 3466, 'faction': 189, 'type': 1, 'rank': 0},
+            3239: {'entry': 3239, 'faction': 16, 'type': 1, 'rank': 0},
+            3240: {'entry': 3240, 'faction': 14, 'type': 1, 'rank': 0},
+            3463: {'entry': 3463, 'faction': 189, 'type': 1, 'rank': 0},
+            4129: {'entry': 4129, 'faction': 38, 'type': 1, 'rank': 0},
+            3424: {'entry': 3424, 'faction': 14, 'type': 1, 'rank': 0},
+        }
+        here = [-2500.0, -1850.0, 93.0]
+        target = {'guid': 't_liz', 'entry': 3239, 'position': [-2503.0, -1850.0, 93.0]}
+        objs = [
+            {'guid': 'courser_far', 'type_id': 3, 'entry': 3466, 'level': 21, 'rank': 0, 'faction': 189, 'health': 520,
+             'movement': {'position_xyzo': [-2515.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'courser_close', 'type_id': 3, 'entry': 3466, 'level': 21, 'rank': 0, 'faction': 189, 'health': 520,
+             'movement': {'position_xyzo': [-2505.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'liz_far', 'type_id': 3, 'entry': 3239, 'level': 21, 'rank': 0, 'health': 520,
+             'movement': {'position_xyzo': [-2523.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'liz_close', 'type_id': 3, 'entry': 3239, 'level': 21, 'rank': 0, 'health': 520,
+             'movement': {'position_xyzo': [-2514.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'hawk_unreviewed', 'type_id': 3, 'entry': 3424, 'level': 22, 'rank': 0, 'health': 540,
+             'movement': {'position_xyzo': [-2525.0, -1850.0, 93.0, 0.0]}},
+        ]
+        state = {'self': {'level': 21}, 'visible_objects': objs}
+        recs = {r['neighbor']: r for r in evaluate(state, target, here, 0, rows, set(), True)}
+        self.assertFalse(recs['courser_far']['blocked'])
+        self.assertTrue(recs['courser_close']['blocked'])
+        self.assertFalse(recs['liz_far']['blocked'])
+        self.assertTrue(recs['liz_close']['blocked'])
+        self.assertTrue(recs['hawk_unreviewed']['blocked'])
+
+    def test_dispatch_guard_allows_bounded_add_self_defense_but_blocks_voluntary_blocked_exit(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_dispatch', ROOT / 'data/stages/19_20_barrens_nw.json', char_guid='9')
+        worker.P['reviewed_contact'] = True
+        worker.P['engage_on_contact_trial'] = True
+        origin = [658.5, -1907.4, 91.9]
+        anchor = [787.0, -1819.0, 91.9]
+        # Breadcrumb escape passing near a non-attacking lv15 lion at (665.6, -1884.2)
+        escape = {'origin': origin, 'points': [
+            {'x': 658.5, 'y': -1907.4, 'z': 91.9},
+            {'x': 672.0, 'y': -1890.0, 'z': 91.9},
+            {'x': 787.0, 'y': -1819.0, 'z': 91.9},
+        ], 'safe_anchor': anchor}
+        target_obj = {
+            'guid': 'raptor1', 'type_id': 3, 'entry': 3256, 'level': 16, 'rank': 0, 'health': 356,
+            'in_combat': True, 'target_guid': '9',
+            'movement': {'position_xyzo': [657.7, -1908.0, 91.7, 0.0]},
+        }
+        lion_obj = {
+            'guid': 'lion1', 'type_id': 3, 'entry': 3241, 'level': 15, 'rank': 0, 'health': 328,
+            'in_combat': False, 'target_guid': None,
+            'movement': {'position_xyzo': [665.6, -1884.2, 91.7, 0.0]},
+        }
+        state = {
+            'self': {'level': 19, 'health': 433, 'max_health': 433, 'in_combat': True, 'ghost': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [target_obj, lion_obj],
+            'event_log': [{'kind': 'attack_start', 'attack': {'attacker_guid': 'raptor1', 'target_guid': '9'}}],
+        }
+        contact = {'target_guid': 'raptor1', 'monotonic_ms': 1000.0, 'distance': 1.1, 'target_position': [657.7, -1908.0, 91.7]}
+        hostile = {3241, 3256}
+        # Voluntary pull (handoff=None) MUST still be blocked by exit_live_risk_at_dispatch
+        stopped_vol, _ = worker.evaluate_dispatch_guard(
+            state, 'raptor1', 'raptor1', origin, lambda: 1050.0,
+            200.0, 100.0, contact, escape, anchor, hostile, True, None,
+            lambda s, g: True, lambda s, g: True, lambda *a: [], 10,
+        )
+        self.assertIsNotNone(stopped_vol)
+        self.assertEqual(stopped_vol[0], 'exit_live_risk_at_dispatch')
+        # Active eligible self-defense (handoff='bounded_add_trial') MUST be allowed to fight back
+        stopped_def, tel = worker.evaluate_dispatch_guard(
+            state, 'raptor1', 'raptor1', origin, lambda: 1050.0,
+            200.0, 100.0, contact, escape, anchor, hostile, True, 'bounded_add_trial',
+            lambda s, g: True, lambda s, g: True, lambda *a: [], 10,
+        )
+        self.assertIsNone(stopped_def)
+        self.assertIsNotNone(tel)
+
+    def test_transient_range_cooldown_and_blocker_blacklist_unlock(self):
+        streaks = {}
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'target_outside_bounds_range_or_eligibility', 'mobA', streaks, 100.0, adaptive=True
+            ),
+            2.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'target_outside_bounds_range_or_eligibility', 'mobA', streaks, 105.0, adaptive=True
+            ),
+            5.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'target_outside_bounds_range_or_eligibility', 'mobA', streaks, 112.0, adaptive=True
+            ),
+            20.0,
+        )
+        retry_at = {'mob_close': 150.0, 'mob_far': 150.0, 'mob_neighbor': 150.0}
+        retry_reasons = {
+            'mob_close': 'target_outside_bounds_range_or_eligibility',
+            'mob_far': 'target_outside_bounds_range_or_eligibility',
+            'mob_neighbor': 'neighbor_risk_rejected',
+        }
+        blockers = [
+            {'guid': 'mob_close', 'current_player_distance': 19.5},
+            {'guid': 'mob_far', 'current_player_distance': 29.2},
+            {'guid': 'mob_neighbor', 'current_player_distance': 16.0},
+        ]
+        cleared = worker.clear_transient_blocker_blacklists(blockers, retry_at, retry_reasons, max_distance=28.0)
+        self.assertEqual(cleared, ['mob_close'])
+        self.assertNotIn('mob_close', retry_at)
+        self.assertIn('mob_far', retry_at)
+        self.assertIn('mob_neighbor', retry_at)
+
+    def test_chain2_single_attacker_hp_tiers_and_precharge_distance(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_nw', ROOT / 'data/stages/19_20_barrens_nw.json', char_guid='9')
+        here = [654.25, -1883.66, 93.0]
+        escape = {'origin': list(here), 'points': [list(here)]}
+
+        def make_state(self_hp, entry, lv, hp, pos=(656.0, -1883.0, 93.0), rank=0):
+            return {
+                'self': {'guid': '9', 'level': 19, 'health': self_hp, 'max_health': 433, 'ghost': False, 'in_combat': True},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [{
+                    'guid': 'mob1', 'type_id': 3, 'entry': entry, 'rank': rank, 'level': lv,
+                    'health': hp, 'max_health': hp,
+                    'movement': {'position_xyzo': [pos[0], pos[1], pos[2], 0.0]},
+                }],
+                'event_log': [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'mob1', 'target_guid': '9'}}],
+            }
+
+        # s10 (94.5% HP vs lv18) and s5 (87.1% HP vs lv18) must engage
+        dec, det = worker.evaluate_recovery_incoming(make_state(409, 3256, 18, 417), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual((dec, det['reason']), ('engage', 'healthy_single_near_level_attacker'))
+        dec, _ = worker.evaluate_recovery_incoming(make_state(377, 3256, 18, 417), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        # s2 (67.4% vs lv17) and s9 (69.5% vs lv16) must engage
+        dec, det = worker.evaluate_recovery_incoming(make_state(292, 3256, 17, 386), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual((dec, det['reason']), ('engage', 'healthy_single_lower_level_attacker'))
+        dec, _ = worker.evaluate_recovery_incoming(make_state(301, 3245, 16, 356), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        # s8 (56.6% vs lv16) and s4 (37.6% vs lv16) must still retreat safely
+        dec, _ = worker.evaluate_recovery_incoming(make_state(245, 3245, 16, 356), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'retreat')
+        dec, _ = worker.evaluate_recovery_incoming(make_state(163, 3256, 16, 356), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'retreat')
+        # s3 seq 2780: valid lv17 prowler whose stale pre-charge position is 47.1 yd away must engage, not attacker_ineligible
+        dec, _ = worker.evaluate_recovery_incoming(
+            make_state(345, 3245, 17, 386, pos=(700.45, -1892.89, 91.74)), here, escape, 100, lambda s, g: True, 0
+        )
+        self.assertEqual(dec, 'engage')
+        # Elite or wrong entry or player outside bounds must STILL retreat
+        dec, det = worker.evaluate_recovery_incoming(make_state(433, 3245, 17, 386, rank=1), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual((dec, det['reason']), ('retreat', 'attacker_ineligible'))
+        out_here = [470.0, -1830.0, 92.0]
+        dec, det = worker.evaluate_recovery_incoming(make_state(433, 3245, 17, 386), out_here, {'origin': out_here, 'points': [out_here]}, 100, lambda s, g: True, 0)
+        self.assertEqual((dec, det['reason']), ('retreat', 'unsafe_recovery_state'))
+        # Melee self-defense across rectangle edge (player inside at X=482, mob at X=479.1) allowed when defending=True, blocked for voluntary pull
+        edge_here = [482.0, -1830.0, 92.0]
+        edge_mob = {'guid': 'edge1', 'entry': 3256, 'rank': 0, 'level': 18, 'health': 417}
+        self.assertFalse(worker.allowed(edge_mob, [479.1, -1830.0, 92.0], edge_here, defending=False, player_level=19))
+        self.assertTrue(worker.allowed(edge_mob, [479.1, -1830.0, 92.0], edge_here, defending=True, player_level=19))
+
+    def test_in_session_resume_gate_and_execution_paths(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_resume', ROOT / 'data/stages/19_20_barrens_nw.json', char_guid='9')
+
+        base_kw = dict(
+            enabled=True,
+            field_stop='combat_recovery_retreat',
+            stop_requested_reason=None,
+            kills=5,
+            max_kills=200,
+            last_resume_kills=0,
+            resumes_done=0,
+            max_resumes=3,
+            remaining_seconds=600.0,
+            min_remaining_seconds=180.0,
+            self_state={'level': 19, 'health': 280, 'ghost': False},
+            has_valid_escape=True,
+            has_corridor=True,
+        )
+        self.assertEqual(worker.can_resume_in_session(**base_kw), (True, 'eligible'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'kills': 0}), (False, 'no_kill_since_last_resume'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'last_resume_kills': 5}), (False, 'no_kill_since_last_resume'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'resumes_done': 3}), (False, 'max_resumes_reached'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'remaining_seconds': 150.0}), (False, 'insufficient_remaining_time'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'field_stop': 'stop_level_reached'}), (False, 'stop_not_resumable'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'field_stop': 'bounded patrol without a confirmed kill'}), (False, 'stop_not_resumable'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'stop_requested_reason': 'graceful_stop_signal:2'}), (False, 'stop_requested'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'self_state': {'level': 20, 'health': 459, 'ghost': False}}), (False, 'level_out_of_stage'))
+        self.assertEqual(worker.can_resume_in_session(**{**base_kw, 'self_state': {'level': 19, 'health': 0, 'ghost': True}}), (False, 'dead_or_ghost'))
+
+        # Happy path: retreat -> readiness -> 1 blocked corridor retry then clear -> reset -> move -> rebind
+        anchor = [787.0, -1819.0, 91.90552]
+        goal = [710.0, -1820.0, 91.89944]
+        now = [100.0]
+        pos = [[650.0, -1880.0, 92.0]]
+        events = []
+        corridor_checks = [0]
+
+        def clock():
+            return now[0]
+
+        def sleep(dt):
+            now[0] += dt
+
+        def full_state():
+            return {
+                'self': {'level': 19, 'health': 433, 'max_health': 433, 'ghost': False, 'in_combat': False},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+            }
+
+        def retreat_fn():
+            events.append('retreat')
+            now[0] += 35.0
+            pos[0] = list(anchor)
+
+        def readiness_fn(_limit):
+            events.append('readiness')
+            now[0] += 18.0
+            return True
+
+        def assess_fn(_s, _origin, _pts):
+            corridor_checks[0] += 1
+            return corridor_checks[0] >= 3  # blocked once, then out+back both clear
+
+        def move_out_fn(_pts):
+            events.append('move_out')
+            now[0] += 14.0
+            pos[0] = list(goal)
+            return True
+
+        ok, rec = worker.execute_anchor_retreat_and_resume(
+            reason='combat_recovery_retreat',
+            kills_so_far=10,
+            anchor=anchor,
+            goal=goal,
+            out_points=[anchor, goal],
+            back_points=[goal, anchor],
+            deadline=900.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos[0],
+            drain_fn=full_state,
+            retreat_fn=retreat_fn,
+            readiness_fn=readiness_fn,
+            assess_path_fn=assess_fn,
+            reset_escape_to_anchor_fn=lambda: events.append('reset_escape'),
+            move_out_fn=move_out_fn,
+            rebind_escape_to_back_fn=lambda h: events.append(('rebind_back', h)),
+            inside_fn=lambda p: True,
+            active_attackers_fn=lambda s: [],
+            clock=clock,
+            wall_clock=lambda: 1000.0,
+            sleep=sleep,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(rec['status'], 'resumed')
+        self.assertEqual(events, ['retreat', 'readiness', 'reset_escape', 'move_out', ('rebind_back', goal)])
+        self.assertGreaterEqual(rec['total_seconds'], 67.0)
+
+        # Abort path: re-entry move blocked mid-way must NOT rebind back escape
+        events.clear()
+        pos[0] = [650.0, -1880.0, 92.0]
+        ok2, rec2 = worker.execute_anchor_retreat_and_resume(
+            reason='unsafe hold',
+            kills_so_far=10,
+            anchor=anchor,
+            goal=goal,
+            out_points=[anchor, goal],
+            back_points=[goal, anchor],
+            deadline=900.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos[0],
+            drain_fn=full_state,
+            retreat_fn=retreat_fn,
+            readiness_fn=readiness_fn,
+            assess_path_fn=lambda s, o, p: True,
+            reset_escape_to_anchor_fn=lambda: events.append('reset_escape'),
+            move_out_fn=lambda _pts: False,
+            rebind_escape_to_back_fn=lambda h: events.append('rebind_back'),
+            inside_fn=lambda p: True,
+            active_attackers_fn=lambda s: [],
+            clock=clock,
+            wall_clock=lambda: 1000.0,
+            sleep=sleep,
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(rec2['status'], 'aborted_reentry_move')
+        self.assertNotIn('rebind_back', events)
+
+        # Abort path: stop_requested during readiness aborts cleanly at anchor without moving out
+        events.clear()
+        pos[0] = [650.0, -1880.0, 92.0]
+        stop_box = {'reason': None}
+        def readiness_then_stop(_limit):
+            stop_box['reason'] = 'graceful_stop_signal:2'
+            return True
+        ok3, rec3 = worker.execute_anchor_retreat_and_resume(
+            reason='recovery_incoming_hp_disadvantage',
+            kills_so_far=10,
+            anchor=anchor,
+            goal=goal,
+            out_points=[anchor, goal],
+            back_points=[goal, anchor],
+            deadline=900.0,
+            stop_requested=stop_box,
+            get_pos=lambda: pos[0],
+            drain_fn=full_state,
+            retreat_fn=retreat_fn,
+            readiness_fn=readiness_then_stop,
+            assess_path_fn=lambda s, o, p: True,
+            reset_escape_to_anchor_fn=lambda: events.append('reset_escape'),
+            move_out_fn=move_out_fn,
+            rebind_escape_to_back_fn=lambda h: events.append('rebind_back'),
+            inside_fn=lambda p: True,
+            active_attackers_fn=lambda s: [],
+            clock=clock,
+            wall_clock=lambda: 1000.0,
+            sleep=sleep,
+        )
+        self.assertFalse(ok3)
+        self.assertEqual(rec3['status'], 'aborted_stop_requested')
+        self.assertEqual(events, ['retreat'])
+
+    def test_move_chunk_caps_and_guard_retreat_tail_and_taurajo_stage(self):
+        # 1) Phase-aware chunk caps
+        self.assertEqual(worker.move_chunk_caps('migration', {'engage_on_contact_trial': True}), (12, 24))
+        self.assertEqual(worker.move_chunk_caps('search', {'engage_on_contact_trial': True}), (12, 18))
+        self.assertEqual(worker.move_chunk_caps('approach', {'engage_on_contact_trial': True}), (10, 10))
+        self.assertEqual(worker.move_chunk_caps('approach', {'engage_on_contact_trial': False}), (7, 7))
+        self.assertEqual(worker.move_chunk_caps('migration', {'return_only': True}), (7, 7))
+        self.assertEqual(worker.move_chunk_caps('search', {'move_chunk_yards': {'search': 15}}), (12.0, 15.0))
+
+        # 2) Guard retreat tail sprints into guard cover while in combat, then returns cleanly to anchor
+        anchor = [-2445.0, -2060.0, 97.7301]
+        mid1 = [-2420.0, -2030.0, 98.0]
+        end = [-2372.26, -1950.79, 96.2]
+        to_ref = [anchor, mid1, end]
+        from_ref = [end, mid1, anchor]
+        pos = [list(anchor)]
+        t = [100.0]
+        step_n = [0]
+        moves = []
+
+        def drain():
+            # Combat drops after 2 outbound chunks inside guard cover!
+            in_c = step_n[0] < 2
+            return {
+                'self': {'guid': '9', 'health': 240 if in_c else 260, 'max_health': 486, 'ghost': False, 'in_combat': in_c},
+                'visible_objects': [],
+                'event_log': [],
+            }
+
+        def follow(chunk):
+            step_n[0] += 1
+            dest = [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]
+            t[0] += 4.0
+            return {'result': {'submittedPosition': dest + [0.0]}}
+
+        rec = worker.retreat_through_guard_tail(
+            to_refuge=to_ref,
+            from_refuge=from_ref,
+            safe_anchor=anchor,
+            self_guid='9',
+            get_pos=lambda: pos[0],
+            set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            drain_fn=drain,
+            follow_path_fn=follow,
+            record_move_fn=lambda ph, o, ch, act: moves.append((ph, act)),
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        self.assertEqual(rec['status'], 'cleared_and_returned')
+        self.assertTrue(rec['cleared_combat'])
+        self.assertTrue(rec['returned_to_anchor'])
+        self.assertGreaterEqual(rec['chunks_out'], 2)
+        self.assertGreaterEqual(rec['chunks_back'], 1)
+        self.assertEqual(pos[0], anchor)
+        self.assertTrue(any(ph == 'recovery_guard_tail' for ph, _ in moves))
+        self.assertTrue(any(ph == 'recovery_guard_return' for ph, _ in moves))
+
+        # 3) Verify 21_22_barrens_south.json has valid guard_retreat_tail, town_service, 45m window, zero .cache
+        p21 = ROOT / 'data/stages/21_22_barrens_south.json'
+        raw = p21.read_text(encoding='utf-8')
+        self.assertNotIn('.cache/', raw)
+        spec = json.loads(raw)
+        self.assertEqual(spec['field_seconds'], 2700)
+        self.assertTrue(spec['default_flags']['auto_loot'])
+        self.assertTrue(spec['default_flags']['auto_town_service'])
+        to_r, from_r = worker.resolve_guard_retreat_tail(spec)
+        self.assertIsNotNone(to_r)
+        self.assertIsNotNone(from_r)
+        self.assertEqual(spec['town_service']['vendor_entry'], 10380)
+
+    def test_observed_nav_query_escape_combat_safe_and_dead_reject(self):
+        state = {
+            'self': {'health': 180, 'max_health': 486, 'ghost': False, 'in_combat': True},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [{'guid': 'mob1', 'type_id': 3, 'health': 300}],
+            'event_log': [{'kind': 'attack_start', 'attack': {'attacker_guid': 'mob1', 'target_guid': '9'}}],
+        }
+        backend = types.SimpleNamespace(drain=lambda: state, cursor=722, self_guid='9')
+        records = []
+        # 1) Non-persistent ObservedNav refuses emergency escape queries (never spawns slow subprocesses in combat)
+        nav_non = obs_nav.ObservedNav(backend, '/bin/true', '/tmp', records.append, persistent=False)
+        with self.assertRaises(obs_nav.NavCandidateUnavailable):
+            nav_non.query_escape([0, 0, 0], [10, 0, 0])
+
+        # 2) Persistent ObservedNav allows query_escape while in combat & injured (while __call__ still yields!)
+        nav = obs_nav.ObservedNav(backend, '/bin/true', '/tmp', records.append, persistent=True)
+        nav._query_persistent = lambda cmd, timeout: {'status': 'PASS', 'surface_samples': [[0, 0, 0], [10, 0, 0]]}
+        with self.assertRaises(obs_nav.PlanningYield):
+            nav([0, 0, 0], [10, 0, 0])
+        res = nav.query_escape([0, 0, 0], [10, 0, 0], timeout=0.2)
+        self.assertEqual(res['status'], 'PASS')
+        self.assertEqual(records[-1]['phase'], 'emergency_escape_nav')
+
+        # 3) Dead/ghost aborts even query_escape cleanly
+        state['self']['health'] = 0
+        with self.assertRaises(obs_nav.PlanningYield):
+            nav.query_escape([0, 0, 0], [10, 0, 0], timeout=0.2)
+
+    def test_escape_geometry_metrics_and_corridor_across_stages(self):
+        # All 3 versioned stage base.back paths must be clean (not crooked, not bloated, inside corridor)
+        for rel in (
+            'data/stages/18_19_barrens_ne.json',
+            'data/stages/19_20_barrens_nw.json',
+            'data/stages/21_22_barrens_south.json',
+        ):
+            spec = json.loads((ROOT / rel).read_text(encoding='utf-8'))
+            back = spec['base']['back']
+            anc = spec['base']['login_anchor']
+            m = worker.escape_geometry_metrics(back, back[0], anc)
+            self.assertFalse(m['crooked'], f'{rel} base.back unexpectedly crooked: {m}')
+            self.assertFalse(m['bloated'], f'{rel} base.back unexpectedly bloated: {m}')
+            self.assertTrue(worker.in_escape_corridor(back, spec['bounds'], back))
+
+        # Out-of-corridor stray point is rejected
+        spec21 = json.loads((ROOT / 'data/stages/21_22_barrens_south.json').read_text(encoding='utf-8'))
+        bad_path = [spec21['base']['goal'], [-1500.0, -1500.0, 92.0], spec21['base']['login_anchor']]
+        self.assertFalse(worker.in_escape_corridor(bad_path, spec21['bounds'], spec21['base']['back']))
+
+        # Synthetic Z-shaped hairpin path is flagged as crooked
+        anc = [0.0, 0.0, 0.0]
+        zigzag = [
+            [0.0, 120.0, 0.0],
+            [0.0, 80.0, 0.0],
+            [20.0, 130.0, 0.0],  # 180-ish reversal away from anchor!
+            [20.0, 40.0, 0.0],
+            anc,
+        ]
+        m_zig = worker.escape_geometry_metrics(zigzag, zigzag[0], anc)
+        self.assertTrue(m_zig['crooked'])
+        self.assertGreaterEqual(m_zig['sharp_turns'], 2)
+        self.assertGreater(m_zig['max_away_yards'], 40.0)
+        self.assertTrue(m_zig['needs_straightening'])
+
+    def test_straighten_escape_scoring_avoids_adds_and_falls_back_cleanly(self):
+        import math
+        anchor = [0.0, 0.0, 0.0]
+        start = [0.0, 100.0, 0.0]
+        goal = [40.0, 60.0, 0.0]
+        bounds = [-20.0, 80.0, -10.0, 140.0]
+
+        def line_pts(a, b, step=2.0):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [[a[j] + (b[j] - a[j]) * i / n for j in range(3)] for i in range(n + 1)]
+
+        route_back = line_pts(goal, anchor)
+        # Crooked current escape: goes to (0, 60), reverses BACKWARD to (0, 130), then to goal -> anchor
+        crooked_raw = line_pts(start, [0.0, 60.0, 0.0]) + line_pts([0.0, 60.0, 0.0], [0.0, 130.0, 0.0])[1:] + line_pts([0.0, 130.0, 0.0], goal)[1:] + route_back[1:]
+        crooked_escape = {
+            'origin': list(start),
+            'points': [dict(zip(('x', 'y', 'z'), p)) for p in crooked_raw],
+            'safe_anchor': list(anchor),
+            'source': 'breadcrumb_test',
+        }
+        hostile = {3239}
+
+        def make_state(extra_mobs):
+            return {
+                'self': {'guid': '9', 'level': 21, 'health': 400, 'max_health': 486, 'ghost': False, 'in_combat': True},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [
+                    {'guid': 'att1', 'type_id': 3, 'entry': 3239, 'level': 21, 'health': 400,
+                     'movement': {'position_xyzo': [0.0, 112.0, 0.0, 0.0]}},
+                    *extra_mobs,
+                ],
+                'event_log': [{'kind': 'attack_start', 'attack': {'attacker_guid': 'att1', 'target_guid': '9'}}],
+            }
+
+        class FakeStraightNav:
+            persistent = True
+            def __init__(self, fail=False):
+                self.fail = fail
+            def reset(self):
+                pass
+            def query_escape(self, a, b, *, timeout=0.25):
+                if self.fail:
+                    raise obs_nav.NavCandidateUnavailable('timeout')
+                return {'status': 'PASS', 'surface_samples': line_pts(a, b)}
+            def __call__(self, a, b):
+                return self.query_escape(a, b)
+
+        # 1) Direct path has 1 extra same-level mob at (0, 50), while via-goal has 0 adds -> picks via-goal!
+        st_add = make_state([
+            {'guid': 'mob_mid', 'type_id': 3, 'entry': 3239, 'level': 21, 'health': 400,
+             'movement': {'position_xyzo': [0.0, 50.0, 0.0, 0.0]}},
+        ])
+        bk = types.SimpleNamespace(_nav=FakeStraightNav(), _densify=session.PureNetworkBackend._densify)
+        rebound, info = worker.straighten_escape(
+            escape=crooked_escape, actual=start, anchor=anchor, bounds=bounds,
+            route_back=route_back, reviewed_returns=[{'node': goal, 'path': route_back, 'source': 'reviewed_goal_return'}],
+            state=st_add, hostile=hostile, self_guid='9', now=1000, backend=bk, emergency=True,
+        )
+        self.assertIsNotNone(info)
+        self.assertEqual(info['new_hostile_adds'], 0)
+        self.assertEqual(info['after_sharp_turns'], 0)
+        self.assertNotIn('direct_anchor', info['source'])
+
+        # 2) Direct path clear of extra mobs -> picks direct_anchor (~100yd)!
+        st_clear = make_state([])
+        rebound2, info2 = worker.straighten_escape(
+            escape=crooked_escape, actual=start, anchor=anchor, bounds=bounds,
+            route_back=route_back, reviewed_returns=[{'node': goal, 'path': route_back, 'source': 'reviewed_goal_return'}],
+            state=st_clear, hostile=hostile, self_guid='9', now=1000, backend=bk, emergency=True,
+        )
+        self.assertIsNotNone(info2)
+        self.assertEqual(info2['source'], 'emergency_direct_anchor')
+        self.assertLessEqual(info2['after_yards'], 101.0)
+        self.assertEqual(info2['after_sharp_turns'], 0)
+
+        # 3) Nav timeout falls back cleanly without raising
+        bk_fail = types.SimpleNamespace(_nav=FakeStraightNav(fail=True), _densify=session.PureNetworkBackend._densify)
+        rebound3, info3 = worker.straighten_escape(
+            escape=crooked_escape, actual=start, anchor=anchor, bounds=bounds,
+            route_back=route_back, reviewed_returns=[],
+            state=st_clear, hostile=hostile, self_guid='9', now=1000, backend=bk_fail, emergency=True,
+        )
+        self.assertIsNone(info3)
+        self.assertIs(rebound3, crooked_escape)
+
+    def test_push_s1_real_replay_straightens_fatal_zigzag_retreat_with_resident_nav(self):
+        nav_bin = ROOT / '.cache/region_nav_resident'
+        mmaps = Path('/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps')
+        rpt_path = ROOT / 'results/pure_network/trial_level22_taurajo_push_20261128_s1.json'
+        pkt_path = ROOT / 'results/pure_network/agent_wow_bridge_level22_taurajo_push_20261128_s1.packets.json'
+        if not (nav_bin.is_file() and mmaps.is_dir() and rpt_path.is_file() and pkt_path.is_file()):
+            self.skipTest('resident nav or push_s1 real trace not available in this environment')
+
+        from agent_wow_surface_plan import hostile_entries_from_rows, load_world_rows
+        from agent_wow_worldstate import IncrementalWorld
+
+        spec = json.loads((ROOT / 'data/stages/21_22_barrens_south.json').read_text(encoding='utf-8'))
+        rpt = json.loads(rpt_path.read_text(encoding='utf-8'))
+        cap = json.loads(pkt_path.read_text(encoding='utf-8'))
+        iw = IncrementalWorld(cap['session_id'], '9')
+        st722 = iw.apply([p for p in cap['packets'] if p['sequence'] <= 722])
+        st722['transport_poll'] = {'caught_up': True}
+        st722['errors'] = []
+        now_ms = next(p['monotonic_ms'] for p in cap['packets'] if p['sequence'] == 722)
+        origin = list(rpt['moves'][43]['actual'][:3])
+        anchor = list(spec['base']['login_anchor'][:3])
+        route_back = spec['base']['back']
+        hostile = hostile_entries_from_rows(load_world_rows(spec.get('world_rows_file')))
+
+        # Reconstruct the exact crooked retreat trail taken in m[44..52] + rest to anchor
+        rec_pts = []
+        for m in rpt['moves'][44:]:
+            rec_pts.extend(m['points'])
+        # Connect m[52] end cleanly back via route_back so the crooked trail reaches anchor
+        crooked_tail = [dict(zip(('x', 'y', 'z'), p)) for p in route_back]
+        crooked_escape = {
+            'origin': origin,
+            'points': [dict(zip(('x', 'y', 'z'), origin))] + rec_pts + crooked_tail,
+            'safe_anchor': anchor,
+            'source': 'push_s1_actual_breadcrumb',
+        }
+        before_m = worker.escape_geometry_metrics(crooked_escape['points'], origin, anchor)
+        self.assertTrue(before_m['crooked'])
+        self.assertGreaterEqual(before_m['sharp_turns'], 2)
+        self.assertGreater(before_m['max_away_yards'], 50.0)
+
+        nav_logs = []
+        backend = types.SimpleNamespace(
+            drain=lambda: st722, cursor=722, self_guid='9',
+            _densify=session.PureNetworkBackend._densify,
+        )
+        nav = obs_nav.ObservedNav(backend, nav_bin, mmaps, nav_logs.append, persistent=True)
+        backend._nav = nav
+        try:
+            self.assertTrue(nav.warm(origin))  # warm mmap tile as main() does at startup
+            rebound, info = worker.straighten_escape(
+                escape=crooked_escape,
+                actual=origin,
+                anchor=anchor,
+                bounds=spec['bounds'],
+                route_back=route_back,
+                reviewed_returns=worker.build_reviewed_node_returns(spec),
+                state=st722,
+                hostile=hostile,
+                self_guid='9',
+                now=now_ms,
+                backend=backend,
+                emergency=True,
+                max_targets=5,
+                wall_budget=0.40,
+                query_timeout=0.25,
+            )
+            self.assertIsNotNone(info)
+            self.assertEqual(info['source'], 'emergency_direct_anchor')
+            self.assertEqual(info['after_sharp_turns'], 0)
+            self.assertLessEqual(info['after_max_away'], 2.0)
+            self.assertLess(info['after_yards'], 320.0)
+            self.assertEqual(info['new_hostile_adds'], 0)
+            self.assertEqual(info['high_level_adds'], 0)
+            self.assertLess(info['elapsed_ms'], 250.0)
+            self.assertTrue(worker.validate_escape_points(rebound['points'], origin, anchor))
+            self.assertTrue(worker.in_escape_corridor(rebound['points'], spec['bounds'], route_back))
+        finally:
+            nav.close()
+
+
+if __name__ == '__main__':
+    unittest.main()
