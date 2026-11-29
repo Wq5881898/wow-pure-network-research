@@ -14,6 +14,23 @@ def _dist2d(a, b):
     return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
 
 
+def _heading_penalty(here, target_pos, heading, max_penalty=45.0):
+    """Turn penalty in yards: 0 straight ahead, max_penalty/2 at 90 deg, max_penalty at 180 deg."""
+    if heading is None or max_penalty <= 0.0:
+        return 0.0
+    hx, hy = float(heading[0]), float(heading[1])
+    hn = math.hypot(hx, hy)
+    if hn < 1e-3:
+        return 0.0
+    dx = float(target_pos[0]) - float(here[0])
+    dy = float(target_pos[1]) - float(here[1])
+    dn = math.hypot(dx, dy)
+    if dn < 1e-3:
+        return 0.0
+    cos_sim = max(-1.0, min(1.0, (hx * dx + hy * dy) / (hn * dn)))
+    return float(max_penalty) * (1.0 - cos_sim) * 0.5
+
+
 def _tour_length(coords, order):
     n = len(order)
     if n < 2:
@@ -193,7 +210,13 @@ class SpawnPatrolMemory:
             matched['seen_count'] += 1
             matched['last_visited_at'] = float(now)
             if ground_pos is not None and self.inside(ground_pos):
-                matched['nav_pos'] = nav_xyz
+                cur_nav = matched.get('nav_pos')
+                if (
+                    not cur_nav
+                    or not self.inside(cur_nav)
+                    or _dist2d(nav_xyz, matched['pos']) + 1.0 < _dist2d(cur_nav, matched['pos'])
+                ):
+                    matched['nav_pos'] = nav_xyz
             if entry is not None and entry not in matched['entries']:
                 matched['entries'].append(entry)
             if level is not None and level not in matched['levels']:
@@ -308,7 +331,7 @@ class SpawnPatrolMemory:
             return (d_here + near_known_penalty, fp['id'])
         return min(candidates, key=score)
 
-    def next_destination(self, here, now):
+    def next_destination(self, here, now, *, heading=None, heading_penalty=45.0):
         """Return the next navigation target dict, or None if no valid point exists."""
         self.mark_nearby_visited(here, now)
 
@@ -372,7 +395,13 @@ class SpawnPatrolMemory:
             bwd = next((tour_spots[(anchor_idx - step) % n] for step in range(1, n + 1)
                         if tour_spots[(anchor_idx - step) % n]['id'] in due_ids), None)
             if fwd is not None and bwd is not None:
-                chosen = fwd if _dist2d(here, fwd['nav_pos']) <= _dist2d(here, bwd['nav_pos']) else bwd
+                fwd_cost = _dist2d(here, fwd['nav_pos']) + _heading_penalty(
+                    here, fwd['nav_pos'], heading, heading_penalty
+                )
+                bwd_cost = _dist2d(here, bwd['nav_pos']) + _heading_penalty(
+                    here, bwd['nav_pos'], heading, heading_penalty
+                )
+                chosen = fwd if fwd_cost <= bwd_cost else bwd
             else:
                 chosen = fwd or bwd or due_spots[0]
             return {

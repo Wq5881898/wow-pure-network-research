@@ -1,6 +1,7 @@
 """Tests for reusable, zero-.cache-dependency rectangle worker, session, and stage assets."""
 import ast
 import json
+import math
 import sys
 import types
 import unittest
@@ -1042,6 +1043,270 @@ class ReusableRectangleTests(unittest.TestCase):
             self.assertLess(info['elapsed_ms'], 250.0)
             self.assertTrue(worker.validate_escape_points(rebound['points'], origin, anchor))
             self.assertTrue(worker.in_escape_corridor(rebound['points'], spec['bounds'], route_back))
+        finally:
+            nav.close()
+
+    def test_neutral_transient_range_cooldown_and_safety_blacklist_preserved(self):
+        # Transient range/timing drift (common on wandering neutral mobs like 3466)
+        # uses the short adaptive ladder (2 -> 5 -> 20s) instead of 45s blacklist.
+        streaks = {}
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'dispatch_distance_exceeds_5', 'zebra1', streaks, 100.0, adaptive=True
+            ),
+            2.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'preconditions_not_met', 'zebra1', streaks, 106.0, adaptive=True,
+                detail={'reason': 'prestart_range_exceeds_start_range'},
+            ),
+            5.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'preconditions_not_met', 'zebra1', streaks, 115.0, adaptive=True,
+                detail={'reason': 'contact_age_exceeds_500ms'},
+            ),
+            20.0,
+        )
+        # Rollback toggle restores exact legacy 45s cooldown
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'dispatch_distance_exceeds_5', 'zebra2', {}, 100.0,
+                adaptive=True, transient_range_short_cooldown=False,
+            ),
+            45,
+        )
+        # Safety-critical rejections MUST keep the full 45s blacklist untouched
+        for safe_reason, detail in [
+            ('neighbor_risk_rejected', None),
+            ('exit_live_risk_at_dispatch', None),
+            ('short_step_live_risk', None),
+            ('preconditions_not_met', {'reason': 'prestart_low_health_out_of_combat'}),
+            ('preconditions_not_met', {'reason': 'contact_attacker_mismatch'}),
+            ('preconditions_not_met', None),
+        ]:
+            self.assertEqual(
+                worker.failure_cooldown_seconds(
+                    safe_reason, 'mob_safe', {}, 200.0, adaptive=True, detail=detail
+                ),
+                45,
+                f'{safe_reason}/{detail} must retain 45s safety blacklist',
+            )
+
+    def test_visible_patrol_hint_planning_and_anti_add_guards(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        spec_path = ROOT / 'data/stages/21_22_barrens_south.json'
+        worker.configure('fixture_hint', spec_path, char_guid='9')
+        worker.P.update(json.loads(spec_path.read_text(encoding='utf-8')).get('default_flags') or {})
+        worker.P['start_level'] = 22
+        worker.P['stop_level'] = 23
+
+        here = [-2530.0, -1900.0, 92.0]
+        hostile = {3239}
+
+        def straight_surface(a, b):
+            dist = math.hypot(b[0] - a[0], b[1] - a[1])
+            steps = max(2, int(math.ceil(dist / 2.0)))
+            return [
+                {'x': a[0] + (b[0] - a[0]) * i / steps,
+                 'y': a[1] + (b[1] - a[1]) * i / steps,
+                 'z': a[2] + (b[2] - a[2]) * i / steps}
+                for i in range(steps + 1)
+            ]
+
+        def assess_fn(st, origin, ps, target=None):
+            opts = {'selected_min': 1} if target else {}
+            return not any(
+                x['blocked']
+                for x in worker.assess(st, origin, ps, target, hostile, 1000.0, set(), **opts)
+            )
+
+        def make_mob(guid, entry, lv, x, y, z=92.0):
+            return {
+                'guid': guid, 'type_id': 3, 'entry': entry, 'rank': 0,
+                'level': lv, 'health': 500, 'max_health': 500,
+                'movement': {'position_xyzo': [x, y, z, 0.0]},
+            }
+
+        def make_state(mobs):
+            return {
+                'self': {'guid': '9', 'level': 22, 'health': 1194, 'max_health': 1194, 'in_combat': False, 'ghost': False},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': mobs,
+                'event_log': [],
+            }
+
+        # 1) Hostile 3239 in 30-38yd deadzone (33yd north): trimmed leg stops in [20.5, 23.5]yd safely!
+        st1 = make_state([make_mob('mob_deadzone', 3239, 21, -2530.0, -1867.0)])
+        leg1, atts1 = worker.plan_visible_patrol_leg(
+            st1, here, 1000.0, set(), {}, {}, 10.0,
+            hostile=hostile, heading=(0.0, 10.0),
+            surface_fn=straight_surface, assess_path_fn=assess_fn,
+        )
+        self.assertIsNotNone(leg1)
+        self.assertEqual(leg1['unit']['guid'], 'mob_deadzone')
+        end_d = math.hypot(leg1['points'][-1]['x'] - (-2530.0), leg1['points'][-1]['y'] - (-1867.0))
+        self.assertGreaterEqual(end_d, worker.VISIBLE_PATROL_HINT_HOSTILE_MIN_SAFE)
+        self.assertLessEqual(end_d, worker.VISIBLE_PATROL_HINT_HOSTILE_STANDOFF + 0.1)
+
+        # 2) ANTI-ADD GUARD: a 2nd hostile 3239 standing near the path MUST block mob_deadzone!
+        st2 = make_state([
+            make_mob('mob_deadzone', 3239, 21, -2530.0, -1867.0),
+            make_mob('mob_guard_add', 3239, 21, -2518.0, -1885.0),
+        ])
+        hint_bl = {}
+        leg2, atts2 = worker.plan_visible_patrol_leg(
+            st2, here, 1000.0, set(), {}, hint_bl, 10.0,
+            hostile=hostile, heading=(0.0, 10.0),
+            surface_fn=straight_surface, assess_path_fn=assess_fn,
+        )
+        self.assertIsNone(leg2)
+        self.assertIn('mob_deadzone', hint_bl)
+        self.assertTrue(any(a['status'] == 'preflight blocked' for a in atts2))
+
+        # 3) OVER-LEVEL GUARD: an over-level hostile mob is NEVER exempted!
+        worker.P['level_band'] = [1, 25]
+        st3 = make_state([make_mob('mob_overlv', 3239, 24, -2530.0, -1867.0)])
+        leg3, _ = worker.plan_visible_patrol_leg(
+            st3, here, 1000.0, set(), {}, {}, 10.0,
+            hostile=hostile, heading=(0.0, 10.0),
+            surface_fn=straight_surface, assess_path_fn=assess_fn,
+        )
+        self.assertIsNone(leg3)
+        worker.P['level_band'] = [1, 21]
+
+        # 4) OUT-OF-BOUNDS & BLACKLISTED mobs are ignored; isolated forward neutral 3466 is chosen
+        st4 = make_state([
+            make_mob('mob_oob', 3466, 20, -2625.0, -1900.0),       # outside bounds x < -2615
+            make_mob('mob_bl', 3466, 20, -2530.0, -1865.0),        # blacklisted in retry_at
+            make_mob('mob_back', 3466, 20, -2530.0, -1940.0),      # 40yd behind
+            make_mob('mob_fwd', 3466, 20, -2530.0, -1855.0),       # 45yd straight ahead
+        ])
+        leg4, _ = worker.plan_visible_patrol_leg(
+            st4, here, 1000.0, set(), {'mob_bl': 999.0}, {}, 10.0,
+            hostile=hostile, heading=(0.0, 10.0),
+            surface_fn=straight_surface, assess_path_fn=assess_fn,
+        )
+        self.assertIsNotNone(leg4)
+        self.assertEqual(leg4['unit']['guid'], 'mob_fwd')
+        self.assertLessEqual(
+            math.hypot(leg4['points'][-1]['x'] - (-2530.0), leg4['points'][-1]['y'] - (-1855.0)),
+            worker.VISIBLE_PATROL_HINT_NEUTRAL_STANDOFF + 0.1,
+        )
+
+    def test_level23_real_packet_replay_eliminates_uturn_and_deadzone_with_resident_nav(self):
+        nav_bin = ROOT / '.cache/region_nav_resident'
+        mmaps = Path('/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps')
+        s1_rpt = ROOT / 'results/pure_network/trial_level23_taurajo_20261129_s1.json'
+        s1_pkt = ROOT / 'results/pure_network/agent_wow_bridge_level23_taurajo_20261129_s1.packets.json'
+        s3_rpt = ROOT / 'results/pure_network/trial_level23_taurajo_20261129_s3.json'
+        s3_pkt = ROOT / 'results/pure_network/agent_wow_bridge_level23_taurajo_20261129_s3.packets.json'
+        if not all(p.exists() for p in (nav_bin, mmaps, s1_rpt, s1_pkt, s3_rpt, s3_pkt)):
+            self.skipTest('resident nav or level23 real traces not available in this environment')
+
+        from agent_wow_surface_plan import hostile_entries_from_rows, load_world_rows
+        from agent_wow_worldstate import IncrementalWorld
+
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        spec_path = ROOT / 'data/stages/21_22_barrens_south.json'
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        worker.configure('replay_l23_test', spec_path, char_guid='9')
+        worker.P.update(spec.get('default_flags') or {})
+        worker.P['start_level'] = 22
+        worker.P['stop_level'] = 23
+        hostile = hostile_entries_from_rows(load_world_rows(spec.get('world_rows_file')))
+
+        backend = types.SimpleNamespace(
+            drain=lambda: None, cursor=0, self_guid='9',
+            _densify=session.PureNetworkBackend._densify,
+        )
+        nav = obs_nav.ObservedNav(
+            backend, nav_bin, mmaps, lambda *a: None,
+            persistent=True, min_health_ratio=worker.search_hp_ratio(),
+        )
+        backend._nav = nav
+        try:
+            self.assertTrue(nav.warm([-2500.0, -1890.0, 92.0]))
+
+            def replay_frame(rpt_path, pkt_path, move_idx):
+                rpt = json.loads(rpt_path.read_text(encoding='utf-8'))
+                cap = json.loads(pkt_path.read_text(encoding='utf-8'))
+                cur = rpt['moves'][move_idx]['cursor']
+                iw = IncrementalWorld(cap['session_id'], '9')
+                batch = [p for p in cap['packets'] if p['sequence'] <= cur]
+                st = None
+                for i in range(0, len(batch), 500):
+                    st = iw.apply(batch[i:i + 500])
+                st['transport_poll'] = {'caught_up': True}
+                st['errors'] = []
+                now_ms = batch[-1]['monotonic_ms']
+                prev_m = rpt['moves'][move_idx - 1]
+                origin = list(prev_m['actual'][:3])
+                v_prev = (prev_m['actual'][0] - prev_m['origin'][0], prev_m['actual'][1] - prev_m['origin'][1])
+                return st, now_ms, origin, v_prev
+
+            # Case A: s1 move[560] (old: 172.9 deg U-turn with 3239 0.5 deg dead ahead at 31.7yd)
+            # Case B: s3 move[44]  (old: 3239 at 31.2yd preflight-blocked 4 spots, forcing 125.6 deg U-turn)
+            for rpt_p, pkt_p, mi, expected_entry in [
+                (s1_rpt, s1_pkt, 560, 3239),
+                (s3_rpt, s3_pkt, 44, 3239),
+            ]:
+                st, now_ms, origin, v_prev = replay_frame(rpt_p, pkt_p, mi)
+                # Baseline scan_candidates (30yd) sees nothing
+                self.assertEqual(worker.scan_candidates(st, origin, now_ms, set(), {}, 100.0), [])
+
+                def _sf(a, pt):
+                    backend.drain = lambda: st
+                    nav.reset()
+                    return worker.surface(backend, a, pt)
+
+                def _af(s, here, ps, target=None):
+                    opts = {'selected_min': 1} if target else {}
+                    return not any(
+                        x['blocked']
+                        for x in worker.assess(s, here, ps, target, hostile, now_ms, set(), **opts)
+                    )
+
+                leg, _ = worker.plan_visible_patrol_leg(
+                    st, origin, now_ms, set(), {}, {}, 100.0,
+                    hostile=hostile, heading=v_prev, surface_fn=_sf, assess_path_fn=_af,
+                )
+                self.assertIsNotNone(leg)
+                self.assertEqual(leg['target_entry'], expected_entry)
+                end_pt = leg['points'][-1]
+                end_d = math.hypot(end_pt['x'] - leg['target'][0], end_pt['y'] - leg['target'][1])
+                self.assertGreaterEqual(end_d, worker.VISIBLE_PATROL_HINT_HOSTILE_MIN_SAFE)
+                self.assertLessEqual(end_d, worker.VISIBLE_PATROL_HINT_HOSTILE_STANDOFF + 0.2)
+                # Heading stays forward (< 30 deg), eliminating the 125-173 deg U-turn!
+                v_new = (end_pt['x'] - origin[0], end_pt['y'] - origin[1])
+                cos_sim = (v_prev[0] * v_new[0] + v_prev[1] * v_new[1]) / (math.hypot(*v_prev) * math.hypot(*v_new))
+                self.assertGreater(cos_sim, 0.85)
+
+                # Anti-add negative replay: inject a 2nd hostile 3239 beside the exact Detour leg midpoint -> MUST reject!
+                mid = leg['points'][len(leg['points']) // 2]
+                st_ambush = dict(st, visible_objects=list(st['visible_objects']) + [{
+                    'guid': 'synthetic_ambush_3239', 'type_id': 3, 'entry': 3239, 'rank': 0,
+                    'level': 21, 'health': 532, 'max_health': 532,
+                    'movement': {'position_xyzo': [mid['x'] + 6.0, mid['y'], mid['z'], 0.0]},
+                }])
+                def _sf_ambush(a, pt):
+                    backend.drain = lambda: st_ambush
+                    nav.reset()
+                    return worker.surface(backend, a, pt)
+                leg_ambush, atts_ambush = worker.plan_visible_patrol_leg(
+                    st_ambush, origin, now_ms, set(), {}, {}, 100.0,
+                    hostile=hostile, heading=v_prev, surface_fn=_sf_ambush, assess_path_fn=_af,
+                )
+                self.assertTrue(
+                    leg_ambush is None or leg_ambush['unit']['guid'] != leg['unit']['guid'],
+                    'hint leg must reject original target when a 2nd hostile mob ambushes the path',
+                )
+                self.assertTrue(any(a['status'] == 'preflight blocked' for a in atts_ambush))
         finally:
             nav.close()
 

@@ -93,14 +93,47 @@ def target_engage_min_ratio(player_level, target_level):
 TRANSIENT_APPROACH_REASONS=frozenset({
     'reapproach_not_short','reapproach_path_not_short','reapproach_limit','approach_move_rejected',
 })
+TRANSIENT_PRECONDITION_REASONS=frozenset({
+    'prestart_range_exceeds_start_range',
+    'contact_age_exceeds_500ms',
+    'contact_motion_sequence_changed',
+})
+TRANSIENT_RANGE_OUTCOMES=frozenset({
+    'target_left_melee',
+    'target_outside_bounds_range_or_eligibility',
+    'dispatch_distance_exceeds_5',
+    'dispatch_contact_stale_precheck',
+})
 BLOCKER_UNLOCKABLE_REASONS=frozenset({
     'target_outside_bounds_range_or_eligibility','target_left_melee',
+    'dispatch_distance_exceeds_5',
 })
 
-def failure_cooldown_seconds(reason, guid, streaks, now, default_seconds=FAILURE_BLACKLIST_SECONDS, *, adaptive=False):
+VISIBLE_PATROL_HINT_MAX_RADIUS = 75.0
+VISIBLE_PATROL_HINT_HOSTILE_STANDOFF = 23.5
+VISIBLE_PATROL_HINT_HOSTILE_MIN_SAFE = 20.5
+VISIBLE_PATROL_HINT_NEUTRAL_STANDOFF = 20.0
+VISIBLE_PATROL_HINT_BLOCK_TTL = 15.0
+
+def failure_cooldown_seconds(
+    reason, guid, streaks, now, default_seconds=FAILURE_BLACKLIST_SECONDS,
+    *, adaptive=False, detail=None, transient_range_short_cooldown=True,
+):
     if not adaptive:
         return default_seconds
-    if reason in ('target_left_melee','target_outside_bounds_range_or_eligibility'):
+    is_legacy_transient = reason in ('target_left_melee','target_outside_bounds_range_or_eligibility')
+    is_extended_transient = (
+        transient_range_short_cooldown
+        and (
+            reason in TRANSIENT_RANGE_OUTCOMES
+            or (
+                reason == 'preconditions_not_met'
+                and isinstance(detail, dict)
+                and detail.get('reason') in TRANSIENT_PRECONDITION_REASONS
+            )
+        )
+    )
+    if is_legacy_transient or is_extended_transient:
         prev_count,prev_ts=streaks.get(guid,(0,-1e9))
         count=prev_count+1 if now-prev_ts<=30 else 1
         streaks[guid]=(count,now)
@@ -108,6 +141,185 @@ def failure_cooldown_seconds(reason, guid, streaks, now, default_seconds=FAILURE
     if reason in TRANSIENT_APPROACH_REASONS:
         return 8.0
     return default_seconds
+
+def _patrol_heading_penalty(here, target_pos, heading, max_penalty=25.0):
+    if heading is None or max_penalty <= 0.0:
+        return 0.0
+    hx, hy = float(heading[0]), float(heading[1])
+    hn = math.hypot(hx, hy)
+    if hn < 1e-3:
+        return 0.0
+    dx = float(target_pos[0]) - float(here[0])
+    dy = float(target_pos[1]) - float(here[1])
+    dn = math.hypot(dx, dy)
+    if dn < 1e-3:
+        return 0.0
+    cos_sim = max(-1.0, min(1.0, (hx * dx + hy * dy) / (hn * dn)))
+    return float(max_penalty) * (1.0 - cos_sim) * 0.5
+
+def trim_path_for_visible_hint(ps, dest, standoff, *, min_safe_dist=0.0):
+    """Trim a Detour path toward a visible mob so search stops at `standoff` without dipping under `min_safe_dist`."""
+    if not ps or len(ps) < 2:
+        return None
+    trimmed = [ps[0]]
+    for p in ps[1:]:
+        d_dest = math.hypot(p['x'] - dest[0], p['y'] - dest[1])
+        if min_safe_dist > 0.0 and d_dest < min_safe_dist:
+            break
+        trimmed.append(p)
+        if d_dest <= standoff:
+            break
+    if len(trimmed) < 2:
+        return None
+    if math.hypot(trimmed[-1]['x'] - trimmed[0]['x'], trimmed[-1]['y'] - trimmed[0]['y']) < 1.5:
+        return None
+    start_d = math.hypot(trimmed[0]['x'] - dest[0], trimmed[0]['y'] - dest[1])
+    end_d = math.hypot(trimmed[-1]['x'] - dest[0], trimmed[-1]['y'] - dest[1])
+    if end_d >= start_d - 1.0:
+        return None
+    return trimmed
+
+def select_visible_patrol_hints(
+    state, here, now, excluded, retry_at, hint_blocked_until, clock,
+    *, hostile=(), heading=None, max_radius=VISIBLE_PATROL_HINT_MAX_RADIUS,
+    heading_penalty=25.0, max_candidates=3,
+):
+    """Rank visible in-bounds mobs beyond scan radius (up to `max_radius`) for safe patrol guidance."""
+    self_guid = current_char_guid()
+    cur_lv = (state.get('self') or {}).get('level')
+    if not inside(here):
+        return []
+    scan_r = float(P.get('preferred_scan_radius', P.get('attack_radius', 30)))
+    min_r = max(VISIBLE_PATROL_HINT_HOSTILE_STANDOFF + 1.0, scan_r - 1.0)
+    band = P.get('target_band')
+    hostile_positions = []
+    for o in state.get('visible_objects', ()):
+        if o.get('type_id') != 3 or (o.get('health') or 0) <= 0 or not o.get('movement'):
+            continue
+        if o.get('entry') in hostile:
+            hp_pos, _ = estimated_position(o, now)
+            hostile_positions.append((o['guid'], hp_pos))
+    rows = []
+    for o in state.get('visible_objects', ()):
+        if (
+            o.get('entry') not in P.get('entries', (3248, 4127))
+            or not o.get('movement')
+            or occupied(o, self_guid)
+            or o['guid'] in excluded
+            or clock < retry_at.get(o['guid'], 0)
+            or clock < hint_blocked_until.get(o['guid'], 0)
+        ):
+            continue
+        if not candidate_identity(o, defending=False, player_level=cur_lv):
+            continue
+        pos, source = estimated_position(o, now)
+        if not inside(pos):
+            continue
+        if band is not None and not (band[0] <= pos[0] <= band[1] and band[2] <= pos[1] <= band[3]):
+            continue
+        distance = math.dist(pos, here)
+        if not (min_r < distance <= float(max_radius)):
+            continue
+        nearby_hostiles = sum(
+            1 for hg, hp in hostile_positions
+            if hg != o['guid'] and math.dist(hp, pos) < 22.0
+        )
+        rank = distance + nearby_hostiles * 30.0 + _patrol_heading_penalty(here, pos, heading, heading_penalty)
+        rows.append((rank, distance, o, pos, source, nearby_hostiles))
+    rows.sort(key=lambda r: (r[0], r[1], str(r[2]['guid'])))
+    return [
+        {
+            'rank': round(r[0], 2),
+            'distance': r[1],
+            'unit': r[2],
+            'pos': r[3],
+            'source': r[4],
+            'nearby_hostiles': r[5],
+        }
+        for r in rows[:max_candidates]
+    ]
+
+def plan_visible_patrol_leg(
+    state, here, now, excluded, retry_at, hint_blocked_until, clock,
+    *, hostile, heading, surface_fn, assess_path_fn, projection_failures=None,
+    max_radius=None, max_candidates=3, block_ttl=VISIBLE_PATROL_HINT_BLOCK_TTL,
+):
+    """Try up to `max_candidates` visible in-bounds mobs (beyond scan radius) and return
+    `(leg_dict, attempts)` for the first safe Detour guidance leg, or `(None, attempts)`."""
+    eff_radius = float(
+        P.get('visible_patrol_hint_radius', VISIBLE_PATROL_HINT_MAX_RADIUS)
+        if max_radius is None else max_radius
+    )
+    hints = select_visible_patrol_hints(
+        state, here, now, excluded, retry_at, hint_blocked_until, clock,
+        hostile=hostile, heading=heading, max_radius=eff_radius,
+        max_candidates=max_candidates,
+    )
+    attempts = []
+    self_lv = int(((state or {}).get('self') or {}).get('level') or 0)
+    s_seg, s_tot = move_chunk_caps('search', P)
+    for cand in hints:
+        unit = cand['unit']
+        guid = unit['guid']
+        pos = list(cand['pos'][:3])
+        key = f"hint:{guid}"
+        base_att = {
+            'edge': key,
+            'kind': 'visible_hint',
+            'mode': 'patrol',
+            'origin': here,
+            'target': pos,
+            'target_entry': unit.get('entry'),
+            'target_distance': round(cand['distance'], 1),
+        }
+        if projection_failures is not None and projection_failures.contains(here, pos):
+            hint_blocked_until[guid] = clock + float(block_ttl)
+            continue
+        try:
+            ps_full = surface_fn(here, pos)
+        except PlanningYield as exc:
+            attempts.append({**base_att, 'status': 'planning_yield', 'reason': str(exc)})
+            return None, attempts
+        except RuntimeError as exc:
+            if projection_failures is not None:
+                projection_failures.record(here, pos, exc)
+            hint_blocked_until[guid] = clock + float(block_ttl)
+            attempts.append({**base_att, 'status': 'nav_rejected', 'reason': str(exc)})
+            continue
+        is_hostile = unit.get('entry') in hostile
+        standoff = (
+            float(P.get('visible_patrol_hint_standoff', VISIBLE_PATROL_HINT_HOSTILE_STANDOFF))
+            if is_hostile else VISIBLE_PATROL_HINT_NEUTRAL_STANDOFF
+        )
+        min_safe = VISIBLE_PATROL_HINT_HOSTILE_MIN_SAFE if is_hostile else 0.0
+        ps = trim_path_for_visible_hint(ps_full, pos, standoff, min_safe_dist=min_safe)
+        if not ps or not field_path(here, ps):
+            hint_blocked_until[guid] = clock + float(block_ttl)
+            attempts.append({**base_att, 'status': 'hint_trim_rejected'})
+            continue
+        assess_tgt = unit if (is_hostile and int(unit.get('level') or 99) <= self_lv) else None
+        first_chunk = next(iter(_chunks(ps, here, max_segment=s_seg, max_total=s_tot)), None)
+        if (
+            not first_chunk
+            or not assess_path_fn(state, here, first_chunk, assess_tgt)
+            or not assess_path_fn(state, here, ps, assess_tgt)
+        ):
+            hint_blocked_until[guid] = clock + float(block_ttl)
+            attempts.append({**base_att, 'status': 'preflight blocked'})
+            continue
+        return {
+            'key': key,
+            'kind': 'visible_hint',
+            'mode': 'patrol',
+            'unit': unit,
+            'target': pos,
+            'target_entry': unit.get('entry'),
+            'target_distance': round(cand['distance'], 1),
+            'is_hostile': is_hostile,
+            'points': ps,
+            'assess_target': assess_tgt,
+        }, attempts
+    return None, attempts
 
 def clear_transient_blocker_blacklists(blockers, retry_at, retry_reasons, *, max_distance=None):
     """Unlock targets cooled off for edge/range drift once they walk inside attack range and block patrol."""
@@ -1615,7 +1827,7 @@ def main():
     b=session.PureNetworkBackend(RUN,self_guid=self_guid);report=R/f'trial_{RUN}.json'
     combat_rot=WarriorCombat(b,self_guid=self_guid) if P.get('warrior_combat') else None
     static_spawns=(P.get('area_inventory') or {}).get('spawns') or [r for r in world_rows if 'x' in r and r['entry'] in P.get('entries',(3248,4127)) and r.get('rank',0)==0 and inside([r['x'],r['y']])]
-    d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'in_session_resume':in_session_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
+    d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'visible_patrol_hint':bool(P.get('visible_patrol_hint',True)),'patrol_heading_inertia':bool(P.get('patrol_heading_inertia',True)),'transient_range_short_cooldown':bool(P.get('transient_range_short_cooldown',True)),'in_session_resume':in_session_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
     auto_loot_enabled=bool(P.get('auto_loot'))
     loot_bags_full=False
     loot_stats={'enabled':auto_loot_enabled,'attempts':0,'looted_corpses':0,'empty_corpses':0,'items_taken':0,'by_entry':{},'bags_full':False,'interrupted':0}
@@ -1649,8 +1861,9 @@ def main():
         if risks:d['last_path_blockers']=risks
         return not risks
     pending_search=None
-    def move(ps,phase,target=None,edge_id=None,on_search_step=None):
-        nonlocal pending_search,escape
+    last_search_heading=None
+    def move(ps,phase,target=None,edge_id=None,on_search_step=None,hint_target=None):
+        nonlocal pending_search,escape,last_search_heading
         here=list(b.submitted_position[:3]);is_field=phase in ('search','approach')
         d.pop('movement_stop',None)
         def stopped(reason,**kw):
@@ -1670,13 +1883,32 @@ def main():
             if stop_requested['reason']:return stopped(stop_requested['reason'])
             if is_field and not healthy_search(state):return stopped('field_state_or_budget')
             live=None
+            hint_assess=None
             if target:
                 live=next((o for o in state['visible_objects'] if o['guid']==target['guid']),None)
                 if not live or occupied(live,self_guid):return stopped('target_became_ineligible')
                 ref=estimated_position(live,b.stream_now())[0]
                 if not allowed(live,ref,here,player_level=me.get('level')):return stopped('target_became_ineligible')
                 if P.get('short_step_approach') and math.dist(here,ref)<=(2.5 if P.get('engage_on_contact_trial') else 5):return True
-            if not _chunk_ok(chunk,here) or not assess_path(state,here,chunk,live):
+            elif phase=='search' and hint_target is not None:
+                hint_live=next((o for o in state['visible_objects'] if o['guid']==hint_target['guid']),None)
+                if not hint_live or occupied(hint_live,self_guid) or not candidate_identity(hint_live,defending=False,player_level=me.get('level')):
+                    return stopped('hint_target_gone')
+                hint_ref=estimated_position(hint_live,b.stream_now())[0]
+                if not inside(hint_ref):
+                    return stopped('hint_target_outside')
+                scan_r=float(P.get('preferred_scan_radius',P.get('attack_radius',30)))
+                if math.dist(here,hint_ref)<=scan_r:
+                    action,view=search_boundary(state,here,healthy_search,scan)
+                    if action=='select':
+                        d.setdefault('search_yields',[]).append({'origin':here,'cursor':b.cursor,'edge':edge_id,'remaining_chunks':len(chunks)-index,'eligible':[v[1]['guid'] for v in view]})
+                        return 'select'
+                if hint_live.get('entry') in hostile:
+                    if int(hint_live.get('level') or 99)<=int(me.get('level') or 0):
+                        if min(math.hypot(p['x']-hint_ref[0],p['y']-hint_ref[1]) for p in chunk)<VISIBLE_PATROL_HINT_HOSTILE_MIN_SAFE:
+                            return stopped('hint_chunk_near_hostile')
+                        hint_assess=hint_live
+            if not _chunk_ok(chunk,here) or not assess_path(state,here,chunk,live if target else hint_assess):
                 d['movement_stop']={'phase':phase,'origin':here,'destination':xyz(chunk[-1]),'reason':'bridge or live path risk gate','cursor':b.cursor};return False
             prepared=[]
             if phase=='approach' and P.get('check_approach_chunk_exit') and not P.get('engage_on_contact_trial'):
@@ -1716,6 +1948,8 @@ def main():
                 if phase=='approach' and math.dist(actual,xyz(ps[-1]))<=.15:return True
                 return stopped('combat_after_accepted_landing',actual=actual)
             if phase=='search':
+                if math.hypot(actual[0]-here[0],actual[1]-here[1])>=2.0:
+                    last_search_heading=(actual[0]-here[0],actual[1]-here[1])
                 if escape and healthy_search(state):
                     compacted,compact_info=compact_escape(escape,actual,anchor,state,assess_path,reviewed_node_returns)
                     if compact_info:
@@ -1732,7 +1966,8 @@ def main():
                     return 'select' if rest else 'select_at_end'
         return True
     def retreat():
-        nonlocal escape
+        nonlocal escape,last_search_heading
+        last_search_heading=None
         assert escape and math.dist(b.submitted_position[:3],escape['origin'])<=.15
         def _face_for_hamstring(angle):
             b.rpc('bridge.face',{'angle':float(angle)})
@@ -2219,7 +2454,7 @@ def main():
                 )
             d['spawn_patrol']=spawn_patrol.to_dict()
         deadline=time.monotonic()+P['field_seconds'];d['field_start']=time.time();kills=0;excluded=set();attempted=set();attempted_connectors=set();d['patrol_attempts']=[];d['contact_attempts']=[]
-        last_progress=time.monotonic();last_kill=None;waited_kill=None;retry_at={};retry_reasons={};failure_streaks={}
+        last_progress=time.monotonic();last_kill=None;waited_kill=None;retry_at={};retry_reasons={};failure_streaks={};hint_blocked_until={}
         last_nav_compact_move=0
         recovery_incoming_handoff=False
         session_resumes=0
@@ -2277,9 +2512,42 @@ def main():
                 else:
                     refresh_escape_shortcut(st, actual, force=False)
         def dynamic_patrol_step(here):
+            if P.get('visible_patrol_hint',True):
+                st_hint=b.drain()
+                if not healthy_search(st_hint):
+                    return False
+                heading_use=last_search_heading if P.get('patrol_heading_inertia',True) else None
+                def _hint_surface(a,pt):
+                    b._nav.reset();return surface(b,a,pt)
+                hint_leg,hint_attempts=plan_visible_patrol_leg(
+                    st_hint,here,b.stream_now(),excluded,retry_at,hint_blocked_until,time.monotonic(),
+                    hostile=hostile,heading=heading_use,surface_fn=_hint_surface,
+                    assess_path_fn=assess_path,projection_failures=projection_failures,
+                )
+                for att in hint_attempts:
+                    d['patrol_attempts'].append({**att,'cursor':b.cursor})
+                if any(att.get('status')=='planning_yield' for att in hint_attempts):
+                    return False
+                if hint_leg is not None:
+                    moved=move(hint_leg['points'],'search',edge_id=hint_leg['key'],on_search_step=on_dynamic_search_step,hint_target=hint_leg['unit'])
+                    actual=list(b.submitted_position[:3])
+                    spawn_patrol.mark_nearby_visited(actual,time.monotonic())
+                    d['patrol_attempts'].append({
+                        'edge':hint_leg['key'],'kind':'visible_hint','mode':'patrol',
+                        'origin':here,'target':hint_leg['target'],
+                        'target_entry':hint_leg['target_entry'],'target_distance':hint_leg['target_distance'],
+                        'actual':actual,'status':moved if isinstance(moved,str) else 'arrived' if moved else 'stopped during move',
+                        'cursor':b.cursor,
+                    })
+                    d['spawn_patrol']=spawn_patrol.to_dict()
+                    if moved is False and math.dist(actual,here)<=.15:
+                        hint_blocked_until[hint_leg['unit']['guid']]=time.monotonic()+VISIBLE_PATROL_HINT_BLOCK_TTL
+                    elif moved or math.dist(actual,here)>.15:
+                        return moved or True
             for _ in range(6):
                 now_mono=time.monotonic()
-                dest=spawn_patrol.next_destination(here,now_mono)
+                heading_use=last_search_heading if P.get('patrol_heading_inertia',True) else None
+                dest=spawn_patrol.next_destination(here,now_mono,heading=heading_use)
                 if dest is None:
                     return False
                 target_pt=dest['point']
@@ -2564,6 +2832,7 @@ def main():
                         if safe and time.monotonic()<min(deadline,last_progress+no_progress):
                             attempted.clear();attempted_connectors.clear();completed_edges.clear()
                             if spawn_patrol is not None:spawn_patrol.blocked_until.clear()
+                            hint_blocked_until.clear()
                             continue
                         if not safe and (add_trial or P.get('engage_on_contact_trial')) and (b.state['self']['in_combat'] is not False or directed_attacker_ids(b.state,self_guid)):
                             continue
@@ -2611,7 +2880,7 @@ def main():
             if result['branch']!='ready':
                 d['last_contact_stop']=result['branch'];save()
                 d.setdefault('pauses',[]).append({'reason':result['branch'],'guid':o['guid'],'epoch':time.time(),'origin':list(b.submitted_position[:3])})
-                ttl=failure_cooldown_seconds(result['branch'],o['guid'],failure_streaks,time.monotonic(),P.get('failure_blacklist_seconds',FAILURE_BLACKLIST_SECONDS),adaptive=bool(P.get('engage_on_contact_trial')))
+                ttl=failure_cooldown_seconds(result['branch'],o['guid'],failure_streaks,time.monotonic(),P.get('failure_blacklist_seconds',FAILURE_BLACKLIST_SECONDS),adaptive=bool(P.get('engage_on_contact_trial')),transient_range_short_cooldown=bool(P.get('transient_range_short_cooldown',True)))
                 note_failure(retry_at,o['guid'],time.monotonic(),ttl)
                 retry_reasons[o['guid']]=result['branch']
                 if spawn_patrol is not None and result['branch']=='neighbor_risk_rejected':
@@ -2702,7 +2971,7 @@ def main():
                 if P.get('progression') and healthy_search(state):
                     # A dispatch rejection must not lock the same target again
                     # from the same position on the very next iteration.
-                    ttl=failure_cooldown_seconds(result['outcome'],o['guid'],failure_streaks,time.monotonic(),P.get('failure_blacklist_seconds',FAILURE_BLACKLIST_SECONDS),adaptive=bool(P.get('engage_on_contact_trial')))
+                    ttl=failure_cooldown_seconds(result['outcome'],o['guid'],failure_streaks,time.monotonic(),P.get('failure_blacklist_seconds',FAILURE_BLACKLIST_SECONDS),adaptive=bool(P.get('engage_on_contact_trial')),detail=result.get('precondition_detail') or result.get('stop_detail'),transient_range_short_cooldown=bool(P.get('transient_range_short_cooldown',True)))
                     retry_until=note_failure(retry_at,o['guid'],time.monotonic(),ttl)
                     retry_reasons[o['guid']]=result['outcome']
                     rej_detail=result.get('stop_detail') or result.get('precondition_detail') or (result.get('observations')[-1] if result.get('observations') else None)

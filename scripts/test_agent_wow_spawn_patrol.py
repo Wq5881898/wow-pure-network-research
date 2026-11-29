@@ -151,6 +151,48 @@ class SpawnPatrolTests(unittest.TestCase):
         self.assertTrue(mem._is_blocked('spot:5', now=420.0))
         self.assertFalse(mem._is_blocked('spot:5', now=450.0))
 
+    def test_heading_inertia_prefers_forward_due_spot_without_breaking_legacy_default(self):
+        bounds = [0, 200, 0, 200]
+        mem = SpawnPatrolMemory(bounds, min_patrol_spots=3, cluster_radius=10.0,
+                                spot_radius=12.0, attack_radius=30.0,
+                                respawn_estimate_seconds=60.0, visit_cooldown_seconds=10.0)
+        # Linear corridor along Y: spot 1 (south), spot 2 (mid), spot 3 (north)
+        mem.record_encounter([100.0, 50.0, 0.0], now=1.0, killed=False)   # spot 1 (40yd south of mid)
+        mem.record_encounter([100.0, 90.0, 0.0], now=2.0, killed=False)   # spot 2 (mid)
+        mem.record_encounter([100.0, 145.0, 0.0], now=3.0, killed=False)  # spot 3 (55yd north of mid)
+        self.assertEqual(mem.mode, 'patrol')
+
+        here = [100.0, 90.0, 0.0]
+        # Legacy default (heading=None): picks closer spot 1 (40yd < 55yd)
+        d_legacy = mem.next_destination(here, now=100.0)
+        self.assertEqual(d_legacy['spot_id'], 1)
+
+        # Moving north (+Y): forward spot 3 (55yd + 0 pen) beats backward spot 1 (40yd + 45 pen = 85)
+        d_north = mem.next_destination(here, now=100.0, heading=(0.0, 10.0))
+        self.assertEqual(d_north['spot_id'], 3)
+
+        # If forward spot is very far (e.g. blocked or 100yd away), still turns around cleanly
+        mem.mark_blocked('spot:3', now=100.0, ttl=20.0)
+        d_turn = mem.next_destination(here, now=105.0, heading=(0.0, 10.0))
+        self.assertEqual(d_turn['spot_id'], 1)
+
+    def test_record_encounter_prevents_nav_pos_drift_away_from_spawn_anchor(self):
+        bounds = [0, 200, 0, 200]
+        mem = SpawnPatrolMemory(bounds, min_patrol_spots=2, cluster_radius=25.0)
+        # Initial spot created with ground_pos 6yd from spawn anchor
+        spot, created = mem.record_encounter([100.0, 100.0, 0.0], ground_pos=[106.0, 100.0, 0.0], now=10.0, killed=True)
+        self.assertTrue(created)
+        self.assertEqual(spot['nav_pos'], [106.0, 100.0, 0.0])
+
+        # Subsequent kill stands 20yd away on edge: must NOT drag nav_pos away from anchor!
+        spot2, created2 = mem.record_encounter([102.0, 100.0, 0.0], ground_pos=[120.0, 100.0, 0.0], now=20.0, killed=True)
+        self.assertFalse(created2)
+        self.assertEqual(spot2['nav_pos'], [106.0, 100.0, 0.0])
+
+        # A strictly closer grounded position (2yd from anchor) IS allowed to tighten nav_pos
+        spot3, _ = mem.record_encounter([101.0, 100.0, 0.0], ground_pos=[102.0, 100.0, 0.0], now=30.0, killed=True)
+        self.assertEqual(spot3['nav_pos'], [102.0, 100.0, 0.0])
+
 
 if __name__ == '__main__':
     unittest.main()
