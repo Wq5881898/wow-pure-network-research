@@ -65,7 +65,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
                 'future_target_gap': future_tg,
                 'faction48_helper_qualified': helper,
             }
-        elif entry in (3245, 3240) and faction == 14 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (3245, 3240, 3238, 3249) and faction == 14 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
@@ -102,7 +102,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
             block = future_pg < aggro or (helper and future_tg < 13)
             reason = 'reviewed3425 active detection and samefaction10yd delay margin'
             extra = {'future_player_gap': future_pg, 'future_target_gap': future_tg}
-        elif entry in (4127, 4129) and faction == 38 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (4127, 4128, 4129) and faction == 38 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))

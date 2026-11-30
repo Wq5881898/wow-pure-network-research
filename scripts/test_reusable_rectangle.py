@@ -1503,6 +1503,37 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertEqual(stones[1], [-2497.8, -1775.6, 91.7])
         worker.P['_active_bounds_rects'] = None
 
+    def test_neighbor_policy_covers_south_barrens_lv22_24_beasts(self):
+        from agent_wow_neighbor_policy import evaluate
+
+        rows = {
+            3238: {'entry': 3238, 'faction': 14, 'rank': 0},
+            3249: {'entry': 3249, 'faction': 14, 'rank': 0},
+            4128: {'entry': 4128, 'faction': 38, 'rank': 0},
+        }
+        here = [-3520.0, -2260.0, 92.2]
+        target = {'guid': 'tgt', 'entry': 3238, 'level': 23, 'position': [-3517.0, -2260.0, 92.2]}
+        # Neighbors at 24yd away (> aggro 17+3=20yd for lv24 player) must NOT trigger unreviewed 30yd block!
+        state = {
+            'self': {'guid': '9', 'level': 24, 'health': 1253, 'max_health': 1253},
+            'visible_objects': [
+                {'guid': 'n1', 'type_id': 3, 'entry': 3238, 'level': 23, 'rank': 0, 'health': 600,
+                 'movement': {'position_xyzo': [-3496.0, -2260.0, 92.2, 0.0]}},
+                {'guid': 'n2', 'type_id': 3, 'entry': 3249, 'level': 24, 'rank': 0, 'health': 620,
+                 'movement': {'position_xyzo': [-3545.0, -2260.0, 92.2, 0.0]}},
+                {'guid': 'n3', 'type_id': 3, 'entry': 4128, 'level': 23, 'rank': 0, 'health': 600,
+                 'movement': {'position_xyzo': [-3520.0, -2236.0, 92.2, 0.0]}},
+                # Close same-faction 3238 at 10yd MUST still block!
+                {'guid': 'n_close', 'type_id': 3, 'entry': 3238, 'level': 23, 'rank': 0, 'health': 600,
+                 'movement': {'position_xyzo': [-3510.0, -2260.0, 92.2, 0.0]}},
+            ],
+        }
+        recs = {r['neighbor']: r for r in evaluate(state, target, here, 1000.0, rows, set(), True)}
+        self.assertFalse(recs['n1']['blocked'])
+        self.assertFalse(recs['n2']['blocked'])
+        self.assertFalse(recs['n3']['blocked'])
+        self.assertTrue(recs['n_close']['blocked'])
+
 
 if __name__ == '__main__':
     unittest.main()
