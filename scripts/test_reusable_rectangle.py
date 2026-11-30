@@ -1587,6 +1587,96 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertEqual(math.dist(landed, corridor[-1]), 0.0)
         self.assertTrue(all(m == 'bridge.follow_path' for m, _ in sent))
 
+    def test_unguarded_refuge_tail_triggers_self_defense_and_returns_to_anchor(self):
+        anchor = [-3640.0, -2260.0, 92.22746]
+        refuge = [-3660.0, -2440.0, 90.59795]
+        to_ref = [anchor, [-3650.0, -2350.0, 92.0], refuge]
+        from_ref = [refuge, [-3650.0, -2350.0, 92.0], anchor]
+
+        # 1) Verify stage JSON options parsed cleanly for unguarded south beasts vs guarded Taurajo
+        spec24 = json.loads((ROOT / 'data/stages/24_26_barrens_south_beasts.json').read_text(encoding='utf-8'))
+        opts24 = worker.guard_retreat_tail_options(spec24)
+        self.assertFalse(opts24['guarded'])
+        self.assertEqual(opts24['settle_seconds'], 10.0)
+        self.assertTrue(opts24['allow_self_defense'])
+        spec21 = json.loads((ROOT / 'data/stages/21_22_barrens_south.json').read_text(encoding='utf-8'))
+        opts21 = worker.guard_retreat_tail_options(spec21)
+        self.assertTrue(opts21['guarded'])
+
+        # 2) Simulate sb_smoke_r2 persistent 3238 chaser at unguarded refuge:
+        #    Combat stays True through to_refuge, chaser walks into melee at refuge,
+        #    defend_at_refuge kills chaser, combat clears, and character walks back to anchor!
+        pos = [list(anchor)]
+        t = [0.0]
+        mob_hp = [250]
+        mob_dist = [40.0]
+        moves = []
+
+        def drain():
+            alive = mob_hp[0] > 0
+            # Chaser walks into melee once we stop at refuge
+            if pos[0] == refuge and mob_dist[0] > 3.3:
+                mob_dist[0] = max(3.3, mob_dist[0] - 20.0)
+            mob_pos = [pos[0][0] + mob_dist[0], pos[0][1], pos[0][2]]
+            return {
+                'self': {'guid': '9', 'health': 760 if alive else 710, 'max_health': 1253, 'ghost': False, 'in_combat': alive},
+                'visible_objects': ([{
+                    'guid': 'mob3238', 'type_id': 3, 'entry': 3238, 'level': 23,
+                    'health': mob_hp[0], 'max_health': 618, 'in_combat': alive, 'target_guid': '9',
+                    'movement': {'position_xyzo': mob_pos + [0.0]},
+                }] if alive else []),
+                'event_log': ([{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'mob3238', 'target_guid': '9'}}] if alive else []),
+            }
+
+        def follow(chunk):
+            dest = [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]
+            t[0] += 4.0
+            return {'result': {'submittedPosition': dest + [0.0]}}
+
+        def fake_fight(_rpc, _drain, guid, _here, _now_ms, **_kw):
+            self.assertEqual(guid, 'mob3238')
+            mob_hp[0] = 0
+            t[0] += 4.0
+            return {'outcome': 'target_dead'}, _drain()
+
+        def defend_cb():
+            return worker.defend_at_refuge(
+                self_guid='9',
+                get_pos=lambda: pos[0],
+                drain_fn=drain,
+                rpc_fn=lambda m, p: {'result': {}},
+                stream_now_fn=lambda: t[0] * 1000.0,
+                fight_fn=fake_fight,
+                estimated_position_fn=lambda u, _ms: (u['movement']['position_xyzo'][:3], 'fix'),
+                clock=lambda: t[0],
+                sleep=lambda s: t.__setitem__(0, t[0] + s),
+            )
+
+        rec = worker.retreat_through_guard_tail(
+            to_refuge=to_ref,
+            from_refuge=from_ref,
+            safe_anchor=anchor,
+            self_guid='9',
+            get_pos=lambda: pos[0],
+            set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            drain_fn=drain,
+            follow_path_fn=follow,
+            record_move_fn=lambda ph, o, ch, act: moves.append((ph, act)),
+            settle_seconds=10.0,
+            guarded=False,
+            defend_fn=defend_cb,
+            estimated_position_fn=lambda u, _ms: (u['movement']['position_xyzo'][:3], 'fix'),
+            stream_now_fn=lambda: t[0] * 1000.0,
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        self.assertEqual(rec['status'], 'cleared_and_returned')
+        self.assertTrue(rec['cleared_combat'])
+        self.assertTrue(rec['returned_to_anchor'])
+        self.assertEqual(rec['refuge_defense']['kills'], 1)
+        self.assertTrue(rec['refuge_defense']['cleared_combat'])
+        self.assertEqual(pos[0], anchor)
+
 
 if __name__ == '__main__':
     unittest.main()

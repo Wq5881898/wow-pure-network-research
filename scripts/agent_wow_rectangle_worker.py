@@ -739,6 +739,151 @@ def resolve_guard_retreat_tail(spec):
     return None, None
 
 
+def guard_retreat_tail_options(spec):
+    """Return behavior flags for guard_retreat_tail (guarded town vs open-field refuge)."""
+    tail = (spec or {}).get('guard_retreat_tail')
+    if isinstance(tail, dict) and tail.get('to_refuge'):
+        guarded = bool(tail.get('guarded', True))
+        default_settle = 25.0 if guarded else 10.0
+        return {
+            'guarded': guarded,
+            'settle_seconds': float(tail.get('settle_seconds', default_settle)),
+            'allow_self_defense': bool(tail.get('allow_self_defense', True)),
+        }
+    return {'guarded': True, 'settle_seconds': 25.0, 'allow_self_defense': True}
+
+
+def defend_at_refuge(
+    *,
+    self_guid,
+    get_pos,
+    drain_fn,
+    rpc_fn,
+    stream_now_fn,
+    fight_fn=fight,
+    estimated_position_fn=estimated_position,
+    combat_tick_fn=None,
+    max_fights=4,
+    total_budget_seconds=65.0,
+    approach_wait_seconds=12.0,
+    melee_range=6.5,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
+    """Bounded last-stand self-defense at a verified refuge when a chaser refuses to evade.
+
+    Standing passively at an unguarded refuge while an 8 yd/s or ranged-casting chaser
+    refreshes its own leash guarantees death (2026-12-01 sb_smoke_r2_20261201_s1).
+    Only invoked AFTER full retreat + tail sprint + settle failed to clear combat.
+    """
+    t0 = clock()
+    deadline = t0 + float(total_budget_seconds)
+    rec = {
+        'status': 'started',
+        'fights': [],
+        'kills': 0,
+        'cleared_combat': False,
+        'min_hp': None,
+        'elapsed_s': 0.0,
+    }
+
+    def observe():
+        st = drain_fn()
+        me = (st or {}).get('self') or {}
+        hp = me.get('health')
+        if isinstance(hp, (int, float)):
+            rec['min_hp'] = int(hp) if rec['min_hp'] is None else min(rec['min_hp'], int(hp))
+        if (hp is not None and hp <= 0) or me.get('ghost'):
+            raise RuntimeError('corpse recovery required')
+        in_c = me.get('in_combat') is not False or bool(active_attackers(st, self_guid))
+        return st, me, in_c
+
+    def living_scored(st):
+        here = list(get_pos()[:3])
+        now_ms = stream_now_fn()
+        scored = []
+        for unit in active_attackers(st, self_guid):
+            if (unit.get('health') or 0) <= 0:
+                continue
+            pos, _ = estimated_position_fn(unit, now_ms)
+            dist = math.dist(here, pos[:3])
+            scored.append((dist, unit, pos))
+        scored.sort(key=lambda item: item[0])
+        return here, scored
+
+    while clock() < deadline and len(rec['fights']) < int(max_fights):
+        st, _me, in_combat = observe()
+        if not in_combat:
+            rec['cleared_combat'] = True
+            rec['status'] = 'combat_cleared'
+            break
+        here, scored = living_scored(st)
+        in_reach = [(u.get('health') or 999999, dist, u, pos) for dist, u, pos in scored if dist <= melee_range]
+        if not in_reach:
+            # Wait boundedly for a chaser (e.g. Lizard Bolt caster walking in between casts)
+            # to either evade or enter melee range at the verified refuge.
+            wait_end = min(deadline, clock() + float(approach_wait_seconds))
+            faced_guid = None
+            while clock() < wait_end:
+                st, _me, in_combat = observe()
+                if not in_combat:
+                    rec['cleared_combat'] = True
+                    rec['status'] = 'combat_cleared'
+                    break
+                here, scored = living_scored(st)
+                in_reach = [(u.get('health') or 999999, dist, u, pos) for dist, u, pos in scored if dist <= melee_range]
+                if in_reach:
+                    break
+                if scored and scored[0][1]['guid'] != faced_guid:
+                    dx = scored[0][2][0] - here[0]
+                    dy = scored[0][2][1] - here[1]
+                    if math.hypot(dx, dy) >= 0.05:
+                        try:
+                            rpc_fn('bridge.face', {'angle': float(math.atan2(dy, dx) % (2 * math.pi))})
+                            faced_guid = scored[0][1]['guid']
+                        except Exception:
+                            pass
+                sleep(0.25)
+            if rec['cleared_combat']:
+                break
+            if not in_reach:
+                rec['status'] = 'no_attacker_in_melee'
+                break
+        _, dist_before, tgt, _ = min(in_reach, key=lambda item: (item[0], item[1]))
+        fight_budget = max(5.0, min(30.0, deadline - clock()))
+        phase, _ = fight_fn(
+            rpc_fn,
+            drain_fn,
+            tgt['guid'],
+            list(get_pos()[:3]),
+            stream_now_fn,
+            budget=fight_budget,
+            start_range=melee_range,
+            on_combat_tick=combat_tick_fn,
+        )
+        outcome = (phase or {}).get('outcome')
+        rec['fights'].append({
+            'guid': tgt['guid'],
+            'entry': tgt.get('entry'),
+            'level': tgt.get('level'),
+            'hp_before': tgt.get('health'),
+            'distance_before': round(dist_before, 2),
+            'outcome': outcome,
+        })
+        if outcome == 'target_dead':
+            rec['kills'] += 1
+        sleep(0.15)
+
+    st, _me, in_combat = observe()
+    if not in_combat:
+        rec['cleared_combat'] = True
+        rec['status'] = 'combat_cleared'
+    elif rec['status'] == 'started':
+        rec['status'] = 'combat_persisted_after_defense'
+    rec['elapsed_s'] = round(max(0.0, clock() - t0), 2)
+    return rec
+
+
 def retreat_through_guard_tail(
     *,
     to_refuge,
@@ -751,6 +896,10 @@ def retreat_through_guard_tail(
     follow_path_fn,
     record_move_fn=None,
     settle_seconds=25.0,
+    guarded=True,
+    defend_fn=None,
+    estimated_position_fn=estimated_position,
+    stream_now_fn=None,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
@@ -825,9 +974,25 @@ def retreat_through_guard_tail(
         if not in_combat:
             rec['cleared_combat'] = True
             break
+        if not guarded and defend_fn is not None and stream_now_fn is not None:
+            cur_pos = list(get_pos()[:3])
+            now_ms = stream_now_fn()
+            if any(
+                (u.get('health') or 0) > 0
+                and math.dist(cur_pos, estimated_position_fn(u, now_ms)[0][:3]) <= 6.5
+                for u in active_attackers(st, self_guid)
+            ):
+                break
         if clock() >= wait_until:
             break
         sleep(0.4)
+
+    if not rec['cleared_combat'] and defend_fn is not None:
+        def_rec = defend_fn()
+        rec['refuge_defense'] = def_rec
+        st, _, in_combat = observe()
+        if not in_combat:
+            rec['cleared_combat'] = True
 
     if not rec['cleared_combat']:
         rec['status'] = 'combat_persisted_at_refuge'
@@ -2402,6 +2567,17 @@ def main():
                         b.position_context.submitted(land_pos,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
                     def _rec_tail_move(phase_name,origin_pt,ch,act):
                         d['moves'].append({'phase':phase_name,'origin':origin_pt,'points':ch,'actual':act,'run':True,'cursor':b.cursor,'epoch':time.time()})
+                    tail_opts=guard_retreat_tail_options(P)
+                    def _defend_tail():
+                        tick_cb=(lambda st,tgt,dist:combat_rot.tick_combat(st,tgt,dist)) if combat_rot is not None else None
+                        return defend_at_refuge(
+                            self_guid=self_guid,
+                            get_pos=lambda:b.submitted_position,
+                            drain_fn=b.drain,
+                            rpc_fn=b.rpc,
+                            stream_now_fn=b.stream_now,
+                            combat_tick_fn=tick_cb,
+                        )
                     tail_rec=retreat_through_guard_tail(
                         to_refuge=to_refuge,
                         from_refuge=from_refuge,
@@ -2412,11 +2588,20 @@ def main():
                         drain_fn=b.drain,
                         follow_path_fn=lambda ch:b.rpc('bridge.follow_path',{'points':ch,'run':True}),
                         record_move_fn=_rec_tail_move,
+                        settle_seconds=tail_opts['settle_seconds'],
+                        guarded=tail_opts['guarded'],
+                        defend_fn=_defend_tail if tail_opts['allow_self_defense'] else None,
+                        stream_now_fn=b.stream_now,
                     )
                     d.setdefault('guard_refuge_retreats',[]).append({**tail_rec,'cursor':b.cursor,'epoch':time.time()})
+                    act_now=list(b.submitted_position[:3])
                     if tail_rec.get('returned_to_anchor'):
-                        act_now=list(b.submitted_position[:3])
                         escape=dict(escape,origin=act_now,points=points([act_now]));b._escape_route=b.travel_return_route=escape
+                    elif math.dist(act_now,escape['origin'])>.15:
+                        back_tail=from_refuge if (from_refuge and math.dist(act_now,from_refuge[0][:3])<=.25) else list(reversed(to_refuge))
+                        idx_near=min(range(len(back_tail)),key=lambda i:math.dist(act_now,back_tail[i][:3]))
+                        escape=dict(escape,origin=act_now,points=points([act_now]+back_tail[idx_near+1:]))
+                        b._escape_route=b.travel_return_route=escape
     def wait_recovery(limit, *, target_ratio=1.0, allow_incoming=False, allow_stop_level=False, anchor_combat_wait_seconds=0.0):
         pending_since=None
         anchor_combat_since=None
