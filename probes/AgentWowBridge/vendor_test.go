@@ -21,5 +21,6 @@ func TestRepairPayload(t *testing.T){
 func TestEquipPayload(t *testing.T){
  data,err:=equipPayload(0x1122334455667788,4)
  if err!=nil||len(data)!=9||data[8]!=4||binary.LittleEndian.Uint64(data[:8])!=0x1122334455667788{t.Fatal(data,err)}
- if _,err=equipPayload(1,19);err==nil{t.Fatal("bag slot accepted")}
+ for slot:=uint32(19);slot<=22;slot++{p,e:=equipPayload(1,slot);if e!=nil||p[8]!=byte(slot){t.Fatal("valid bag slot rejected")}}
+ if _,err=equipPayload(1,23);err==nil{t.Fatal("non-equipment slot accepted")}
 }

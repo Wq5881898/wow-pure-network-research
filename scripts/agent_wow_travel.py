@@ -17,6 +17,7 @@ reported, not fought. That is the discipline in docs/73: do not attack along
 the way, and pause on the first sign of trouble.
 """
 import math
+from functools import wraps
 import time
 from contextlib import nullcontext
 
@@ -320,8 +321,19 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
     return best if best is not None else fallback
 
 
+def record_travel(function):
+    @wraps(function)
+    def wrapped(backend, *args, **kwargs):
+        activity = getattr(backend, 'activity', None)
+        with (activity.phase('travel_total') if activity else nullcontext()):
+            return function(backend, *args, **kwargs)
+    return wrapped
+
+
+@record_travel
 def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
-           sleep=time.sleep, clock=time.monotonic, combat_handoff=None):
+           sleep=time.sleep, clock=time.monotonic, combat_handoff=None, validated_corridor=None,
+           progress=None, on_landing=None, recover_combat=None):
     """Walk towards the goal, one leg at a time, observing after each leg.
 
     Stops early and reports when the character is hurt or engaged: the travel
@@ -332,6 +344,7 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
     detours = 0
     visited = []
     corridor = None
+    corridor_cursor = None
     for index in range(legs):
         start = list((backend.submitted_position or backend.current_position
                       or backend.observed_position or [])[:3])
@@ -345,8 +358,49 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
             break
         activity = getattr(backend, 'activity', None)
         with (activity.phase('travel_leg_planning', leg=index) if activity else nullcontext()):
-            leg = plan_leg(backend, goal, radius=radius,
-                           allow_detour=detours < 3, visited=visited)
+            if validated_corridor:
+                # Walk the validated path in order. A nearest-point lookup can
+                # jump to a later part of a self-approaching path and hand the
+                # bridge a segment it refuses (2026-11-12 l12_kolkar_h1).
+                if corridor_cursor is None:
+                    nearest = min(
+                        range(len(validated_corridor)),
+                        key=lambda i: math.dist(start, validated_corridor[i]))
+                    if math.dist(start, validated_corridor[nearest]) <= 12:
+                        corridor_cursor = nearest
+                    else:
+                        # A recovery can leave the character off the saved
+                        # path. Re-plan that leg instead of refusing to move.
+                        validated_corridor = None
+                if validated_corridor is not None:
+                    picked = []
+                    walked = 0.0
+                    previous = list(start)
+                    cursor = corridor_cursor
+                    while cursor < len(validated_corridor):
+                        point = validated_corridor[cursor]
+                        distance = math.dist(previous[:3], point[:3])
+                        if walked + distance > radius:
+                            break
+                        picked.append(dict(zip(('x', 'y', 'z'), point)))
+                        walked += distance
+                        previous = list(point)
+                        cursor += 1
+                    if not picked:
+                        break
+                    corridor_cursor = cursor
+                    points = picked
+                    end = [points[-1]['x'], points[-1]['y'], points[-1]['z']]
+                    leg = {'points': points, 'length': walked, 'end': end,
+                           'progress': distance_to_goal-math.dist(end, goal),
+                           'goal_distance': math.dist(end, goal),
+                           'source': 'validated corridor'}
+                else:
+                    leg = plan_leg(backend, goal, radius=radius,
+                                   allow_detour=detours < 3, visited=visited)
+            else:
+                leg = plan_leg(backend, goal, radius=radius,
+                               allow_detour=detours < 3, visited=visited)
         if leg is None:
             legs_taken.append({'index': index, 'planned': False,
                                 'reason': 'no walkable leg towards the goal'})
@@ -354,7 +408,18 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
         visited.append(list(leg['end']))
         try:
             with (activity.phase('return_route_precheck', leg=index) if activity else nullcontext()):
-                next_corridor, return_points = prepare_return(backend, corridor, leg['points'])
+                if validated_corridor is not None:
+                    # The corridor was validated offline in both directions. A
+                    # runtime reverse query here costs two nav subprocesses per
+                    # leg and fails outright where the surface guard refuses
+                    # (2026-11-13 near Huklah), which blocks the whole walk.
+                    combined = [list(p)[:3] for p in corridor]
+                    combined.extend([p['x'], p['y'], p['z']] for p in leg['points'])
+                    next_corridor = combined
+                    return_points = [dict(zip(('x', 'y', 'z'), p))
+                                    for p in reversed(combined)]
+                else:
+                    next_corridor, return_points = prepare_return(backend, corridor, leg['points'])
         except RuntimeError as exc:
             failures = [str(exc)]
             recovered = False
@@ -400,6 +465,8 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
             sent, failure = backend._send_path([dict(zip(('x','y','z'), previous)), *batch], run=True)
             replies.extend(sent)
             landed = list((backend.submitted_position or previous)[:3])
+            if on_landing is not None:
+                on_landing(previous, landed, sent)
             if failure:
                 break
             if math.dist(landed, destination) > 1:
@@ -411,10 +478,16 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
             return_points = [dict(zip(('x','y','z'), p)) for p in reversed(corridor)]
             backend.travel_return_route = {**backend.travel_return_route,
                                            'points': return_points, 'origin': landed}
+            if on_landing is not None:
+                # The caller can restore its complete far suffix after the
+                # legacy local travel journal has been updated.
+                on_landing(previous,landed,sent)
             report['travel_return_plan'] = backend.travel_return_route
             state = backend.drain()
             me = state['self']
-            if me.get('health') is None or me['health'] <= 0 or me.get('ghost'):
+            # A ghost must be able to walk to its corpse: the ghost state is not
+            # death, it is the recovery route (2026-11-13 i3).
+            if me.get('health') is None or (me['health'] <= 0 and not me.get('ghost')):
                 failure = 'life state unavailable or dead during travel'
                 break
             if me.get('in_combat') is not False:
@@ -460,10 +533,22 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
         health = me.get('health')
         legs_taken[-1]['health_after'] = health
         legs_taken[-1]['in_combat_after'] = me.get('in_combat')
+        if progress is not None:
+            # Long legs are otherwise invisible: the caller cannot tell a
+            # stalled walk from a slow one (2026-11-13).
+            progress()
         if me.get('in_combat') is not False:
             if combat_handoff is not None and combat_handoff(state):
                 legs_taken[-1]['stopped'] = 'planned attacker handed to combat controller'
                 report['combat_handoff'] = True
+                break
+            if recover_combat is not None:
+                # Caller owns the complete far route, already rebound by the
+                # accepted movement callback. Never substitute this travel's
+                # local starting point and wait20s while the hostile attacks.
+                evidence = recover_combat(state)
+                legs_taken[-1]['escape'] = evidence
+                legs_taken[-1]['stopped'] = 'shared complete combat recovery'
                 break
             # Stopping is not enough: a character that stands in combat is
             # killed, because the server keeps hitting it and closing the
@@ -492,11 +577,16 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
                 if landing:
                     backend.submitted_position = list(landing)
                     backend.current_position = list(landing)
+                    context=getattr(backend,'position_context',None)
+                    if context is not None:
+                        context.submitted(landing,getattr(backend,'cursor',0),
+                                          'travel:legacy-retreat',time.monotonic())
+                    if on_landing is not None:on_landing(current,list(landing),evidence.get('movement',[]))
             except Exception as exc:  # noqa: BLE001 - the travel must still finish
                 evidence = {'error': f'{type(exc).__name__}: {exc}'}
             legs_taken[-1]['escape'] = evidence
             break
-        if health is not None and health <= 0:
+        if health is not None and health <= 0 and not me.get('ghost'):
             legs_taken[-1]['stopped'] = 'the character died'
             break
         if failure:

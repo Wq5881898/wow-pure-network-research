@@ -1,9 +1,11 @@
 """Identify current attackers from this session's directed attack events."""
 
 
-def active_attackers(state, player_guid):
+def directed_attacker_ids(state, player_guid):
     active = set()
     for event in state.get('event_log', []):
+        if event.get('fields', {}).get('24') == 0:
+            active.discard(event.get('guid'))
         attack = event.get('attack') or {}
         attacker = attack.get('attacker_guid')
         if not attacker or attacker == player_guid:
@@ -15,9 +17,27 @@ def active_attackers(state, player_guid):
             active.add(attacker)
         elif event.get('kind') == 'attack_start':
             active.discard(attacker)
+    return active
+
+
+def active_attackers(state, player_guid):
+    active = directed_attacker_ids(state, player_guid)
     return [o for o in state.get('visible_objects', [])
             if o.get('guid') in active and o.get('type_id') == 3
             and o.get('health', 0) > 0]
+
+
+def bounded_encounter(state, player_guid, target_guid):
+    """Accept one target or a pair of known ordinary, lower-level creatures."""
+    ids = directed_attacker_ids(state, player_guid) | ({target_guid} if target_guid else set())
+    if len(ids) <= 1:
+        return True
+    level = (state.get('self') or {}).get('level', 0)
+    units = {o['guid']: o for o in state.get('visible_objects', [])}
+    return len(ids) == 2 and all(
+        guid in units and units[guid].get('type_id') == 3
+        and units[guid].get('health', 0) > 0 and units[guid].get('rank', 0) == 0
+        and 1 <= units[guid].get('level', 0) <= level - 2 for guid in ids)
 
 
 def bind_single_attacker(backend):
@@ -28,9 +48,13 @@ def bind_single_attacker(backend):
     attackers = active_attackers(state, backend.self_guid)
     if len(attackers) != 1:
         return False
+    previous_guid = (getattr(backend, 'target', None) or {}).get('guid')
     backend.target = attackers[0]
-    backend._escape_route = None
-    backend._escape_route_target = None
+    # Rebinding the same live attacker is not a target change. Keep its
+    # preflight route; escape_route checks displacement before reuse.
+    if previous_guid != backend.target['guid']:
+        backend._escape_route = None
+        backend._escape_route_target = None
     return True
 
 

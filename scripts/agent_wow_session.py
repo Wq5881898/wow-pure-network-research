@@ -16,7 +16,8 @@ from pathlib import Path
 
 from wsl_lab_connect import Relay, Server, relay_gateway, root
 from agent_wow_combat_control import estimated_position, fight
-from agent_wow_exit_recovery import (ESCAPE_MIN_DISTANCE_YARDS,
+from agent_wow_exit_recovery import (ESCAPE_MAX_ANCHOR_YARDS,
+                                    ESCAPE_MIN_DISTANCE_YARDS,
                                     LEASH_RADIUS_YARDS)
 from agent_wow_loot_evidence import item_pushes
 from agent_wow_contract import Observation
@@ -64,8 +65,9 @@ def ensure_bridge_module():
 class LiveSession:
     """Relay pair plus the character session process."""
 
-    def __init__(self, run_id):
+    def __init__(self, run_id, char_guid='9'):
         self.run_id = run_id
+        self.char_guid = str(char_guid)
         self.logpath = root / f"results/pure_network/agent_wow_bridge_{run_id}.log"
         self.process = None
         self.servers = []
@@ -78,7 +80,7 @@ class LiveSession:
             self.servers.append(server)
         self.log = self.logpath.open("w")
         cli = os.environ.get('AGENT_WOW_CLI', str(work / 'agent-wow-cli'))
-        self.process = subprocess.Popen([cli, "--config", str(folder / "config.yaml"), "char", "play", "9"], stdout=self.log, stderr=subprocess.STDOUT)
+        self.process = subprocess.Popen([cli, "--config", str(folder / "config.yaml"), "char", "play", self.char_guid], stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.process.poll() is None:
             self.log.flush()
@@ -243,7 +245,7 @@ class PureNetworkBackend:
     def open(self):
         self.result['gateway'] = relay_gateway()
         ensure_bridge_module()
-        self.session = LiveSession(self.run_id).start()
+        self.session = LiveSession(self.run_id, char_guid=self.self_guid).start()
         for _ in range(12):
             page = self.rpc('bridge.poll', {'after': str(self.cursor), 'limit': 4})
             if 'error' in page:
@@ -496,6 +498,11 @@ class PureNetworkBackend:
                 self.submitted_position = list(submitted[:3])
                 self.position_context.submitted(submitted, self.cursor,
                                                 f'{self.run_id}:path:{time.monotonic_ns()}', time.monotonic())
+                callback=getattr(self,'on_accepted_path',None)
+                if callback is not None:
+                    # Bind the accepted prefix BEFORE drain can raise/observe
+                    # combat. A successful RPC cannot be lost to a poll error.
+                    callback(points_chunk,reply,list(submitted[:3]))
             # A bridge-sized movement RPC may take several seconds. Consume
             # its incoming stream before sending the next chunk, rather than
             # walking an entire long route with a bounded queue unread.
@@ -600,7 +607,13 @@ class PureNetworkBackend:
         history = getattr(self, 'relative_safe_history', [])
         relative = [row['position'] for row in reversed(history)
                     if row.get('in_combat') is False and time.time()-row['sampled_at'] <= 900]
-        for anchor in relative + list(getattr(self, 'escape_safe_anchors', [])):
+        # A quiet patrol endpoint is not a verified refuge: refresh can populate
+        # it again. Try explicit recovery anchors first, nearest within that class.
+        explicit = list(getattr(self, 'escape_safe_anchors', []))
+        anchors = (sorted(explicit, key=lambda anchor: math.dist(current[:3], list(anchor)[:3]))
+                   + sorted(relative, key=lambda anchor: math.dist(current[:3], list(anchor)[:3])))
+        options = []
+        for anchor in anchors:
             if math.dist(list(anchor)[:3], home[:3]) < min_distance:
                 continue
             try:
@@ -613,11 +626,22 @@ class PureNetworkBackend:
                 end = [points[-1][k] for k in ('x','y','z')]
                 if math.dist(end, list(anchor)[:3]) > 1 or math.dist(end, home[:3]) < min_distance:
                     continue
-                return {'points': points, 'origin': current[:3], 'safe_anchor': list(anchor),
-                        'hostile_home': home, 'planned_distance': min_distance,
-                        'source': ('ground route to recently observed clear endpoint'
-                                   if anchor in relative else
-                                   'ground route to independently verified safe anchor')}
+                length = sum(math.dist([a['x'], a['y'], a['z']], [b['x'], b['y'], b['z']])
+                             for a, b in zip(points, points[1:]))
+                route = {'points': points, 'origin': current[:3],
+                         'safe_anchor': list(anchor),
+                         'anchor_kind': 'relative' if anchor in relative else 'explicit',
+                         'hostile_home': home, 'planned_distance': min_distance,
+                         'route_length_yards': round(length, 3),
+                         'source': ('ground route to recently observed clear endpoint'
+                                    if anchor in relative else
+                                    'ground route to independently verified safe anchor')}
+                options.append((length, route))
+                if length <= ESCAPE_MAX_ANCHOR_YARDS:
+                    # A verified anchor that is close enough is used as is: no
+                    # further navigation is spent on alternatives.
+                    route['rejected_directions'] = errors
+                    return route
             except RuntimeError as exc:
                 errors.append(str(exc))
         for index in range(candidates):
@@ -643,17 +667,33 @@ class PureNetworkBackend:
                 continue
             end = points[-1]
             end_distance = math.dist([end['x'], end['y'], end['z']], home[:3])
-            return {'points': [{'x': p['x'], 'y': p['y'], 'z': p['z']} for p in points],
-                    'origin': current,
-                    'hostile_home': [round(v, 3) for v in home],
-                    'source': 'navmesh route planned away from the hostile spawn',
-                    'planned_distance': round(min_distance, 3),
-                    'hostile_distance_at_plan': round(distance, 3),
-                    'bearing_degrees': round(math.degrees(bearing) % 360, 1),
-                    'end_distance_from_hostile_spawn': round(end_distance, 3),
-                    'destination': [round(c, 3) for c in destination],
-                    'rejected_directions': errors}
-        return None
+            if end_distance < min_distance:
+                continue
+            length = sum(math.dist([a['x'], a['y'], a['z']], [b['x'], b['y'], b['z']])
+                         for a, b in zip(points, points[1:]))
+            options.append((length, {'points': [{'x': p['x'], 'y': p['y'], 'z': p['z']}
+                                               for p in points],
+                                     'origin': current,
+                                     'hostile_home': [round(v, 3) for v in home],
+                                     'source': 'navmesh route planned away from the hostile spawn',
+                                     'planned_distance': round(min_distance, 3),
+                                     'hostile_distance_at_plan': round(distance, 3),
+                                     'bearing_degrees': round(math.degrees(bearing) % 360, 1),
+                                     'end_distance_from_hostile_spawn': round(end_distance, 3),
+                                     'destination': [round(c, 3) for c in destination]}))
+        if not options:
+            return None
+        # Only a long walk to a distant anchor reached this point: prefer the
+        # shortest route that still clears the hostile, and keep a verified
+        # anchor ahead of an arbitrary fan direction.
+        options.sort(key=lambda row: (0 if row[1].get('safe_anchor') is not None else 1,
+                                      row[0]))
+        chosen = options[0][1]
+        chosen['route_length_yards'] = round(options[0][0], 3)
+        chosen['rejected_directions'] = errors
+        chosen['considered_routes'] = [{'length': round(length, 1),
+                                        'source': route.get('source')} for length, route in options]
+        return chosen
 
     def _do_approach(self, params, timeout, run=False):
         """Approach the live target and verify every landing.
@@ -846,6 +886,18 @@ class PureNetworkBackend:
             # b16_u1 measured 1.64 yards and the attack never landed, because
             # nothing ever checked that the point was walkable from here.
             reachable = self._nav(here, position)
+            # Navigation is a blocking subprocess. Its destination and the
+            # distance above are not a current contact measurement afterward.
+            self._refresh_target()
+            if self.state['self'].get('in_combat') is True:
+                return self._contact_gate()
+            try:
+                position = list(estimated_position(self.target, self.stream_now())[0][:3])
+            except Exception:
+                return {'error': 'target position unknown after navigation'}
+            here = list((self.submitted_position or self.current_position
+                         or self.observed_position or self.start_position)[:3])
+            distance = math.dist(here, position)
             waypoints = (reachable or {}).get('waypoints') or []
             if waypoints:
                 landing = list(waypoints[-1][:3])
@@ -855,10 +907,12 @@ class PureNetworkBackend:
                 on_surface = None
             if (on_surface is not None and on_surface <= max_range
                     and distance <= max_range and math.dist(landing, position) <= 1):
-                return {'skipped': 'already within reach',
-                        'distance': round(distance, 2),
-                        'nav_distance': round(on_surface, 2),
-                        'walks': walks}
+                contact = self._contact_gate(seconds=0)
+                if contact.get('ready'):
+                    return {'skipped': 'already within reach',
+                            'distance': contact['contact']['distance'],
+                            'nav_distance': round(on_surface, 2),
+                            'contact_gate': contact, 'walks': walks}
             result = self._do_approach({}, params.get('approach_timeout', 90))
             walks.append({'attempt': attempt + 1,
                           'distance_before': round(distance, 2),
@@ -871,6 +925,14 @@ class PureNetworkBackend:
                 break
             if self.drain()['self'].get('in_combat') is True:
                 return result
+            # _do_approach already submitted a surface-validated walk. Do not
+            # run another full navigation query merely to confirm its landing:
+            # that delay let roaming targets leave range before dispatch.
+            contact = self._contact_gate(seconds=0)
+            if contact.get('ready'):
+                return {**result, 'reached': True, 'walks': walks,
+                        'distance': contact['contact']['distance'],
+                        'contact_gate': contact}
         try:
             target_position = estimated_position(self.target, self.stream_now())[0]
             here = list((self.submitted_position or self.current_position
@@ -881,7 +943,7 @@ class PureNetworkBackend:
         return {'walked': True, 'walks': walks, 'distance_after': final,
                 'nav_distance': None}
 
-    def _contact_gate(self, seconds=3.0):
+    def _contact_gate(self, seconds=3.0, attacker_check=None, min_health_ratio=0.7):
         """Reconcile identity and motion before contact; never chase in combat."""
         from agent_wow_attackers import active_attackers
         deadline = time.monotonic() + seconds
@@ -895,9 +957,10 @@ class PureNetworkBackend:
             reason = None
             if not live or live.get('health', 0) <= 0:
                 reason = 'target missing or dead'
-            elif me.get('ghost') or me.get('health', 0) < me.get('max_health', 0)*.7:
+            elif me.get('ghost') or me.get('health', 0) <= 0 or me.get('health', 0) < me.get('max_health', 0)*min_health_ratio:
                 reason = 'unsafe contact health'
-            elif me.get('in_combat') is True and [o['guid'] for o in attackers] != [guid]:
+            elif me.get('in_combat') is True and not (
+                    attacker_check(state, guid) if attacker_check else [o['guid'] for o in attackers] == [guid]):
                 reason = 'attacker identity mismatch; reconcile'
             if reason:
                 return {'ready': False, 'reason': reason, 'target_guid': guid, 'samples': samples}
@@ -909,11 +972,36 @@ class PureNetworkBackend:
             motion = live.get('server_motion') or {}
             age = now - motion.get('received_monotonic_ms', now)
             fresh = (not motion or (0 <= age <= motion.get('duration_ms', 0) + 1000
-                                      and not source.startswith('unsupported')))
+                                       and not source.startswith('unsupported')))
+            poll = state.get('transport_poll') or {}
+            # A completed linear spline holds at its endpoint until replaced.
+            # Polling does not make it new motion; record this narrower settled
+            # endpoint case explicitly, with caught-up transport and bounded age.
+            settled_endpoint = (source in ('linear endpoint estimate', 'server stop')
+                                and 0 <= age <= 30000 and poll.get('caught_up') is True
+                                and isinstance(poll.get('polled_at_monotonic'), (int,float))
+                                and 0 <= time.monotonic()-poll['polled_at_monotonic'] <= 1
+                                and me.get('in_combat') is False)
+            # A freshly received same-GUID melee result proves current contact,
+            # independently of an old completed chase spline. Keep the spatial
+            # <=5 check; a bystander or old hit cannot authorize dispatch.
+            packet_times = {p['sequence']:p.get('monotonic_ms',0) for p in self.packets[-256:]}
+            recent_melee = any(e.get('kind') == 'attacker_state'
+                               and (e.get('attack') or {}).get('attacker_guid') == guid
+                               and (e.get('attack') or {}).get('target_guid') == self.self_guid
+                               and e.get('sequence') in packet_times
+                               # s1's same-GUID swings were 2022--2231ms apart.
+                               # One second rejects genuine contact between
+                               # normal swings; retain identity and <=5yd gates.
+                               and 0 <= now-packet_times[e['sequence']] <= 3000
+                               for e in state.get('event_log', [])[-128:])
+            fresh = fresh or settled_endpoint or recent_melee
             sample = {'target_guid': guid, 'monotonic_ms': now,
                       'motion_sequence': motion.get('source_sequence'),
                       'target_position': position, 'reference_position': here,
-                      'position_source': source, 'distance': distance, 'fresh': fresh,
+                       'position_source': source, 'distance': distance, 'fresh': fresh,
+                       'settled_endpoint': settled_endpoint,
+                       'recent_same_guid_melee':recent_melee,
                       'attackers': [o['guid'] for o in attackers]}
             samples.append(sample)
             if fresh and distance <= 5:
@@ -954,6 +1042,7 @@ class PureNetworkBackend:
             time.sleep(poll_interval)
         return {'engaged': False, 'waited_s': waited}
 
+    @timed_operation('combat_and_approach')
     def _do_fight(self, params, timeout):
         if self.target is None:
             return {'error': 'no target selected'}
@@ -1010,7 +1099,14 @@ class PureNetworkBackend:
             # Wait for the hostile to walk over before fighting: the contract
             # only starts a fight within reach, and the hostile comes when
             # it detects the character. Chasing it is what the contract refuses.
-            engagement = self._await_engagement(timeout=params.get('engage_timeout', 10.0))
+            # Do not spend an engagement sleep after a fresh legal approach:
+            # a roaming target can leave before the later dispatch (ex).
+            immediate_contact = self._contact_gate(seconds=0)
+            if immediate_contact.get('ready'):
+                engagement = {'engaged': self.state['self'].get('in_combat') is True,
+                              'waited_s': 0.0, 'contact_ready_without_wait': True}
+            else:
+                engagement = self._await_engagement(timeout=params.get('engage_timeout', 10.0))
             # The range check may use a NAV-VERIFIED distance instead of the
             # raw estimate: the estimate of a roaming target moved between
             # 9.5, 9.62 and 2.43 yards within a few seconds
@@ -1023,7 +1119,7 @@ class PureNetworkBackend:
                 snapshot = list(estimated_position(self.target, self.stream_now())[0][:3])
             except Exception:  # noqa: BLE001 - the fight will measure it itself
                 snapshot = None
-            contact = self._contact_gate()
+            contact = immediate_contact if immediate_contact.get('ready') else self._contact_gate()
             closed['contact_gate'] = contact
             if not contact.get('ready'):
                 break
@@ -1143,6 +1239,7 @@ class PureNetworkBackend:
                 'elapsed_s': recovery.get('elapsed_s'),
                 'side_effect_applied': True}
 
+    @timed_operation('loot_confirmation')
     def _do_loot(self, params, timeout):
         if self.target is None:
             return {'error': 'no target selected'}

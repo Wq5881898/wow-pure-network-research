@@ -42,6 +42,13 @@
 
 ## E. 本仓库
 
+### 2026-11-12 复现优先补充
+
+- 官网两篇实验正文与核心/workspace文档已重新读取，官方main不含10–20任务路线或完整练级控制器；本轮归档与哈希见 `sources/agent-wow/review_20261112/manifest.json`。
+- workspace PR18（closed、未合并）提交 `50d7218deb14bea082afc5b6770986de2c171db0` 的growth/quest/metrics/训练/背包实现已归档，属于待审阅适配参考，非已验收官方能力。`reference-manifest.json`记录固定来源。
+- WoW-Pro旧世界Durotar1–12、Barrens12–21、Wrath归档Barrens14–22正文已取得并原样归档于同目录`routes/`；路线是地图百分比坐标，不能直接作世界XYZ。47个候选任务ID本机存在，完整前置/任务闭环仍需核对。
+- 具体路线、版本差异和技术复用优先级见 `docs/195_上游复现优先与十至二十级路线准备_2026-11-12.md`。Icy Veins正文本轮403、WoW-Pro猜测网页404，不能引用为已读正文。
+
 - 远端：`https://github.com/Wq5881898/wow-pure-network-research`
 - 推送需代理：`git -c http.proxy=http://127.0.0.1:10808 push origin main`（**偶发失败，重试即可**）
 - **网络不稳**：本机到 GitHub 的直连与代理都会间歇性失败。

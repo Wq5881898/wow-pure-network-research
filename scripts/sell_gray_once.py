@@ -29,13 +29,36 @@ def backpack_guids(state):
         if event.get('guid') == '9':
             fields.update(event.get('fields', {}))
     # 16 backpack slots, GUID pairs, excluding equipped and vendor buyback.
-    return {str(fields.get(str(i), 0) | (fields.get(str(i + 1), 0) << 32))
-            for i in range(370, 402, 2)} - {'0'}
+    carried = {str(fields.get(str(i), 0) | (fields.get(str(i + 1), 0) << 32))
+               for i in range(370, 402, 2)} - {'0'}
+    equipped_bags = {str(fields.get(str(324+2*slot),0) |
+                          (fields.get(str(325+2*slot),0)<<32)) for slot in range(19,23)}-{'0'}
+    objects = {}
+    for event in state['event_log']:
+        guid=event.get('guid')
+        if guid not in equipped_bags:
+            continue
+        if event.get('kind') in (2,3):objects[guid]={}
+        objects.setdefault(guid,{}).update(event.get('fields',{}))
+    for guid,bag in objects.items():
+        owner=str(bag.get('6',0)|(bag.get('7',0)<<32))
+        slots=bag.get('64')
+        if owner!='9' or not isinstance(slots,int) or not 0<=slots<=36:
+            continue
+        carried.update(str(bag.get(str(66+2*i),0)|(bag.get(str(67+2*i),0)<<32))
+                       for i in range(slots))
+    return carried-{'0'}
 
 
 def main():
     run = sys.argv[1]
     prices = dict(PRICES)
+    reviewed = '--reviewed-grind-loot' in sys.argv
+    if reviewed:
+        prices = {4872:95,4867:8,5466:8,2652:4,1374:3,
+                  2211:7,1423:19,1376:4,2651:3,2656:9,
+                  1433:14,1368:2,1422:6,1418:9,2649:1,1419:19,1380:4,3365:3,
+                  771:38,3171:6,818:100,828:250}
     if '--retired-gear' in sys.argv:
         prices.update({140: 1, 3363: 1, 4919: 5, 1378: 1, 1380: 4, 139: 1, 1369: 4, 4921: 12})
     path = ROOT / f'results/pure_network/vendor_sale_{run}.json'
@@ -51,7 +74,7 @@ def main():
         backend.open()
         state = backend.drain()
         me = state['self']
-        if me.get('quest_log'):
+        if me.get('quest_log') and not reviewed:
             raise RuntimeError('active quests present; recheck junk whitelist before sale')
         if me['health'] <= 0 or me['ghost'] or me['in_combat'] is not False:
             raise RuntimeError('not confirmed alive and out of combat')

@@ -24,6 +24,11 @@ func(b *bridge) RewardQuest(ctx context.Context,r *api.QuestRequest)(*emptypb.Em
  p:=binary.LittleEndian.AppendUint64(nil,r.Guid);p=binary.LittleEndian.AppendUint32(p,r.Quest);p=binary.LittleEndian.AppendUint32(p,0)
  return b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:0x18e,Payload:p})
 }
+func(b *bridge) RequestReward(ctx context.Context,r *api.QuestRequest)(*emptypb.Empty,error){
+ if r.Guid==0||r.Quest==0{return nil,status.Error(codes.InvalidArgument,"questgiver and quest required")}
+ p:=binary.LittleEndian.AppendUint64(nil,r.Guid);p=binary.LittleEndian.AppendUint32(p,r.Quest)
+ return b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:0x18c,Payload:p})
+}
 func(b *bridge) QueryQuest(ctx context.Context,r *api.QuestRequest)(*emptypb.Empty,error){
  if r.Guid==0||r.Quest==0{return nil,status.Error(codes.InvalidArgument,"questgiver and quest required")}
  p:=binary.LittleEndian.AppendUint64(nil,r.Guid);p=binary.LittleEndian.AppendUint32(p,r.Quest);p=append(p,0)

@@ -51,6 +51,34 @@ class ContactTests(unittest.TestCase):
         b.stream_now.return_value = 10000
         self.assertFalse(b._contact_gate()['ready'])
 
+    def test_ei_settled_endpoint_requires_caught_up_noncombat_poll(self):
+        import time
+        b = self.backend((4,))
+        state = b.drain()
+        state['self']['in_combat'] = False
+        state['transport_poll'] = {'caught_up':True,'polled_at_monotonic':time.monotonic()}
+        b.stream_now.return_value = 10000
+        b.drain = Mock(return_value=state)
+        self.assertTrue(b._contact_gate()['ready'])
+
+    def test_ek_recent_same_guid_melee_can_confirm_old_endpoint(self):
+        b = self.backend((4,))
+        state = b.drain()
+        state['event_log'].append({'sequence':44,'kind':'attacker_state',
+                                  'attack':{'attacker_guid':'42','target_guid':'9'}})
+        b.packets = [{'sequence':44,'monotonic_ms':9500}]
+        b.stream_now.return_value = 10000
+        b.drain = Mock(return_value=state)
+        self.assertTrue(b._contact_gate()['ready'])
+        # s1 refused contact 2087ms after a genuine same-GUID swing.
+        b.packets[0]['monotonic_ms'] = 7913
+        self.assertTrue(b._contact_gate()['ready'])
+        b.packets[0]['monotonic_ms'] = 6999
+        self.assertFalse(b._contact_gate()['ready'])
+        b.packets[0]['monotonic_ms'] = 9500
+        state['event_log'][-1]['attack']['attacker_guid'] = '77'
+        self.assertFalse(b._contact_gate()['ready'])
+
     def test_production_fight_entry_uses_one_guid_and_contact_snapshot(self):
         b = self.backend((4,))
         from efficiency_session import reconcile_selection
@@ -112,6 +140,37 @@ class ContactTests(unittest.TestCase):
         self.assertGreater(row['distance'],46)
         self.assertEqual([a['guid'] for a in row['attackers']], ['17379391014452081282'])
         self.assertLess(__import__('math').dist(row['player_submitted'],row['attackers'][0]['estimate'][0]),3)
+
+    def test_fight_preconditions_not_met_records_named_reason_and_fields(self):
+        b = self.backend((4,))
+        state = b.drain()
+        contact = {'target_guid': '42', 'monotonic_ms': 1000, 'motion_sequence': 0}
+        rpc = Mock(return_value={'result': {}})
+        phase, _ = fight(rpc, lambda: state, '42', [0, 0, 0], lambda: 1550,
+                         budget=.1, start_range=5, contact_evidence=contact)
+        self.assertEqual(phase['outcome'], 'preconditions_not_met')
+        self.assertEqual(phase['precondition_detail']['reason'], 'contact_age_exceeds_500ms')
+        self.assertEqual(phase['precondition_detail']['contact_age_ms'], 550)
+
+        phase, _ = fight(rpc, lambda: state, '42', [0, 0, 0], lambda: 1100,
+                         budget=.1, start_range=5,
+                         contact_evidence={**contact, 'motion_sequence': 99})
+        self.assertEqual(phase['outcome'], 'preconditions_not_met')
+        self.assertEqual(phase['precondition_detail']['reason'], 'contact_motion_sequence_changed')
+        self.assertEqual(phase['precondition_detail']['live_motion_sequence'], 0)
+
+        phase, _ = fight(rpc, lambda: state, '42', [0, 0, 0], lambda: 1100,
+                         budget=.1, start_range=5, target_position=[6, 0, 0])
+        self.assertEqual(phase['outcome'], 'preconditions_not_met')
+        self.assertEqual(phase['precondition_detail']['reason'], 'prestart_range_exceeds_start_range')
+        self.assertAlmostEqual(phase['precondition_detail']['distance'], 6.0)
+
+        low_hp = {**state, 'self': {**state['self'], 'health': 40, 'in_combat': False}}
+        phase, _ = fight(rpc, lambda: low_hp, '42', [0, 0, 0], lambda: 1100,
+                         budget=.1, start_range=5, target_position=[3, 0, 0])
+        self.assertEqual(phase['outcome'], 'preconditions_not_met')
+        self.assertEqual(phase['precondition_detail']['reason'], 'prestart_low_health_out_of_combat')
+        self.assertEqual(phase['precondition_detail']['health'], 40)
 
 
 if __name__ == '__main__':

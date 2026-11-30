@@ -14,6 +14,7 @@ class ActivityRecorder:
         self.lock = threading.RLock()
         self.stack = []
         self.counter = 0
+        self.exclusive_seconds = {}
 
     def _write(self, path, data):
         temporary = path.with_suffix(path.suffix + '.tmp')
@@ -28,12 +29,26 @@ class ActivityRecorder:
                 for row in self.stack],
             'position_semantics': 'operation state only; actual stationary/moving not measured'})
 
+    def snapshot(self):
+        """Include exclusive portions of in-flight phases for live monitoring."""
+        with self.lock:
+            result = dict(self.exclusive_seconds)
+            now = time.monotonic()
+            for index, row in enumerate(self.stack):
+                child_running = (now-self.stack[index+1]['started_monotonic']
+                                 if index+1 < len(self.stack) else 0)
+                duration = max(0, now-row['started_monotonic']
+                               -row.get('_child_seconds',0)-child_running)
+                result[row['phase']] = result.get(row['phase'],0)+duration
+            return result
+
     @contextmanager
     def phase(self, name, **details):
         with self.lock:
             self.counter += 1
             row = {'id': self.counter, 'phase': name, 'details': details,
                    'started_at': time.time(), 'started_monotonic': time.monotonic()}
+            row['_child_seconds'] = 0.0
             self.stack.append(row)
             try:
                 self._active()
@@ -60,6 +75,11 @@ class ActivityRecorder:
         finally:
             timer.cancel()
             with self.lock:
+                duration = time.monotonic()-row['started_monotonic']
+                children = row.pop('_child_seconds', 0.0)
+                self.exclusive_seconds[name] = self.exclusive_seconds.get(name, 0.0) + max(0.0, duration-children)
+                if row in self.stack and self.stack.index(row) > 0:
+                    self.stack[self.stack.index(row)-1]['_child_seconds'] += duration
                 self.stack.remove(row)
                 try:
                     self._append({**row, 'event': 'end', 'outcome': outcome,

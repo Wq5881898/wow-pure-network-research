@@ -101,6 +101,10 @@ VISIBILITY_RANGE_YARDS = 100.0
 # of reach gives a path of about 167 yards (measured offline with
 # scripts/plan_escape_route_offline.py) and a final gap of about 115 yards.
 ESCAPE_MIN_DISTANCE_YARDS = 165.0
+# A verified anchor beyond this length is not used for an escape: the walk
+# itself is the danger (2026-11-12 h6: a 900-yard anchor walk while a pack of
+# 3120 kept hitting the character).
+ESCAPE_MAX_ANCHOR_YARDS = 400.0
 # The share of the health budget the escape run costs. The rule that applies
 # it lives in agent_wow_combat_state_machine.ESCAPE_MIN_HEALTH_RATIO, so
 # there is one number and not two that can drift. For the level 3 budget of
@@ -634,7 +638,7 @@ def _plan_escape_route(backend, min_distance=ESCAPE_MIN_DISTANCE_YARDS):
             # Only resume at a coincident visited waypoint. Merely replacing
             # origin would send the character back to the old route start.
             matches = [i for i, p in enumerate(points)
-                       if math.dist(here, [p[k] for k in ('x', 'y', 'z')]) <= 1.0]
+                       if math.dist(here, [p[k] for k in ('x', 'y', 'z')]) <= 3.0]
             if not matches:
                 return None
             points = points[max(matches):]
@@ -648,13 +652,16 @@ def _plan_escape_route(backend, min_distance=ESCAPE_MIN_DISTANCE_YARDS):
     shared = getattr(backend, 'escape_route', None)
     if shared is not None:
         try:
-            route = usable(shared(refresh=True))
+            # The shared cache already checks target GUID and displacement.
+            # Replanning unconditionally while taking damage discards the
+            # preflight route and blocks the only thread that can retreat.
+            route = usable(shared(refresh=False))
         except Exception:  # A failed planner still permits emergency reversal.
             route = None
         if route:
             return route
     nav = getattr(backend, 'plan_escape_route', None)
-    if nav is not None:
+    if nav is not None and shared is None:
         try:
             planned = nav(min_distance=min_distance)
         except Exception:  # noqa: BLE001 - fall back to the known route
@@ -727,6 +734,17 @@ def close_session(backend, *, report, budget_seconds=60, poll_interval=0.5,
     result = {'initial_self': {'health': observation.health,
                                'ghost': observation.ghost,
                                'in_combat': observation.in_combat}}
+    if living(observation) and observation.in_combat is True:
+        strict_recovery=getattr(backend,'recover_combat_before_close',None)
+        if strict_recovery is not None:
+            strict_recovery()
+            observation=backend.observe()
+            if living(observation) and observation.in_combat is True:
+                # Explicit caller-owned recovery must never downgrade to the
+                # legacy finish_target offensive fallback on missing geometry.
+                return dict(result,status='requires_supervision',reason='shared recovery still combat')
+            if not living(observation):
+                return dict(result,status='requires_supervision',reason='shared recovery death/ghost')
     if living(observation) and observation.in_combat is True:
         recovery = resolve_combat_before_exit(
             backend, budget_seconds=budget_seconds, poll_interval=poll_interval,

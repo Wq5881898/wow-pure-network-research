@@ -30,6 +30,42 @@ class EscapeAnchorTests(unittest.TestCase):
             self.assertIsNone(b.plan_escape_route(candidates=0))
         b._nav.assert_not_called()
 
+    def test_recovery_reuses_preflight_route_without_new_navigation(self):
+        b = self.backend()
+        with patch('agent_wow_session.estimated_position', return_value=([1,0,0],None)):
+            prepared = b.escape_route()
+            b._nav.reset_mock()
+            route = _plan_escape_route(b)
+        self.assertEqual(route, prepared)
+        b._nav.assert_not_called()
+
+    def test_failed_shared_planner_is_not_called_twice(self):
+        b = SimpleNamespace(submitted_position=[0,0,0],
+                            escape_route=Mock(return_value=None),
+                            plan_escape_route=Mock(return_value=None))
+        self.assertIsNone(_plan_escape_route(b))
+        b.escape_route.assert_called_once_with(refresh=False)
+        b.plan_escape_route.assert_not_called()
+
+    def test_dense_visited_fallback_accepts_nearby_waypoint(self):
+        b = SimpleNamespace(submitted_position=[1.5,0,0],
+                            escape_route=Mock(return_value=None),
+                            travel_return_route={'points':[
+                                {'x':x,'y':0,'z':0} for x in (0,3,6,180)]})
+        route = _plan_escape_route(b)
+        self.assertEqual(route['origin'], [1.5,0,0])
+        self.assertEqual(route['points'][0]['x'], 3)
+
+    def test_dx_patrol_history_does_not_preempt_explicit_recovery_anchor(self):
+        import time
+        b = self.backend()
+        b.relative_safe_history = [{'position':[170,0,0], 'in_combat':False,
+                                    'sampled_at':time.time()}]
+        with patch('agent_wow_session.estimated_position', return_value=([1,0,0],None)):
+            route = b.plan_escape_route(candidates=0)
+        self.assertEqual(route['safe_anchor'], [200,0,5])
+        self.assertEqual(b._nav.call_args.args[1], [200,0,5])
+
     def test_displaced_endpoint_is_not_anchor_arrival(self):
         b = self.backend()
         b._nav.return_value = {'waypoints':[[0,0,0],[170,0,0]]}

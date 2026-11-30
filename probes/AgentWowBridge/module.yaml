@@ -7,6 +7,18 @@ compose:
 grpc:
   descriptor_set: module.pb
 rpc:
+  mail_list: /research.bridge.v1.Bridge/MailList
+  mail_take_item: /research.bridge.v1.Bridge/MailTakeItem
+  mail_take_money: /research.bridge.v1.Bridge/MailTakeMoney
+  cast_warrior_spell: /research.bridge.v1.Bridge/CastWarriorSpell
+  learn_talent: /research.bridge.v1.Bridge/LearnTalent
+  use_food: /research.bridge.v1.Bridge/UseFood
+  stop_food: /research.bridge.v1.Bridge/StopFood
+  hamstring: /research.bridge.v1.Bridge/Hamstring
+  buy_item: /research.bridge.v1.Bridge/BuyItem
+  battle_shout: /research.bridge.v1.Bridge/BattleShout
+  trainer_list: /research.bridge.v1.Bridge/TrainerList
+  trainer_buy: /research.bridge.v1.Bridge/TrainerBuy
   equip_item: /research.bridge.v1.Bridge/EquipItem
   repair_item: /research.bridge.v1.Bridge/RepairItem
   vendor_inventory: /research.bridge.v1.Bridge/VendorInventory
@@ -17,6 +29,7 @@ rpc:
   query_corpse: /research.bridge.v1.Bridge/QueryCorpse
   reclaim_corpse: /research.bridge.v1.Bridge/ReclaimCorpse
   complete_quest: /research.bridge.v1.Bridge/CompleteQuest
+  request_reward: /research.bridge.v1.Bridge/RequestReward
   reward_quest: /research.bridge.v1.Bridge/RewardQuest
   quest_hello: /research.bridge.v1.Bridge/QuestHello
   query_quest: /research.bridge.v1.Bridge/QueryQuest
@@ -32,6 +45,25 @@ rpc:
   query_creature: /research.bridge.v1.Bridge/QueryCreature
   poll: /research.bridge.v1.Bridge/Poll
 packets:
+  SMSG_MAIL_LIST_RESULT: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SEND_MAIL_RESULT: /research.bridge.v1.Bridge/OnPacket
+  SMSG_BUY_ITEM: /research.bridge.v1.Bridge/OnPacket
+  SMSG_BUY_FAILED: /research.bridge.v1.Bridge/OnPacket
+  SMSG_AURA_UPDATE: /research.bridge.v1.Bridge/OnPacket
+  SMSG_AURA_UPDATE_ALL: /research.bridge.v1.Bridge/OnPacket
+  SMSG_CAST_FAILED: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SPELL_START: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SPELL_GO: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SPELL_FAILURE: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SPELL_FAILED_OTHER: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SPELLLOGMISS: /research.bridge.v1.Bridge/OnPacket
+  SMSG_PROCRESIST: /research.bridge.v1.Bridge/OnPacket
+  SMSG_TRAINER_LIST: /research.bridge.v1.Bridge/OnPacket
+  SMSG_TRAINER_BUY_SUCCEEDED: /research.bridge.v1.Bridge/OnPacket
+  SMSG_TRAINER_BUY_FAILED: /research.bridge.v1.Bridge/OnPacket
+  SMSG_INITIAL_SPELLS: /research.bridge.v1.Bridge/OnPacket
+  SMSG_LEARNED_SPELL: /research.bridge.v1.Bridge/OnPacket
+  SMSG_TALENTS_INFO: /research.bridge.v1.Bridge/OnPacket
   SMSG_LIST_INVENTORY: /research.bridge.v1.Bridge/OnPacket
   SMSG_SELL_ITEM: /research.bridge.v1.Bridge/OnPacket
   SMSG_INVENTORY_CHANGE_FAILURE: /research.bridge.v1.Bridge/OnPacket

@@ -318,6 +318,9 @@ def summarize(obj):
         out["unit_flags"] = f.get("59", 0)
         out["unit_flags_transmitted"] = "59" in f
         out["in_combat"] = bool(f["59"] & 0x80000) if "59" in f else None
+        out["dynamic_flags"] = f.get("79", 0)
+        out["dynamic_flags_transmitted"] = "79" in f
+        out["lootable"] = bool(f.get("79", 0) & 0x1)
     if obj.get('type_id')==4:
         out['player_flags']=f.get('150',0)
         out['ghost']=bool(f.get('150',0)&0x10)
@@ -374,8 +377,21 @@ def replay(trace, _resume=None):
                 if op==0x144: events.append({"sequence":seq,"kind":"attack_stop","attack":attack_stop(data)})
                 if op==0x14a: events.append({"sequence":seq,"kind":"attacker_state","attack":attacker_state(data)})
                 decoded = []
-            elif op in (0x19f, 0x1a1):
+            elif op in (0x130, 0x131, 0x132, 0x133, 0x2a6, 0x24b, 0x260, 0x495, 0x496):
+                events.append({'sequence':seq, 'kind':'spell_control_raw', 'opcode':op,
+                               'payload_base64':base64.b64encode(data).decode()})
+                decoded=[]
+            elif op in (0x12a, 0x12b, 0x1b1, 0x1b3, 0x1b4, 0x4c0):
+                events.append({'sequence': seq, 'kind': 'training_raw', 'opcode': op,
+                               'payload_base64': base64.b64encode(data).decode(),
+                               'semantics': 'training protocol retained for explicit bounded parser'})
+                decoded = []
+            elif op in (0x19f, 0x1a1, 0x1a4, 0x1a5):
                 events.append({'sequence': seq, 'kind': 'vendor', 'opcode': op,
+                               'payload_base64': base64.b64encode(data).decode()})
+                decoded = []
+            elif op in (0x239, 0x23b):
+                events.append({'sequence': seq, 'kind': 'mail', 'opcode': op,
                                'payload_base64': base64.b64encode(data).decode()})
                 decoded = []
             elif op == 0x112:
@@ -458,13 +474,16 @@ class IncrementalWorld:
         self.self_guid=self_guid
         self._state=[{},[],[],0,None,{},[]]
         self.packet_count=0
+        # Bound a single decode operation, not the lifetime of a live session.
+        # The receiver supplies contiguous suffixes; a cumulative cap made
+        # every recovery drain permanently fail after thirty minutes online.
         self.max_packets=4096
 
     def apply(self,packets):
         if packets and packets[0]['sequence']!=self._state[3]+1:
             raise DecodeError('incremental cursor mismatch')
+        if len(packets)>self.max_packets:raise DecodeError('incremental packet batch budget exceeded')
         self.packet_count+=len(packets)
-        if self.packet_count>self.max_packets:raise DecodeError('incremental packet budget exceeded')
         return replay({'session_id':self.session_id,'self_guid':self.self_guid,'capture_complete':True,'packets':packets},self._state)
 
 
