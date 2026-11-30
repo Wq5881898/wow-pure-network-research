@@ -712,6 +712,18 @@ def move_chunk_caps(phase, spec=None):
     return LEGACY_CHUNK_YARDS, LEGACY_CHUNK_YARDS
 
 
+def should_cast_pre_retreat_hamstring(pos, safe_anchor, *, in_combat, min_anchor_distance=2.0):
+    """Only cast pre_retreat Hamstring when actually moving away from the current spot.
+
+    Standing stationary at safe_anchor and casting Hamstring repeatedly (e.g. from
+    session_ending supervision loops) resets the server's damage leash timer while
+    moving 0 yards (2026-12-01 sb_smoke_20261201_s1 postmortem).
+    """
+    if in_combat is not True or not pos or not safe_anchor:
+        return False
+    return math.dist(pos[:3], safe_anchor[:3]) > float(min_anchor_distance)
+
+
 def resolve_guard_retreat_tail(spec):
     """Resolve optional Detour-verified anchor -> deeper guard refuge paths."""
     tail = (spec or {}).get('guard_retreat_tail')
@@ -2278,7 +2290,9 @@ def main():
         cur_state=b.drain()
         if combat_rot is not None:
             combat_rot.update(cur_state)
-        if combat_rot is not None and cur_state['self'].get('in_combat') is True:
+        if combat_rot is not None and should_cast_pre_retreat_hamstring(
+            b.submitted_position[:3], escape['safe_anchor'], in_combat=cur_state['self'].get('in_combat') is True
+        ):
             ham=combat_rot.cast_retreat_hamstring(cur_state,b.submitted_position[:3],estimated_position,b.stream_now(),face_fn=_face_for_hamstring)
             if ham is not None:
                 d.setdefault('retreat_hamstrings',[]).append({**ham,'stage':'pre_retreat','cursor':b.cursor})
@@ -2372,6 +2386,16 @@ def main():
             if cur_state['self'].get('in_combat') is not False or active_attackers(cur_state,self_guid):
                 to_refuge,from_refuge=resolve_guard_retreat_tail(P)
                 if to_refuge:
+                    if (combat_rot is not None and cur_state['self'].get('in_combat') is True
+                            and math.dist(b.submitted_position[:3],to_refuge[-1][:3])>20.0):
+                        combat_rot.update(cur_state)
+                        ham=combat_rot.cast_retreat_hamstring(cur_state,b.submitted_position[:3],estimated_position,b.stream_now(),face_fn=_face_for_hamstring)
+                        if ham is not None:
+                            d.setdefault('retreat_hamstrings',[]).append({**ham,'stage':'pre_guard_tail','cursor':b.cursor})
+                            time.sleep(.08)
+                            cur_state=b.drain()
+                            combat_rot.update(cur_state)
+                            b.rpc('bridge.stop_attack',{})
                     def _set_tail_pos(land_pos):
                         pos3=list(land_pos[:3])
                         b.submitted_position=pos3
@@ -3426,7 +3450,15 @@ def main():
             pass
         try:
             if not d.get('settled_at'):
-                if escape and math.dist(b.submitted_position,escape['safe_anchor'])>.2:retreat()
+                if escape:
+                    need_retreat=math.dist(b.submitted_position,escape['safe_anchor'])>.2
+                    if not need_retreat and not P.get('return_only') and resolve_guard_retreat_tail(P)[0]:
+                        st_fin=b.drain();me_fin=st_fin.get('self') or {}
+                        if (not me_fin.get('ghost') and (me_fin.get('health') or 0)>0
+                                and (me_fin.get('in_combat') is not False or active_attackers(st_fin,self_guid))
+                                and math.dist(b.submitted_position[:3],escape['origin'])<=.15):
+                            need_retreat=True
+                    if need_retreat:retreat()
                 assert escape and math.dist(b.submitted_position,escape['safe_anchor'])<.2 and readiness(time.monotonic()+60)
                 if (P.get('auto_town_service') and P.get('town_service')
                         and not P.get('return_only') and not P.get('survey_only')

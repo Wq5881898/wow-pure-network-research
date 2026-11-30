@@ -1534,6 +1534,59 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertFalse(recs['n3']['blocked'])
         self.assertTrue(recs['n_close']['blocked'])
 
+    def test_stationary_anchor_pre_retreat_hamstring_blocked_and_sb_tail_valid(self):
+        anchor = [-3640.0, -2260.0, 92.22746]
+        # 1) Never cast pre_retreat Hamstring when stationary at safe_anchor (sb_smoke_20261201_s1 fix)
+        self.assertFalse(worker.should_cast_pre_retreat_hamstring(anchor, anchor, in_combat=True))
+        self.assertFalse(worker.should_cast_pre_retreat_hamstring([-3638.5, -2260.0, 92.22746], anchor, in_combat=True))
+        self.assertFalse(worker.should_cast_pre_retreat_hamstring([-3540.0, -2300.0, 95.0], anchor, in_combat=False))
+        self.assertFalse(worker.should_cast_pre_retreat_hamstring([-3540.0, -2300.0, 95.0], anchor, in_combat=None))
+        self.assertTrue(worker.should_cast_pre_retreat_hamstring([-3540.0, -2300.0, 95.0], anchor, in_combat=True))
+
+        # 2) Verify 24_26_barrens_south_beasts.json has a valid 150+ yd Detour guard_retreat_tail
+        p24 = ROOT / 'data/stages/24_26_barrens_south_beasts.json'
+        spec = json.loads(p24.read_text(encoding='utf-8'))
+        to_r, from_r = worker.resolve_guard_retreat_tail(spec)
+        self.assertIsNotNone(to_r)
+        self.assertIsNotNone(from_r)
+        self.assertLessEqual(math.dist(to_r[0], spec['base']['login_anchor']), 0.05)
+        self.assertLessEqual(math.dist(to_r[-1], from_r[0]), 0.05)
+        self.assertLessEqual(math.dist(from_r[-1], spec['base']['login_anchor']), 0.05)
+        tail_len = sum(math.dist(a, b) for a, b in zip(to_r, to_r[1:]))
+        self.assertGreaterEqual(tail_len, 150.0)
+        m = worker.escape_geometry_metrics(spec['base']['back'], spec['base']['back'][0], spec['base']['login_anchor'])
+        self.assertFalse(m['crooked'])
+        self.assertFalse(m['bloated'])
+
+    def test_corpse_recovery_follow_detour_corridor_exact_anchor(self):
+        import corpse_recovery_run as cr
+
+        corridor = [[float(i * 4), 0.0, 92.0] for i in range(15)]  # 56 yards -> 2 chunks
+        state = {'self': {'health': 600, 'max_health': 1253, 'ghost': False, 'in_combat': False}}
+        sent = []
+
+        class FakeBackend:
+            submitted_position = [0.0, 0.0, 92.0]
+            current_position = [0.0, 0.0, 92.0]
+            observed_position = [0.0, 0.0, 92.0]
+            cursor = 10
+
+            def drain(self):
+                return state
+
+            def rpc(self, method, params):
+                self.cursor += 1
+                sent.append((method, len(params['points'])))
+                end = params['points'][-1]
+                return {'result': {'submittedPosition': [end['x'], end['y'], end['z'], 0.0]}}
+
+        b = FakeBackend()
+        moves, landed = cr.follow_detour_corridor(b, corridor, phase='living_retreat', require_alive=True)
+        self.assertEqual(len(moves), 2)
+        self.assertEqual(landed, corridor[-1])
+        self.assertEqual(math.dist(landed, corridor[-1]), 0.0)
+        self.assertTrue(all(m == 'bridge.follow_path' for m, _ in sent))
+
 
 if __name__ == '__main__':
     unittest.main()
