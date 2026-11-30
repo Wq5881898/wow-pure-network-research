@@ -1,0 +1,63 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+func TestWarriorSpellPayload(t *testing.T) {
+	// Self-cast Battle Shout Rank 2 (5242 = 0x147a)
+	p, err := warriorSpellPayload(5242, 0, 7)
+	wantSelf := []byte{7, 0x7a, 0x14, 0, 0, 0, 0, 0, 0, 0}
+	if err != nil || !bytes.Equal(p, wantSelf) {
+		t.Fatalf("self wire %x want %x: %v", p, wantSelf, err)
+	}
+	// Self-cast Blood Fury (20572 = 0x505c)
+	p, err = warriorSpellPayload(20572, 0, 1)
+	if err != nil || len(p) != 10 {
+		t.Fatalf("blood fury wire %x: %v", p, err)
+	}
+	// Unit-targeted Victory Rush (34428 = 0x867c)
+	p, err = warriorSpellPayload(34428, 0xf130000000001234, 3)
+	wantUnit := []byte{3, 0x7c, 0x86, 0, 0, 0, 2, 0, 0, 0, 0xc3, 0x34, 0x12, 0x30, 0xf1}
+	if err != nil || !bytes.Equal(p, wantUnit) {
+		t.Fatalf("unit wire %x want %x: %v", p, wantUnit, err)
+	}
+	// Unit-targeted Heroic Strike Rank 2 (284) & Rend Rank 2 (6546)
+	for _, sid := range []uint32{78, 284, 285, 772, 6546, 7384, 1715} {
+		if _, err := warriorSpellPayload(sid, 9, 1); err != nil {
+			t.Fatalf("expected spell %d valid: %v", sid, err)
+		}
+	}
+	// Rejections
+	for _, tc := range []struct {
+		spell uint32
+		guid  uint64
+		count uint32
+	}{
+		{99999, 0, 1},   // non-allowlisted spell
+		{5242, 9, 1},    // self-cast with nonzero target
+		{34428, 0, 1},   // unit-targeted with zero target
+		{284, 9, 256},   // count overflow
+	} {
+		if _, err := warriorSpellPayload(tc.spell, tc.guid, tc.count); err == nil {
+			t.Fatalf("invalid warrior spell accepted: %+v", tc)
+		}
+	}
+}
+
+func TestLearnTalentPayload(t *testing.T) {
+	p, err := learnTalentPayload(157, 4)
+	if err != nil || len(p) != 8 {
+		t.Fatalf("talent wire %x: %v", p, err)
+	}
+	if binary.LittleEndian.Uint32(p[0:4]) != 157 || binary.LittleEndian.Uint32(p[4:8]) != 4 {
+		t.Fatalf("unexpected talent bytes: %x", p)
+	}
+	for _, tc := range []struct{ id, rank uint32 }{{0, 0}, {157, 5}, {157, 99}} {
+		if _, err := learnTalentPayload(tc.id, tc.rank); err == nil {
+			t.Fatalf("invalid talent request accepted: %+v", tc)
+		}
+	}
+}

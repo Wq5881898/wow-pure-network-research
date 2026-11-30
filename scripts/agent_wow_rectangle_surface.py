@@ -1,0 +1,33 @@
+"""Bounded ground-path prefixes and run-local connector failure memory."""
+import math
+
+
+def surface_prefix(path, origin, budget):
+    """Take complete surface samples only; do not invent a new endpoint."""
+    prefix = []
+    previous = origin
+    used = 0.0
+    for point in path:
+        current = [point[axis] for axis in 'xyz']
+        used += math.dist(previous, current)
+        if used > budget:
+            break
+        prefix.append(point)
+        previous = current
+    if math.dist(origin[:2], previous[:2]) < .05:
+        return []
+    return prefix
+
+
+class ProjectionFailures:
+    def __init__(self):
+        self._keys = set()
+
+    def contains(self, origin, destination):
+        return (tuple(origin), tuple(destination)) in self._keys
+
+    def record(self, origin, destination, error):
+        text = str(error).strip()
+        if ('endpoint projection exceeds 1 yard; arrival not authorized' in text
+                or text == 'endpoint projection >1'):
+            self._keys.add((tuple(origin), tuple(destination)))

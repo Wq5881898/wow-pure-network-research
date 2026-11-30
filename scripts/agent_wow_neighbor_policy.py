@@ -1,0 +1,146 @@
+"""Unified live neighbor risk policy (critter, reviewed neutral, active aggro & same-faction assist)."""
+import math
+from agent_wow_combat_control import estimated_position
+from agent_wow_neighbor_kind import harmless_critter
+
+VERIFIED_FRIENDLY_PAIRS = frozenset({
+    (3300, 7),
+    (5951, 31),
+    (4166, 188),
+    (12296, 188),
+    (3501, 85),
+    (3489, 29),
+    (3682, 29),
+})
+
+REVIEWED_NEUTRAL_BEASTS = frozenset({3248, 3426, 3463, 3466})
+
+
+def evaluate(state, target, here, now, rows, attackers, caught_up):
+    records = []
+    self_level = state['self']['level']
+    for o in state['visible_objects']:
+        if o.get('type_id') != 3 or o.get('health', 0) <= 0 or not o.get('movement') or o['guid'] == target['guid']:
+            continue
+        pos, source = estimated_position(o, now)
+        tg = math.dist(pos[:3], target['position'])
+        pg = math.dist(pos[:3], here)
+        entry = o.get('entry')
+        q = rows.get(entry, {})
+        faction = q.get('faction')
+        motion = o.get('server_motion') or {}
+        if min(tg, pg) > 110 and o['guid'] not in attackers:
+            continue
+        block, reason = False, 'distant observation accepted for bounded field trial'
+        extra = {}
+        if not caught_up:
+            block, reason = True, 'transport unknown'
+        elif o['guid'] in attackers:
+            block, reason = True, 'actual extra attacker'
+        elif harmless_critter(o, q, attackers, caught_up):
+            reason = 'authoritative type8 faction31 nonattacking critter'
+        elif (entry, faction) in VERIFIED_FRIENDLY_PAIRS:
+            reason = 'verified critter/friendly'
+        elif entry in REVIEWED_NEUTRAL_BEASTS and faction == 189 and q.get('rank') == 0 and o.get('rank', 0) == 0 and o.get('faction', 189) == 189:
+            future, future_source = estimated_position(o, now + 2000)
+            block = (
+                source.startswith('unsupported')
+                or future_source.startswith('unsupported')
+                or min(tg, pg, math.dist(future[:3], here), math.dist(future[:3], target['position'])) < 8
+            )
+            reason = 'reviewed neutral wildlife; current and predicted adjacency'
+        elif entry in (3244, 3246, 3242) and faction == 189:
+            block, reason = tg < 8 or pg < 8, 'neutral adjacency'
+        elif entry in (3255, 3256) and faction == 48 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+            future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
+            future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
+            future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
+            aggro = max(5, min(45, 18 + o.get('level', 99) - self_level))
+            helper = rows.get(target.get('entry'), {}).get('faction') == 48
+            block = future_pg < aggro + 3 or (helper and future_tg < 13)
+            reason = f'reviewed{entry} detection18+leveldelta/motion2s; faction48 assist only qualified same faction'
+            extra = {
+                'actual_aggro': aggro,
+                'future_player_gap': future_pg,
+                'future_target_gap': future_tg,
+                'faction48_helper_qualified': helper,
+            }
+        elif entry in (3245, 3240) and faction == 14 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+            future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
+            future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
+            future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
+            aggro = max(5, min(45, 18 + o.get('level', 99) - self_level))
+            helper = rows.get(target.get('entry'), {}).get('faction') == 14
+            block = future_pg < aggro + 3 or (helper and future_tg < 13)
+            reason = f'reviewed{entry} detection18+leveldelta/motion2s; conservative faction14 margin'
+            extra = {
+                'actual_aggro': aggro,
+                'future_player_gap': future_pg,
+                'future_target_gap': future_tg,
+                'faction14_helper_qualified': helper,
+            }
+        elif entry in (3241, 3239) and faction == 16 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+            future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
+            future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
+            future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
+            aggro = max(5, min(45, 18 + o.get('level', 99) - self_level))
+            helper = rows.get(target.get('entry'), {}).get('faction') == 16
+            block = future_pg < aggro + 3 or (helper and future_tg < 13)
+            reason = f'reviewed{entry} detection18+leveldelta/motion2s; faction16 assist only qualified same faction'
+            extra = {
+                'actual_aggro': aggro,
+                'future_player_gap': future_pg,
+                'future_target_gap': future_tg,
+                'faction16_helper_qualified': helper,
+            }
+        elif entry == 3425:
+            future = estimated_position(o, now + 2000)[0][:3]
+            future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
+            future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
+            aggro = max(5, min(45, 18 + o.get('level', 99) - self_level)) + 3
+            helper = target.get('entry') == 3425
+            block = future_pg < aggro or (helper and future_tg < 13)
+            reason = 'reviewed3425 active detection and samefaction10yd delay margin'
+            extra = {'future_player_gap': future_pg, 'future_target_gap': future_tg}
+        elif entry in (4127, 4129) and faction == 38 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+            future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
+            future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
+            future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
+            aggro = max(5, min(45, 18 + o.get('level', 99) - self_level))
+            helper = rows.get(target.get('entry'), {}).get('faction') == 38
+            block = future_pg < aggro + 3 or (helper and future_tg < 13)
+            reason = f'reviewed{entry} detection18+leveldelta/motion2s; faction38 assist only qualified same faction'
+            extra = {
+                'actual_aggro': aggro,
+                'future_player_gap': future_pg,
+                'future_target_gap': future_tg,
+                'faction38_helper_qualified': helper,
+            }
+        else:
+            aggro = max(5, min(45, 20 + o.get('level', 13) - self_level))
+            active = entry in (3415, 3243) and faction == 16
+            future = estimated_position(o, now + 2000)[0] if motion else pos
+            future_pg = math.dist(future[:3], here)
+            future_tg = math.dist(future[:3], target['position'])
+            if active:
+                block = min(pg, future_pg) < aggro + 3 or min(tg, future_tg) < 13
+                reason = 'near active aggro or10yd assistance with delay margin'
+            elif min(pg, tg) < 30:
+                block, reason = True, 'near unreviewed qualification'
+        row = {
+            'neighbor': o['guid'],
+            'entry': entry,
+            'level': o.get('level'),
+            'target': target['position'],
+            'player': here,
+            'neighbor_model': pos[:3],
+            'target_gap': tg,
+            'player_gap': pg,
+            'blocked': block,
+            'reason': reason,
+            'motion': motion,
+            'source': source,
+        }
+        row.update(extra)
+        records.append(row)
+    return records
