@@ -599,6 +599,14 @@ def _print_diagnose(diag, pkt=None):
     if diag['warrior_spells']:
         parts = [f"{sid}:{st['go_hits']}/{st['dispatches']}(fail={st['cast_failed']})" for sid, st in diag['warrior_spells'].items()]
         print('warrior_spells: ' + ', '.join(parts))
+    bexp = diag.get('bounds_expansion') or {}
+    if bexp.get('enabled') or bexp.get('events'):
+        evs = bexp.get('events') or []
+        ev_str = ', '.join(
+            f"t{e.get('tier')}:{e.get('zone_id')}({e.get('reason')},dry={e.get('dry_seconds')}s,vis={e.get('visible_in_zone_count')},spots={e.get('active_spots')})"
+            for e in evs
+        ) or 'none'
+        print(f"bounds_expansion: enabled={bexp.get('enabled')} rects={bexp.get('active_rects')} events={len(evs)} [{ev_str}]")
     if diag['long_gaps']:
         print(f"long_gaps({len(diag['long_gaps'])}):")
         for g in diag['long_gaps']:
