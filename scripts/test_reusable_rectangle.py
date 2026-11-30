@@ -1322,7 +1322,8 @@ class ReusableRectangleTests(unittest.TestCase):
 
         cfg_default = worker.normalize_bounds_expansion_config()
         self.assertTrue(cfg_default['enabled'])
-        self.assertEqual([z['id'] for z in cfg_default['zones']], ['east_south_pocket', 'south_ridge_and_west'])
+        self.assertEqual(cfg_default['selection_mode'], 'priority')
+        self.assertEqual([z['id'] for z in cfg_default['zones']], ['east_south_pocket'])
 
         # Runtime CLI overrides via leveling_rectangle.apply_runtime_options
         def make_args(**overrides):
@@ -1399,6 +1400,42 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertEqual([z['id'] for z in ctrl.inactive_zones()], ['far_east'])
         rem = ctrl.expand_all(200.0)
         self.assertEqual([r['zone_id'] for r in rem], ['far_east'])
+
+        # Priority mode (default) picks configured order ('east') even when standing right next to 'south'.
+        ctrl_prio = worker.BoundsExpansionController(
+            [0, 100, 0, 100],
+            {
+                'enabled': True, 'selection_mode': 'priority',
+                'dry_seconds': 35.0, 'dry_search_steps': 2,
+                'zones': [
+                    {'id': 'east', 'rects': [[100, 180, 0, 100]]},
+                    {'id': 'south', 'rects': [[0, 100, -80, 0]]},
+                ],
+            },
+            now=0.0,
+        )
+        ctrl_prio.note_search_step(found_target=False)
+        ctrl_prio.note_search_step(found_target=False)
+        r_prio = ctrl_prio.maybe_expand(40.0, has_active_target=False, visible_by_zone={}, here=[50.0, 2.0, 0.0])
+        self.assertEqual(r_prio['zone_id'], 'east')
+
+        # Nearest mode (opt-in) picks geometrically closer 'south'.
+        ctrl_near = worker.BoundsExpansionController(
+            [0, 100, 0, 100],
+            {
+                'enabled': True, 'selection_mode': 'nearest',
+                'dry_seconds': 35.0, 'dry_search_steps': 2,
+                'zones': [
+                    {'id': 'east', 'rects': [[100, 180, 0, 100]]},
+                    {'id': 'south', 'rects': [[0, 100, -80, 0]]},
+                ],
+            },
+            now=0.0,
+        )
+        ctrl_near.note_search_step(found_target=False)
+        ctrl_near.note_search_step(found_target=False)
+        r_near = ctrl_near.maybe_expand(40.0, has_active_target=False, visible_by_zone={}, here=[50.0, 2.0, 0.0])
+        self.assertEqual(r_near['zone_id'], 'south')
 
     def test_count_visible_targets_in_rects_and_multi_rect_escape_corridor(self):
         spec_path = ROOT / 'data/stages/21_22_barrens_south.json'

@@ -94,6 +94,7 @@ def normalize_bounds_expansion_config(cfg=None):
     if not isinstance(raw, dict) or src.get('no_bounds_expansion'):
         return {
             'enabled': False, 'zones': [],
+            'selection_mode': 'priority',
             'dry_seconds': 35.0, 'dry_search_steps': 4,
             'visible_outside_dry_seconds': 20.0, 'visible_outside_dry_steps': 2,
             'step_cooldown_seconds': 30.0, 'prefer_expand_seconds': 45.0,
@@ -125,9 +126,13 @@ def normalize_bounds_expansion_config(cfg=None):
     vis_dry_s = float(raw.get('visible_outside_dry_seconds', min(20.0, float(dry_s))))
     if src.get('bounds_expansion_dry_seconds') is not None:
         vis_dry_s = min(vis_dry_s, float(dry_s))
+    sel_mode = str(raw.get('selection_mode') or 'priority').strip().lower()
+    if sel_mode not in ('priority', 'nearest'):
+        sel_mode = 'priority'
     return {
         'enabled': bool(raw.get('enabled', True)) and bool(zones),
         'zones': zones,
+        'selection_mode': sel_mode,
         'dry_seconds': max(0.0, float(dry_s)),
         'dry_search_steps': max(0, int(raw.get('dry_search_steps', 4))),
         'visible_outside_dry_seconds': max(0.0, vis_dry_s),
@@ -252,7 +257,8 @@ class BoundsExpansionController:
         req_steps = int(self.config.get('dry_search_steps', 4))
         if dry_s >= req_dry_s and steps >= req_steps:
             chosen = candidates[0]
-            if here is not None and len(candidates) > 1:
+            sel_mode = str(self.config.get('selection_mode') or 'priority').strip().lower()
+            if sel_mode == 'nearest' and here is not None and len(candidates) > 1:
                 def _zone_dist(z):
                     return min(
                         math.hypot(

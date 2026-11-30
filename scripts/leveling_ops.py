@@ -506,6 +506,8 @@ def validate_stages(*, root=ROOT):
                             not isinstance(bexp[num_key], (int, float)) or float(bexp[num_key]) < 0
                         ):
                             stage_issues.append(f'bounds_expansion.{num_key} must be >= 0')
+                    if 'selection_mode' in bexp and str(bexp['selection_mode']).strip().lower() not in ('priority', 'nearest'):
+                        stage_issues.append(f"bounds_expansion.selection_mode invalid: {bexp['selection_mode']!r}")
                     zones = bexp.get('zones')
                     if not isinstance(zones, list) or not zones:
                         stage_issues.append('bounds_expansion.zones must be a non-empty list')
