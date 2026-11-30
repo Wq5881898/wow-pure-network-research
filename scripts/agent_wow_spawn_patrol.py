@@ -14,6 +14,11 @@ def _dist2d(a, b):
     return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
 
 
+def _in_rect(pt, rect):
+    x, y = float(pt[0]), float(pt[1])
+    return float(rect[0]) <= x <= float(rect[1]) and float(rect[2]) <= y <= float(rect[3])
+
+
 def _heading_penalty(here, target_pos, heading, max_penalty=45.0):
     """Turn penalty in yards: 0 straight ahead, max_penalty/2 at 90 deg, max_penalty at 180 deg."""
     if heading is None or max_penalty <= 0.0:
@@ -131,8 +136,15 @@ class SpawnPatrolMemory:
     def __init__(self, bounds, *, min_patrol_spots=5, cluster_radius=18.0,
                  spot_radius=20.0, attack_radius=30.0,
                  respawn_estimate_seconds=240.0, visit_cooldown_seconds=25.0,
-                 frontier_points=None, expand_when_cooling=True):
+                 frontier_points=None, expand_when_cooling=True,
+                 active_rects=None):
         self.bounds = [float(v) for v in bounds]
+        self.active_rects = [list(self.bounds)]
+        if active_rects:
+            for r in active_rects:
+                nr = [float(v) for v in r]
+                if nr not in self.active_rects:
+                    self.active_rects.append(nr)
         self.min_patrol_spots = max(1, int(min_patrol_spots))
         self.cluster_radius = float(cluster_radius)
         self.spot_radius = float(spot_radius)
@@ -150,13 +162,17 @@ class SpawnPatrolMemory:
         self.frontiers = []
         self.blocked_until = {}
         self.last_spot_id = None
+        self._prefer_expand_until = -math.inf
+        self._recent_expand_rects = []
 
         if frontier_points:
             self.set_frontiers(frontier_points)
 
     def inside(self, pt):
-        x0, x1, y0, y1 = self.bounds
-        return x0 <= float(pt[0]) <= x1 and y0 <= float(pt[1]) <= y1
+        return any(_in_rect(pt, r) for r in self.active_rects)
+
+    def _active_spots(self):
+        return [s for s in self.spots if self.inside(s['nav_pos'])]
 
     def set_frontiers(self, points):
         self.frontiers = [
@@ -165,18 +181,73 @@ class SpawnPatrolMemory:
                 'pos': [float(p[0]), float(p[1]), float(p[2])],
                 'visited': False,
                 'last_visited_at': None,
+                'expansion': False,
             }
             for idx, p in enumerate(points)
             if self.inside(p)
         ]
 
+    def set_active_rects(self, rects, *, extra_frontiers=None, now=None,
+                         prefer_expand_seconds=45.0):
+        """Update active bounding rectangles (union) and optionally append frontiers in newly unlocked space."""
+        prev_rects = [list(r) for r in self.active_rects]
+        normalized = [list(self.bounds)]
+        for r in rects or ():
+            nr = [float(v) for v in r]
+            if nr not in normalized:
+                normalized.append(nr)
+        self.active_rects = normalized
+        added_rects = [r for r in self.active_rects if r not in prev_rects]
+
+        added_frontiers = 0
+        next_fid = max((fp['id'] for fp in self.frontiers), default=0) + 1
+        for p in extra_frontiers or ():
+            pt = [float(p[0]), float(p[1]), float(p[2])]
+            if not self.inside(pt):
+                continue
+            if any(_dist2d(pt, fp['pos']) < 10.0 for fp in self.frontiers):
+                continue
+            in_prev = any(_in_rect(pt, r) for r in prev_rects)
+            self.frontiers.append({
+                'id': next_fid,
+                'pos': pt,
+                'visited': False,
+                'last_visited_at': None,
+                'expansion': not in_prev,
+            })
+            next_fid += 1
+            added_frontiers += 1
+
+        unlocked_spots = sum(
+            1 for s in self.spots
+            if self.inside(s['nav_pos'])
+            and not any(_in_rect(s['nav_pos'], r) for r in prev_rects)
+        )
+        if added_rects and (added_frontiers > 0 or unlocked_spots > 0) and now is not None:
+            self._prefer_expand_until = float(now) + float(prefer_expand_seconds)
+            self._recent_expand_rects = list(added_rects)
+        elif not added_rects:
+            self._prefer_expand_until = -math.inf
+            self._recent_expand_rects = []
+
+        self._replan_tour()
+        if self.mode == 'explore' and len(self._active_spots()) >= self.min_patrol_spots:
+            self.mode = 'patrol'
+        return {
+            'active_rects': len(self.active_rects),
+            'active_spots': len(self._active_spots()),
+            'added_frontiers': added_frontiers,
+            'unlocked_spots': unlocked_spots,
+        }
+
     def _replan_tour(self):
-        if not self.spots:
+        active = self._active_spots()
+        if not active:
             self.tour = []
             return
-        coords = [s['nav_pos'] for s in self.spots]
+        coords = [s['nav_pos'] for s in active]
         indices = plan_tsp_tour(coords)
-        self.tour = [self.spots[i]['id'] for i in indices]
+        self.tour = [active[i]['id'] for i in indices]
 
     def _spot_by_id(self, spot_id):
         for s in self.spots:
@@ -198,7 +269,7 @@ class SpawnPatrolMemory:
 
         matched = None
         best_dist = math.inf
-        for spot in self.spots:
+        for spot in self._active_spots():
             d = _dist2d(spot['pos'], mob_xyz)
             if d <= self.cluster_radius and d < best_dist:
                 best_dist = d
@@ -229,7 +300,7 @@ class SpawnPatrolMemory:
             spot = matched
         else:
             spot = {
-                'id': len(self.spots) + 1,
+                'id': max((s['id'] for s in self.spots), default=0) + 1,
                 'pos': mob_xyz,
                 'nav_pos': nav_xyz,
                 'first_seen_at': float(now),
@@ -254,17 +325,61 @@ class SpawnPatrolMemory:
 
         if created:
             self._replan_tour()
-            if self.mode == 'explore' and len(self.spots) >= self.min_patrol_spots:
+            if self.mode == 'explore' and len(self._active_spots()) >= self.min_patrol_spots:
                 self.mode = 'patrol'
                 self.mode_transitions.append({
                     'from': 'explore',
                     'to': 'patrol',
                     'now': float(now),
-                    'spot_count': len(self.spots),
+                    'spot_count': len(self._active_spots()),
                     'tour': list(self.tour),
                     'tour_yards': round(self.tour_length(), 1),
                 })
         return spot, created
+
+    def seed_spots(self, spawns, *, ground_fn=None):
+        """Seed reviewed static spawn coordinates inside active_rects without mutating existing spots."""
+        added = 0
+        for sp in spawns or ():
+            if not isinstance(sp, dict):
+                continue
+            pos = sp.get('pos') or sp.get('position')
+            if not (isinstance(pos, (list, tuple)) and len(pos) >= 3):
+                continue
+            xyz_pt = [float(pos[0]), float(pos[1]), float(pos[2])]
+            if not all(math.isfinite(v) for v in xyz_pt) or not self.inside(xyz_pt):
+                continue
+            if any(_dist2d(s['pos'], xyz_pt) <= self.cluster_radius for s in self._active_spots()):
+                continue
+            nav_pt = list(xyz_pt)
+            if ground_fn is not None:
+                try:
+                    gp = ground_fn(xyz_pt[0], xyz_pt[1], xyz_pt[2])
+                    if gp is not None and self.inside(gp) and _dist2d(gp, xyz_pt) <= 8.0:
+                        nav_pt = [float(gp[0]), float(gp[1]), float(gp[2])]
+                except Exception:
+                    pass
+            entry = sp.get('entry')
+            self.spots.append({
+                'id': max((s['id'] for s in self.spots), default=0) + 1,
+                'pos': xyz_pt,
+                'nav_pos': nav_pt,
+                'first_seen_at': 0.0,
+                'last_seen_at': 0.0,
+                'last_visited_at': None,
+                'last_killed_at': None,
+                'kills': 0,
+                'seen_count': 0,
+                'entries': [entry] if entry is not None else [],
+                'levels': [],
+                'last_guid': None,
+            })
+            added += 1
+        if added:
+            self._replan_tour()
+            if self.mode == 'explore' and len(self._active_spots()) >= self.min_patrol_spots:
+                self.mode = 'patrol'
+        return added
 
     def tour_length(self):
         if len(self.tour) < 2:
@@ -274,13 +389,13 @@ class SpawnPatrolMemory:
 
     def mark_nearby_visited(self, here, now):
         """Mark memorized spots and frontier points already swept from `here`."""
-        for spot in self.spots:
+        for spot in self._active_spots():
             if (_dist2d(here, spot['pos']) <= self.arrival_radius
                     or _dist2d(here, spot['nav_pos']) <= self.arrival_radius):
                 spot['last_visited_at'] = float(now)
                 self.last_spot_id = spot['id']
         for fp in self.frontiers:
-            if _dist2d(here, fp['pos']) <= self.frontier_arrival_radius:
+            if self.inside(fp['pos']) and _dist2d(here, fp['pos']) <= self.frontier_arrival_radius:
                 fp['visited'] = True
                 fp['last_visited_at'] = float(now)
 
@@ -288,7 +403,7 @@ class SpawnPatrolMemory:
         self.blocked_until[key] = float(now) + float(ttl)
 
     def mark_blocked_near(self, pos, now, ttl=45.0):
-        for spot in self.spots:
+        for spot in self._active_spots():
             if _dist2d(pos, spot['pos']) <= self.cluster_radius or _dist2d(pos, spot['nav_pos']) <= self.cluster_radius:
                 self.mark_blocked(f"spot:{spot['id']}", now, ttl=ttl)
 
@@ -304,16 +419,26 @@ class SpawnPatrolMemory:
             return False
         return True
 
-    def _pick_frontier(self, here, now, *, avoid_known_radius=0.0):
+    def _pick_frontier(self, here, now, *, avoid_known_radius=0.0, only_expansion=False):
         candidates = []
+        active_spots = self._active_spots()
         for fp in self.frontiers:
             key = f"frontier:{fp['id']}"
             if fp['visited'] or self._is_blocked(key, now):
                 continue
+            if not self.inside(fp['pos']):
+                continue
+            if only_expansion:
+                if not fp.get('expansion'):
+                    continue
+                if self._recent_expand_rects and not any(
+                    _in_rect(fp['pos'], r) for r in self._recent_expand_rects
+                ):
+                    continue
             if _dist2d(here, fp['pos']) <= self.frontier_arrival_radius:
                 continue
             if avoid_known_radius > 0.0 and any(
-                _dist2d(fp['pos'], s['pos']) <= avoid_known_radius for s in self.spots
+                _dist2d(fp['pos'], s['pos']) <= avoid_known_radius for s in active_spots
             ):
                 continue
             candidates.append(fp)
@@ -324,8 +449,8 @@ class SpawnPatrolMemory:
         def score(fp):
             d_here = _dist2d(here, fp['pos'])
             near_known_penalty = 0.0
-            if self.spots:
-                d_known = min(_dist2d(fp['pos'], s['pos']) for s in self.spots)
+            if active_spots:
+                d_known = min(_dist2d(fp['pos'], s['pos']) for s in active_spots)
                 if d_known < self.cluster_radius * 1.5:
                     near_known_penalty = 60.0
             return (d_here + near_known_penalty, fp['id'])
@@ -341,7 +466,8 @@ class SpawnPatrolMemory:
             if fp is None and self.frontiers:
                 # Completed a full exploration pass; reopen frontiers not blocked.
                 for item in self.frontiers:
-                    item['visited'] = False
+                    if self.inside(item['pos']):
+                        item['visited'] = False
                 fp = self._pick_frontier(here, now)
             if fp is not None:
                 return {
@@ -352,10 +478,11 @@ class SpawnPatrolMemory:
                     'mode': 'explore',
                     'arrival_radius': self.frontier_arrival_radius,
                 }
-            # Fallback if no frontiers configured: cycle any non-blocked spot.
-            if self.spots:
+            # Fallback if no frontiers configured: cycle any non-blocked active spot.
+            active_spots = self._active_spots()
+            if active_spots:
                 spot = min(
-                    self.spots,
+                    active_spots,
                     key=lambda s: (s.get('last_visited_at') or -math.inf, _dist2d(here, s['nav_pos'])),
                 )
                 return {
@@ -373,7 +500,46 @@ class SpawnPatrolMemory:
         if not self.tour:
             self._replan_tour()
         tour_spots = [self._spot_by_id(sid) for sid in self.tour]
-        tour_spots = [s for s in tour_spots if s is not None]
+        tour_spots = [s for s in tour_spots if s is not None and self.inside(s['nav_pos'])]
+
+        # Immediately after expanding active bounds due to scarcity, prioritize newly
+        # unlocked spots or unvisited expansion frontiers so we don't circle an empty core.
+        if float(now) < self._prefer_expand_until and self._recent_expand_rects:
+            new_due = [
+                s for s in tour_spots
+                if any(_in_rect(s['nav_pos'], r) for r in self._recent_expand_rects)
+                and self._spot_due(s, now)
+                and not self._is_blocked(f"spot:{s['id']}", now)
+                and _dist2d(here, s['nav_pos']) > self.arrival_radius
+            ]
+            if new_due:
+                chosen = min(
+                    new_due,
+                    key=lambda s: _dist2d(here, s['nav_pos']) + _heading_penalty(
+                        here, s['nav_pos'], heading, heading_penalty
+                    ),
+                )
+                return {
+                    'kind': 'patrol',
+                    'key': f"spot:{chosen['id']}",
+                    'spot_id': chosen['id'],
+                    'point': list(chosen['nav_pos']),
+                    'spot_center': list(chosen['pos']),
+                    'mode': 'patrol',
+                    'arrival_radius': self.arrival_radius,
+                }
+            fp_exp = self._pick_frontier(
+                here, now, avoid_known_radius=self.cluster_radius * 1.4, only_expansion=True
+            )
+            if fp_exp is not None:
+                return {
+                    'kind': 'explore_expand',
+                    'key': f"frontier:{fp_exp['id']}",
+                    'frontier_id': fp_exp['id'],
+                    'point': list(fp_exp['pos']),
+                    'mode': 'patrol',
+                    'arrival_radius': self.frontier_arrival_radius,
+                }
 
         due_spots = [
             s for s in tour_spots
@@ -462,11 +628,12 @@ class SpawnPatrolMemory:
                 'arrival_radius': self.arrival_radius,
             }
 
-        # Last resort: any unblocked frontier even if previously visited.
+        # Last resort: any unblocked active frontier even if previously visited.
         if self.frontiers:
             avail = [
                 fp for fp in self.frontiers
-                if not self._is_blocked(f"frontier:{fp['id']}", now)
+                if self.inside(fp['pos'])
+                and not self._is_blocked(f"frontier:{fp['id']}", now)
                 and _dist2d(here, fp['pos']) > self.frontier_arrival_radius
             ]
             if avail:
@@ -484,6 +651,7 @@ class SpawnPatrolMemory:
     def to_dict(self):
         return {
             'bounds': list(self.bounds),
+            'active_rects': [list(r) for r in self.active_rects],
             'mode': self.mode,
             'min_patrol_spots': self.min_patrol_spots,
             'cluster_radius': self.cluster_radius,
@@ -495,6 +663,7 @@ class SpawnPatrolMemory:
             'tour_yards': round(self.tour_length(), 1),
             'mode_transitions': list(self.mode_transitions),
             'spots': [dict(s) for s in self.spots],
+            'active_spots': len(self._active_spots()),
             'frontiers_total': len(self.frontiers),
             'frontiers_visited': sum(1 for fp in self.frontiers if fp['visited']),
         }
@@ -528,6 +697,6 @@ class SpawnPatrolMemory:
             })
         if mem.spots:
             mem._replan_tour()
-        if len(mem.spots) >= mem.min_patrol_spots:
+        if len(mem._active_spots()) >= mem.min_patrol_spots:
             mem.mode = 'patrol'
         return mem

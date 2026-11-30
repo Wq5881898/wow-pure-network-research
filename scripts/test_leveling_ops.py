@@ -87,6 +87,42 @@ class LevelingOpsTests(unittest.TestCase):
         self.assertEqual(rep['xp_net'], 15909)
         self.assertGreater(rep['rates']['end_to_end']['kills_per_min'], 1.3)
 
+    def test_validate_stages_rejects_disconnected_expansion_and_oob_spawns(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / 'data/stages').mkdir(parents=True)
+            (root / 'data/leveling_stages.json').write_text(
+                json.dumps({'version': 1, 'stages': []}), encoding='utf-8',
+            )
+            bad_stage = {
+                'stage_id': 'bad_exp',
+                'start_level': 21,
+                'stop_level': 22,
+                'bounds': [0, 100, 0, 100],
+                'base': {
+                    'login_anchor': [0.0, 0.0, 0.0],
+                    'out': [[0.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+                    'back': [[10.0, 10.0, 0.0], [0.0, 0.0, 0.0]],
+                },
+                'bounds_expansion': {
+                    'enabled': True,
+                    'zones': [
+                        {'id': 'far_island', 'bounds': [250, 300, 0, 100]},
+                    ],
+                    'spawns': [
+                        {'position': [150.0, 50.0, 0.0], 'entry': 3239},
+                    ],
+                },
+            }
+            (root / 'data/stages/bad_exp.json').write_text(json.dumps(bad_stage), encoding='utf-8')
+            res = ops.validate_stages(root=root)
+            self.assertFalse(res['ok'])
+            joined = '\n'.join(res['issues'])
+            self.assertIn('disconnected from prior bounds', joined)
+            self.assertIn('outside configured expansion zones', joined)
+
 
 if __name__ == '__main__':
     unittest.main()

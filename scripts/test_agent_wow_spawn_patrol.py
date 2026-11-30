@@ -193,6 +193,82 @@ class SpawnPatrolTests(unittest.TestCase):
         spot3, _ = mem.record_encounter([101.0, 100.0, 0.0], ground_pos=[102.0, 100.0, 0.0], now=30.0, killed=True)
         self.assertEqual(spot3['nav_pos'], [102.0, 100.0, 0.0])
 
+    def test_active_rects_expansion_seeds_safely_and_isolates_dormant_spots(self):
+        primary = [0.0, 100.0, 0.0, 100.0]
+        ext_rect = [100.0, 200.0, 0.0, 100.0]
+        mem = SpawnPatrolMemory(
+            primary, min_patrol_spots=3, cluster_radius=20.0,
+            spot_radius=15.0, attack_radius=30.0,
+            respawn_estimate_seconds=240.0, visit_cooldown_seconds=25.0,
+        )
+        # Seed 3 primary spots; spot 3 sits near the eastern primary border (x=92).
+        mem.record_encounter([20.0, 20.0, 0.0], now=10.0, killed=True)
+        mem.record_encounter([50.0, 50.0, 0.0], now=12.0, killed=True)
+        border_spot, _ = mem.record_encounter([92.0, 50.0, 0.0], now=50.0, killed=True)
+        self.assertEqual(mem.mode, 'patrol')
+        self.assertFalse(mem.inside([150.0, 50.0, 0.0]))
+
+        # Unlock adjacent eastern expansion rect with an expansion frontier.
+        info = mem.set_active_rects(
+            [ext_rect],
+            extra_frontiers=[[175.0, 50.0, 0.0]],
+            now=60.0,
+            prefer_expand_seconds=45.0,
+        )
+        self.assertEqual(info['active_rects'], 2)
+        self.assertEqual(info['added_frontiers'], 1)
+        self.assertTrue(mem.inside([150.0, 50.0, 0.0]))
+
+        # During prefer_expand window, frontier in new rect is preferred over cooling primary spots.
+        d_exp = mem.next_destination([80.0, 50.0, 0.0], now=65.0)
+        self.assertEqual(d_exp['kind'], 'explore_expand')
+        self.assertEqual(d_exp['point'], [175.0, 50.0, 0.0])
+
+        # Seed static spawns: one near border_spot (12yd <= cluster_radius=20), two clustered in new rect.
+        added = mem.seed_spots([
+            {'position': [104.0, 50.0, 0.0], 'entry': 3239},  # within cluster_radius of border_spot -> skip
+            {'position': [145.0, 50.0, 0.0], 'entry': 3239},  # new spot in expansion rect
+            {'position': [152.0, 50.0, 0.0], 'entry': 3466},  # clusters with 145 -> deduplicated
+        ])
+        self.assertEqual(added, 1)
+        # border_spot's cooldown and seen_count MUST NOT be wiped or inflated.
+        self.assertEqual(border_spot['last_killed_at'], 50.0)
+        self.assertEqual(border_spot['seen_count'], 1)
+        new_spot = mem.spots[-1]
+        self.assertIsNone(new_spot['last_visited_at'])
+        self.assertIsNone(new_spot['last_killed_at'])
+
+        # Newly seeded due spot in recent expansion rect is immediately prioritized.
+        d_spot = mem.next_destination([80.0, 50.0, 0.0], now=66.0)
+        self.assertEqual(d_spot['kind'], 'patrol')
+        self.assertEqual(d_spot['spot_id'], new_spot['id'])
+
+        # Save & reload: expansion spot starts dormant under primary bounds until unlocked.
+        reloaded = SpawnPatrolMemory.from_dict(mem.to_dict())
+        self.assertEqual(len(reloaded.active_rects), 1)
+        self.assertEqual(len(reloaded._active_spots()), 3)
+        self.assertEqual(len(reloaded.spots), 4)
+
+        # Walking near the eastern border & killing near x=98 must not mark or drag a dormant spot at x=112.
+        reloaded.spots.append({
+            'id': 99, 'pos': [112.0, 80.0, 0.0], 'nav_pos': [112.0, 80.0, 0.0],
+            'first_seen_at': 0.0, 'last_seen_at': 0.0,
+            'last_visited_at': None, 'last_killed_at': None,
+            'kills': 1, 'seen_count': 1, 'entries': [3239], 'levels': [21], 'last_guid': None,
+        })
+        reloaded.mark_nearby_visited([99.0, 80.0, 0.0], now=100.0)
+        dormant = reloaded._spot_by_id(99)
+        self.assertIsNone(dormant['last_visited_at'])
+        p_spot, p_created = reloaded.record_encounter([98.0, 80.0, 0.0], now=105.0, killed=True)
+        self.assertTrue(p_created)
+        self.assertNotEqual(p_spot['id'], 99)
+        self.assertEqual(dormant['nav_pos'], [112.0, 80.0, 0.0])
+
+        # Once expanded, dormant spots unlock cleanly with fresh due status.
+        unlock_info = reloaded.set_active_rects([ext_rect], now=110.0, prefer_expand_seconds=45.0)
+        self.assertEqual(unlock_info['unlocked_spots'], 2)
+        self.assertIsNone(dormant['last_visited_at'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -481,6 +481,68 @@ def validate_stages(*, root=ROOT):
                             stage_issues.append('town_service.from_vendor[-1] != login_anchor')
                         if stand and math.dist(to_v[-1], stand) > 0.15:
                             stage_issues.append('town_service.stand_point != to_vendor[-1]')
+            bexp = data.get('bounds_expansion')
+            if bexp is not None:
+                if not isinstance(bexp, dict):
+                    stage_issues.append('bounds_expansion must be an object')
+                else:
+                    def _valid_rect(r):
+                        return (
+                            isinstance(r, list) and len(r) == 4
+                            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in r)
+                            and float(r[0]) < float(r[1]) and float(r[2]) < float(r[3])
+                        )
+                    def _rects_touch(a, b, tol=1.0):
+                        return (
+                            float(a[0]) <= float(b[1]) + tol and float(b[0]) <= float(a[1]) + tol
+                            and float(a[2]) <= float(b[3]) + tol and float(b[2]) <= float(a[3]) + tol
+                        )
+                    for num_key in (
+                        'dry_seconds', 'dry_search_steps',
+                        'visible_outside_dry_seconds', 'visible_outside_dry_steps',
+                        'step_cooldown_seconds', 'prefer_expand_seconds',
+                    ):
+                        if num_key in bexp and (
+                            not isinstance(bexp[num_key], (int, float)) or float(bexp[num_key]) < 0
+                        ):
+                            stage_issues.append(f'bounds_expansion.{num_key} must be >= 0')
+                    zones = bexp.get('zones')
+                    if not isinstance(zones, list) or not zones:
+                        stage_issues.append('bounds_expansion.zones must be a non-empty list')
+                    else:
+                        prim = data.get('bounds')
+                        cum_rects = [prim] if _valid_rect(prim) else []
+                        seen_zids = set()
+                        for zi, z in enumerate(zones):
+                            if not isinstance(z, dict):
+                                stage_issues.append(f'bounds_expansion.zones[{zi}] must be an object')
+                                continue
+                            zid = str(z.get('id') or '').strip()
+                            if not zid:
+                                stage_issues.append(f'bounds_expansion.zones[{zi}] missing id')
+                            elif zid in seen_zids:
+                                stage_issues.append(f'bounds_expansion duplicate zone id: {zid}')
+                            seen_zids.add(zid)
+                            z_rects = z.get('rects') if 'rects' in z else ([z['bounds']] if 'bounds' in z else [])
+                            if not isinstance(z_rects, list) or not z_rects or not all(_valid_rect(r) for r in z_rects):
+                                stage_issues.append(f'bounds_expansion.zones[{zi}] invalid bounds/rects')
+                                continue
+                            if cum_rects and not any(_rects_touch(r, prev) for r in z_rects for prev in cum_rects):
+                                stage_issues.append(f'bounds_expansion zone {zid or zi} is disconnected from prior bounds')
+                            cum_rects.extend(z_rects)
+                        sp_list = bexp.get('spawns')
+                        if sp_list is not None:
+                            if not isinstance(sp_list, list):
+                                stage_issues.append('bounds_expansion.spawns must be a list')
+                            else:
+                                exp_rects = cum_rects[1:] if _valid_rect(prim) else cum_rects
+                                for si, sp in enumerate(sp_list):
+                                    pos = sp.get('position') or sp.get('pos') if isinstance(sp, dict) else None
+                                    if not (isinstance(pos, list) and len(pos) >= 3 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos[:3])):
+                                        stage_issues.append(f'bounds_expansion.spawns[{si}] invalid position')
+                                        continue
+                                    if exp_rects and not any(float(r[0]) <= float(pos[0]) <= float(r[1]) and float(r[2]) <= float(pos[1]) <= float(r[3]) for r in exp_rects):
+                                        stage_issues.append(f'bounds_expansion.spawns[{si}] outside configured expansion zones')
 
             if stage_issues:
                 issues.extend(f'{rel}: {msg}' for msg in stage_issues)

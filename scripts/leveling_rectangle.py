@@ -251,6 +251,12 @@ def apply_runtime_options(spec, worker_P, args):
         worker_P['max_session_resumes'] = int(args.max_session_resumes)
     elif 'max_session_resumes' in defaults:
         worker_P['max_session_resumes'] = int(defaults['max_session_resumes'])
+    if getattr(args, 'no_bounds_expansion', False):
+        worker_P['no_bounds_expansion'] = True
+    if getattr(args, 'expand_all_bounds', False):
+        worker_P['expand_all_bounds'] = True
+    if getattr(args, 'bounds_expansion_dry_seconds', None) is not None:
+        worker_P['bounds_expansion_dry_seconds'] = float(args.bounds_expansion_dry_seconds)
     return worker_P
 
 
@@ -279,6 +285,9 @@ def main():
     a.add_argument('--no-auto-town-service', action='store_true', help='disable end-of-segment vendor sell & gear repair even if enabled in stage defaults')
     a.add_argument('--no-in-session-resume', action='store_true', help='disable bounded in-session anchor retreat & resume (end segment on retreat)')
     a.add_argument('--max-session-resumes', type=int, default=None, help='max in-session anchor retreat & resume cycles per segment (default 3)')
+    a.add_argument('--no-bounds-expansion', action='store_true', help='disable automatic bounds expansion even if configured in stage JSON')
+    a.add_argument('--expand-all-bounds', action='store_true', help='activate all configured expansion zones immediately at field start')
+    a.add_argument('--bounds-expansion-dry-seconds', type=float, default=None, help='override dry seconds before triggering configured bounds expansion')
     a.add_argument('--no-stage-defaults', action='store_true', help='ignore default_flags and spawn_memory_file declared inside the stage JSON')
     a.add_argument('plan', type=Path)
     a.add_argument('value')
@@ -362,6 +371,12 @@ def main():
         trial.append('--no-in-session-resume')
     if args.max_session_resumes is not None:
         trial.extend(['--max-session-resumes', str(args.max_session_resumes)])
+    if args.no_bounds_expansion:
+        trial.append('--no-bounds-expansion')
+    if args.expand_all_bounds:
+        trial.append('--expand-all-bounds')
+    if args.bounds_expansion_dry_seconds is not None:
+        trial.extend(['--bounds-expansion-dry-seconds', str(args.bounds_expansion_dry_seconds)])
     if args.no_stage_defaults:
         trial.append('--no-stage-defaults')
     p=subprocess.Popen([sys.executable,'-B',__file__,'_worker',str(args.plan),args.value,*trial], env=env,

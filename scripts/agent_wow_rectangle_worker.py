@@ -62,8 +62,215 @@ def configure(run,plan,*,char_guid=None):
     if char_guid is not None:
         P['char_guid']=str(char_guid)
     reviewed_node_returns=build_reviewed_node_returns(P)
+def normalize_bounds_rect(rect):
+    if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+        raise ValueError(f'invalid bounds rectangle: {rect!r}')
+    vals = [float(v) for v in rect]
+    if not all(math.isfinite(v) for v in vals) or not (vals[0] < vals[1] and vals[2] < vals[3]):
+        raise ValueError(f'bounds rectangle must satisfy x0<x1 and y0<y1: {rect!r}')
+    return vals
+
+def _in_bounds_rect(p, rect):
+    x, y = float(p[0]), float(p[1])
+    return float(rect[0]) <= x <= float(rect[1]) and float(rect[2]) <= y <= float(rect[3])
+
+def _rects_touch(a, b, tol=1.0):
+    return (
+        float(a[0]) <= float(b[1]) + tol and float(b[0]) <= float(a[1]) + tol
+        and float(a[2]) <= float(b[3]) + tol and float(b[2]) <= float(a[3]) + tol
+    )
+
+def active_bounds_rects(cfg=None):
+    src = P if cfg is None else cfg
+    rects = src.get('_active_bounds_rects')
+    if rects:
+        return [list(r) for r in rects]
+    b = src.get('bounds')
+    return [list(b)] if b else []
+
+def normalize_bounds_expansion_config(cfg=None):
+    src = P if cfg is None else cfg
+    raw = src.get('bounds_expansion')
+    if not isinstance(raw, dict) or src.get('no_bounds_expansion'):
+        return {
+            'enabled': False, 'zones': [],
+            'dry_seconds': 35.0, 'dry_search_steps': 4,
+            'visible_outside_dry_seconds': 20.0, 'visible_outside_dry_steps': 2,
+            'step_cooldown_seconds': 30.0, 'prefer_expand_seconds': 45.0,
+            'expand_all': False,
+        }
+    zones = []
+    seen = set()
+    for idx, z in enumerate(raw.get('zones') or ()):
+        if not isinstance(z, dict):
+            continue
+        zid = str(z.get('id') or f'tier_{idx + 1}').strip()
+        if not zid or zid in seen:
+            continue
+        raw_rects = z.get('rects') if 'rects' in z else ([z['bounds']] if 'bounds' in z else [])
+        norm_rects = []
+        for r in raw_rects or ():
+            try:
+                norm_rects.append(normalize_bounds_rect(r))
+            except ValueError:
+                norm_rects = []
+                break
+        if not norm_rects:
+            continue
+        seen.add(zid)
+        zones.append({'id': zid, 'rects': norm_rects})
+    dry_s = src.get('bounds_expansion_dry_seconds')
+    if dry_s is None:
+        dry_s = raw.get('dry_seconds', 35.0)
+    vis_dry_s = float(raw.get('visible_outside_dry_seconds', min(20.0, float(dry_s))))
+    if src.get('bounds_expansion_dry_seconds') is not None:
+        vis_dry_s = min(vis_dry_s, float(dry_s))
+    return {
+        'enabled': bool(raw.get('enabled', True)) and bool(zones),
+        'zones': zones,
+        'dry_seconds': max(0.0, float(dry_s)),
+        'dry_search_steps': max(0, int(raw.get('dry_search_steps', 4))),
+        'visible_outside_dry_seconds': max(0.0, vis_dry_s),
+        'visible_outside_dry_steps': max(0, int(raw.get('visible_outside_dry_steps', 2))),
+        'step_cooldown_seconds': max(0.0, float(raw.get('step_cooldown_seconds', 30.0))),
+        'prefer_expand_seconds': max(0.0, float(raw.get('prefer_expand_seconds', 45.0))),
+        'expand_all': bool(src.get('expand_all_bounds') or raw.get('expand_all', False)),
+    }
+
+class BoundsExpansionController:
+    """Manages monotonic, config-driven expansion of safe hunting rectangles when mobs run dry."""
+
+    def __init__(self, primary_bounds, config, *, now=0.0):
+        self.primary_bounds = normalize_bounds_rect(primary_bounds)
+        self.config = dict(config or {})
+        self.zones = [
+            {'id': z['id'], 'rects': [list(r) for r in z['rects']]}
+            for z in (self.config.get('zones') or ())
+        ]
+        self.enabled = bool(self.config.get('enabled')) and bool(self.zones)
+        self.active_zone_ids = []
+        self.last_kill_at = float(now)
+        self.last_expand_at = -1e9
+        self.dry_search_steps = 0
+        self.history = []
+
+    def active_rects(self):
+        rects = [list(self.primary_bounds)]
+        by_id = {z['id']: z for z in self.zones}
+        for zid in self.active_zone_ids:
+            for r in by_id[zid]['rects']:
+                if r not in rects:
+                    rects.append(list(r))
+        return rects
+
+    def inactive_zones(self, *, require_adjacent=True):
+        if not self.enabled:
+            return []
+        cur = self.active_rects()
+        out = []
+        for z in self.zones:
+            if z['id'] in self.active_zone_ids:
+                continue
+            if not require_adjacent or any(_rects_touch(r, a) for r in z['rects'] for a in cur):
+                out.append(z)
+        return out
+
+    def note_kill(self, now):
+        self.last_kill_at = float(now)
+        self.dry_search_steps = 0
+
+    def note_search_step(self, *, found_target=False):
+        if found_target:
+            self.dry_search_steps = 0
+        else:
+            self.dry_search_steps += 1
+
+    def reset_to_primary(self, now):
+        self.active_zone_ids = []
+        self.last_kill_at = float(now)
+        self.last_expand_at = -1e9
+        self.dry_search_steps = 0
+
+    def _activate_zone(self, zone, now, *, reason, dry_seconds, dry_steps, visible_count):
+        prev_rects = self.active_rects()
+        self.active_zone_ids.append(zone['id'])
+        cur_rects = self.active_rects()
+        added_rects = [r for r in cur_rects if r not in prev_rects]
+        self.last_expand_at = float(now)
+        self.dry_search_steps = 0
+        rec = {
+            'tier': len(self.active_zone_ids),
+            'zone_id': zone['id'],
+            'reason': reason,
+            'dry_seconds': round(float(dry_seconds), 1),
+            'dry_search_steps': int(dry_steps),
+            'visible_in_zone_count': int(visible_count),
+            'added_rects': added_rects,
+            'active_rects': cur_rects,
+        }
+        self.history.append(rec)
+        return rec
+
+    def expand_all(self, now, *, reason='configured_expand_all'):
+        events = []
+        while True:
+            cand = self.inactive_zones(require_adjacent=True)
+            if not cand:
+                break
+            events.append(self._activate_zone(
+                cand[0], now, reason=reason, dry_seconds=0.0, dry_steps=0, visible_count=0,
+            ))
+        return events
+
+    def maybe_expand(self, now, *, has_active_target=False, visible_by_zone=None, here=None):
+        if not self.enabled or has_active_target:
+            return None
+        candidates = self.inactive_zones(require_adjacent=True)
+        if not candidates:
+            return None
+        now_f = float(now)
+        if self.active_zone_ids and (now_f - self.last_expand_at) < float(self.config.get('step_cooldown_seconds', 30.0)):
+            return None
+        dry_s = max(0.0, now_f - self.last_kill_at)
+        steps = self.dry_search_steps
+        vis_map = dict(visible_by_zone or {})
+
+        # Fast path: primary/current area is dry AND live eligible mob(s) are already visible inside an adjacent expansion zone.
+        vis_dry_s = float(self.config.get('visible_outside_dry_seconds', 20.0))
+        vis_steps = int(self.config.get('visible_outside_dry_steps', 2))
+        if dry_s >= vis_dry_s and steps >= vis_steps:
+            vis_candidates = [z for z in candidates if int(vis_map.get(z['id'], 0)) > 0]
+            if vis_candidates:
+                chosen = max(vis_candidates, key=lambda z: (int(vis_map.get(z['id'], 0)), -candidates.index(z)))
+                return self._activate_zone(
+                    chosen, now_f, reason='visible_mob_in_expansion_zone',
+                    dry_seconds=dry_s, dry_steps=steps, visible_count=int(vis_map.get(chosen['id'], 0)),
+                )
+
+        # General dry-patrol path: area cleared out even with no visible mob across the border yet.
+        req_dry_s = float(self.config.get('dry_seconds', 35.0))
+        req_steps = int(self.config.get('dry_search_steps', 4))
+        if dry_s >= req_dry_s and steps >= req_steps:
+            chosen = candidates[0]
+            if here is not None and len(candidates) > 1:
+                def _zone_dist(z):
+                    return min(
+                        math.hypot(
+                            max(r[0] - here[0], 0.0, here[0] - r[1]),
+                            max(r[2] - here[1], 0.0, here[1] - r[3]),
+                        )
+                        for r in z['rects']
+                    )
+                chosen = min(candidates, key=lambda z: (_zone_dist(z), candidates.index(z)))
+            return self._activate_zone(
+                chosen, now_f, reason='dry_patrol_scarcity',
+                dry_seconds=dry_s, dry_steps=steps, visible_count=int(vis_map.get(chosen['id'], 0)),
+            )
+        return None
+
 def inside(p):
-    x,y=p[:2];a,b,c,d=P['bounds'];return a<=x<=b and c<=y<=d
+    rects = active_bounds_rects()
+    return any(_in_bounds_rect(p, r) for r in rects)
 def points(ps):return [dict(zip(('x','y','z'),p)) for p in ps]
 def gray_level(player_level):
     pl=int(player_level)
@@ -238,6 +445,88 @@ def select_visible_patrol_hints(
         }
         for r in rows[:max_candidates]
     ]
+
+def expansion_static_spawns(spawns, added_rects):
+    """Normalize reviewed static spawn rows (area_inventory style) that fall inside newly added rects."""
+    out = []
+    for sp in spawns or ():
+        if not isinstance(sp, dict):
+            continue
+        pos = sp.get('position') or sp.get('pos')
+        if not (isinstance(pos, (list, tuple)) and len(pos) >= 3):
+            continue
+        try:
+            p = [float(pos[0]), float(pos[1]), float(pos[2])]
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in p):
+            continue
+        if not any(_in_bounds_rect(p, r) for r in added_rects or ()):
+            continue
+        out.append({'pos': p, 'entry': sp.get('entry')})
+    return out
+
+def choose_patrol_stepping_stones(here, target_pt, candidates, *, min_hop=25.0, max_hop=105.0, ideal_hop=65.0, min_progress=20.0, limit=4):
+    """Pick up to `limit` medium-length interior stepping stones that strictly advance from `here` toward `target_pt`."""
+    d_total = math.hypot(target_pt[0] - here[0], target_pt[1] - here[1])
+    if d_total < min_hop + min_progress:
+        return []
+    scored = []
+    for raw in candidates or ():
+        pt = xyz(raw)
+        if not inside(pt):
+            continue
+        d_hop = math.hypot(pt[0] - here[0], pt[1] - here[1])
+        if d_hop < min_hop or d_hop > max_hop:
+            continue
+        d_rem = math.hypot(target_pt[0] - pt[0], target_pt[1] - pt[1])
+        if d_rem >= d_total - min_progress:
+            continue
+        # Favor low-detour stones near `ideal_hop` (~65yd) so Detour surface corridors stay reliable.
+        detour = (d_hop + d_rem) - d_total
+        scored.append((detour + 0.5 * abs(d_hop - ideal_hop), d_hop, pt))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    out = []
+    for _, _, pt in scored:
+        if any(math.hypot(pt[0] - prev[0], pt[1] - prev[1]) < 12.0 for prev in out):
+            continue
+        out.append(pt)
+        if len(out) >= limit:
+            break
+    return out
+
+def count_visible_targets_in_rects(
+    state, here, now, excluded, retry_at, clock, rects,
+    *, exclude_rects=None, max_radius=VISIBLE_PATROL_HINT_MAX_RADIUS,
+):
+    """Count live eligible mobs within `max_radius` whose position falls inside `rects` and outside `exclude_rects`."""
+    if not rects:
+        return 0
+    self_guid = current_char_guid()
+    cur_lv = (state.get('self') or {}).get('level')
+    band = P.get('target_band')
+    count = 0
+    for o in state.get('visible_objects', ()):
+        if (
+            o.get('entry') not in P.get('entries', (3248, 4127))
+            or not o.get('movement')
+            or occupied(o, self_guid)
+            or o['guid'] in excluded
+            or clock < retry_at.get(o['guid'], 0)
+        ):
+            continue
+        if not candidate_identity(o, defending=False, player_level=cur_lv):
+            continue
+        pos, _ = estimated_position(o, now)
+        if exclude_rects and any(_in_bounds_rect(pos, r) for r in exclude_rects):
+            continue
+        if not any(_in_bounds_rect(pos, r) for r in rects):
+            continue
+        if band is not None and not (band[0] <= pos[0] <= band[1] and band[2] <= pos[1] <= band[3]):
+            continue
+        if math.dist(pos, here) <= float(max_radius):
+            count += 1
+    return count
 
 def plan_visible_patrol_leg(
     state, here, now, excluded, retry_at, hint_blocked_until, clock,
@@ -789,12 +1078,17 @@ def escape_geometry_metrics(ps, origin, anchor, *, stride=6.0):
 
 
 def in_escape_corridor(ps, bounds, back, *, bounds_pad=25.0, back_pad=55.0):
-    """Ensure a candidate escape stays inside the stage hunting bounds or verified back corridor."""
+    """Ensure a candidate escape stays inside the stage hunting bounds (single rect or rect list) or verified back corridor."""
     if not ps:
         return False
     if not bounds and not back:
         return True
-    x0, x1, y0, y1 = bounds if bounds and len(bounds) == 4 else (None, None, None, None)
+    rects = []
+    if bounds:
+        if len(bounds) == 4 and all(isinstance(v, (int, float)) for v in bounds):
+            rects = [bounds]
+        elif isinstance(bounds, (list, tuple)):
+            rects = [r for r in bounds if isinstance(r, (list, tuple)) and len(r) == 4]
     back_samples = []
     if back:
         back_xyz = [xyz(p) for p in back]
@@ -804,7 +1098,11 @@ def in_escape_corridor(ps, bounds, back, *, bounds_pad=25.0, back_pad=55.0):
     pad_sq = back_pad * back_pad
     for raw_pt in ps:
         px, py = xyz(raw_pt)[:2]
-        if x0 is not None and (x0 - bounds_pad) <= px <= (x1 + bounds_pad) and (y0 - bounds_pad) <= py <= (y1 + bounds_pad):
+        if rects and any(
+            (r[0] - bounds_pad) <= px <= (r[1] + bounds_pad)
+            and (r[2] - bounds_pad) <= py <= (r[3] + bounds_pad)
+            for r in rects
+        ):
             continue
         if back_samples and any((px - bx) ** 2 + (py - by) ** 2 <= pad_sq for bx, by, _ in back_samples):
             continue
@@ -1992,7 +2290,7 @@ def main():
                         escape=escape,
                         actual=here_now,
                         anchor=escape['safe_anchor'],
-                        bounds=P.get('bounds'),
+                        bounds=active_bounds_rects() or P.get('bounds'),
                         route_back=route.get('back') or [],
                         reviewed_returns=reviewed_node_returns,
                         state=cur_state,
@@ -2453,6 +2751,40 @@ def main():
                     frontier_points=frontiers,
                 )
             d['spawn_patrol']=spawn_patrol.to_dict()
+        P['_active_bounds_rects']=None
+        bexp=None
+        bexp_cfg=normalize_bounds_expansion_config()
+        d['trial_config']['bounds_expansion']=bool(bexp_cfg['enabled'] and P.get('dynamic_patrol'))
+        if spawn_patrol is not None and bexp_cfg['enabled']:
+            bexp=BoundsExpansionController(P['bounds'],bexp_cfg,now=time.monotonic())
+            d['bounds_expansion']={'config':bexp_cfg,'events':[],'active_rects':bexp.active_rects()}
+        def apply_bounds_expansion(rec,here_now):
+            """Commit a controller expansion: widen inside(), add frontier/spawn hints in the new space."""
+            rects=bexp.active_rects()
+            P['_active_bounds_rects']=rects
+            extra=[]
+            for r in rec.get('added_rects') or ():
+                try:
+                    extra.extend(generate_frontier_grid(r,here_now[2],ground_fn=ground_fn,spacing=42.0,margin_x=20.0,margin_y=20.0))
+                except Exception as exc:  # frontier hints are optional; never abort the field loop over them
+                    rec.setdefault('frontier_errors',[]).append(repr(exc))
+            info=spawn_patrol.set_active_rects(rects[1:],extra_frontiers=extra,now=time.monotonic(),prefer_expand_seconds=bexp_cfg['prefer_expand_seconds'])
+            seeded=spawn_patrol.seed_spots(
+                expansion_static_spawns((P.get('bounds_expansion') or {}).get('spawns') or [],rec.get('added_rects') or ()),
+                ground_fn=ground_fn,
+            )
+            if seeded and rec.get('added_rects'):
+                spawn_patrol._prefer_expand_until=max(spawn_patrol._prefer_expand_until,time.monotonic()+bexp_cfg['prefer_expand_seconds'])
+                spawn_patrol._recent_expand_rects=[list(r) for r in rec['added_rects']]
+            info['active_spots']=len(spawn_patrol._active_spots())
+            rec.update(info,seeded_spawns=seeded,cursor=b.cursor,epoch=time.time(),origin=list(here_now))
+            d['bounds_expansion']['events'].append(rec)
+            d['bounds_expansion']['active_rects']=rects
+            d['spawn_patrol']=spawn_patrol.to_dict()
+            save()
+        if bexp is not None and bexp_cfg['expand_all']:
+            for rec in bexp.expand_all(time.monotonic()):
+                apply_bounds_expansion(rec,here)
         deadline=time.monotonic()+P['field_seconds'];d['field_start']=time.time();kills=0;excluded=set();attempted=set();attempted_connectors=set();d['patrol_attempts']=[];d['contact_attempts']=[]
         last_progress=time.monotonic();last_kill=None;waited_kill=None;retry_at={};retry_reasons={};failure_streaks={};hint_blocked_until={}
         last_nav_compact_move=0
@@ -2484,7 +2816,7 @@ def main():
                 escape=escape,
                 actual=actual,
                 anchor=anchor,
-                bounds=P.get('bounds'),
+                bounds=active_bounds_rects() or P.get('bounds'),
                 route_back=route.get('back') or [],
                 reviewed_returns=reviewed_node_returns,
                 state=st,
@@ -2511,7 +2843,24 @@ def main():
                     refresh_escape_shortcut(st, actual, force=True)
                 else:
                     refresh_escape_shortcut(st, actual, force=False)
+        def maybe_expand_bounds(here):
+            if bexp is None:
+                return None
+            cands=bexp.inactive_zones(require_adjacent=True)
+            if not cands:
+                return None
+            st=b.drain()
+            if not healthy_search(st):
+                return None
+            cur=bexp.active_rects()
+            now_s=b.stream_now();clock=time.monotonic()
+            vis={z['id']:count_visible_targets_in_rects(st,here,now_s,excluded,retry_at,clock,z['rects'],exclude_rects=cur) for z in cands}
+            rec=bexp.maybe_expand(clock,has_active_target=False,visible_by_zone=vis,here=here)
+            if rec:
+                apply_bounds_expansion(rec,here)
+            return rec
         def dynamic_patrol_step(here):
+            maybe_expand_bounds(here)
             if P.get('visible_patrol_hint',True):
                 st_hint=b.drain()
                 if not healthy_search(st_hint):
@@ -2557,17 +2906,38 @@ def main():
                 st=b.drain()
                 if not healthy_search(st):
                     return False
+                step_via=False
                 try:
                     b._nav.reset();ps=surface(b,here,target_pt)
                 except PlanningYield as exc:
                     d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'status':'planning_yield','reason':str(exc),'cursor':b.cursor})
                     return False
                 except RuntimeError as exc:
-                    projection_failures.record(here,target_pt,exc)
-                    spawn_patrol.mark_blocked(dest['key'],now_mono,ttl=30.0)
-                    d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'status':'nav_rejected','reason':str(exc),'cursor':b.cursor})
-                    continue
-                ps=trim_path_to_radius(ps,target_pt,dest['arrival_radius']*0.85)
+                    ps=None
+                    if 'surface walk left planned corridor' in str(exc) and math.dist(here,target_pt)>=70.0:
+                        stone_pool=(
+                            [s['nav_pos'] for s in spawn_patrol._active_spots()]
+                            +[fp['pos'] for fp in spawn_patrol.frontiers if spawn_patrol.inside(fp['pos'])]
+                            +([route['goal']] if route.get('goal') else [])
+                            +list(P.get('out_via') or ())
+                        )
+                        for stone in choose_patrol_stepping_stones(here,target_pt,stone_pool):
+                            if projection_failures.contains(here,stone):
+                                continue
+                            try:
+                                b._nav.reset();ps=surface(b,here,stone)
+                                target_pt=stone;step_via=True;break
+                            except PlanningYield as yexc:
+                                d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'status':'planning_yield','reason':str(yexc),'cursor':b.cursor})
+                                return False
+                            except RuntimeError as sexc:
+                                projection_failures.record(here,stone,sexc)
+                    if ps is None:
+                        projection_failures.record(here,target_pt,exc)
+                        spawn_patrol.mark_blocked(dest['key'],now_mono,ttl=30.0)
+                        d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'status':'nav_rejected','reason':str(exc),'cursor':b.cursor})
+                        continue
+                ps=trim_path_to_radius(ps,target_pt,(10.0 if step_via else dest['arrival_radius']*0.85))
                 st=b.drain()
                 if not healthy_search(st):
                     return False
@@ -2700,6 +3070,9 @@ def main():
             pending_search=None;recovery_incoming_handoff=False;b.target=None
             if spawn_patrol is not None:
                 spawn_patrol.blocked_until.clear()
+            if bexp is not None:
+                # Retreat/resume time is not patrol scarcity; restart the dry clock (expanded zones stay active).
+                bexp.note_kill(time.monotonic())
             save()
             return True
         while time.monotonic()<deadline and kills<P['max_kills']:
@@ -2733,6 +3106,11 @@ def main():
                 advanced=False
                 if spawn_patrol is not None:
                     advanced=dynamic_patrol_step(here)
+                    if bexp is not None:
+                        if advanced in ('select','select_at_end'):
+                            bexp.note_search_step(found_target=True)
+                        elif advanced is True or (b.state and healthy_search(b.state)):
+                            bexp.note_search_step(found_target=False)
                 else:
                     edges=list(patrol_candidates(here,attempted,alternate))
                     if P.get('survey_hint_radius'):
@@ -2935,6 +3313,8 @@ def main():
                 d['warrior_combat']=combat_rot.summary()
             if terminal.terminal=='dead':
                 last_progress=last_kill=time.monotonic()
+                if bexp is not None:
+                    bexp.note_kill(last_kill)
                 rotation_edges.clear()
                 failure_streaks.pop(o['guid'],None)
                 retry_reasons.pop(o['guid'],None)

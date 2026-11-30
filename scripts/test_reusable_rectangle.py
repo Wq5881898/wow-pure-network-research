@@ -1310,6 +1310,162 @@ class ReusableRectangleTests(unittest.TestCase):
         finally:
             nav.close()
 
+    def test_bounds_expansion_controller_and_runtime_options(self):
+        import leveling_rectangle as lr
+
+        spec_path = ROOT / 'data/stages/21_22_barrens_south.json'
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('bexp_unit_test', spec_path, char_guid='9')
+        worker.P['_active_bounds_rects'] = None
+
+        cfg_default = worker.normalize_bounds_expansion_config()
+        self.assertTrue(cfg_default['enabled'])
+        self.assertEqual([z['id'] for z in cfg_default['zones']], ['east_south_pocket', 'south_ridge_and_west'])
+
+        # Runtime CLI overrides via leveling_rectangle.apply_runtime_options
+        def make_args(**overrides):
+            base = dict(
+                stage_id=None, start_level=None, stop_level=None,
+                engage_on_contact_trial=False, bounded_add_trial=False, contact_benchmark_10m=False,
+                field_seconds=None, max_kills=None, skip_gray_mobs=False, dynamic_patrol=False,
+                patrol_min_spots=None, spot_radius=None, attack_radius=None, spawn_memory_file=None,
+                warrior_combat=False, auto_loot=False, no_auto_loot=False,
+                auto_town_service=False, no_auto_town_service=False,
+                no_in_session_resume=False, max_session_resumes=None, no_stage_defaults=False,
+                no_bounds_expansion=False, expand_all_bounds=False, bounds_expansion_dry_seconds=None,
+            )
+            base.update(overrides)
+            return types.SimpleNamespace(**base)
+
+        base_p = dict(spec)
+        lr.apply_runtime_options(spec, base_p, make_args(no_bounds_expansion=True))
+        self.assertFalse(worker.normalize_bounds_expansion_config(base_p)['enabled'])
+
+        fast_p = dict(spec)
+        lr.apply_runtime_options(spec, fast_p, make_args(expand_all_bounds=True, bounds_expansion_dry_seconds=12.0))
+        cfg_fast = worker.normalize_bounds_expansion_config(fast_p)
+        self.assertTrue(cfg_fast['expand_all'])
+        self.assertEqual(cfg_fast['dry_seconds'], 12.0)
+        self.assertEqual(cfg_fast['visible_outside_dry_seconds'], 12.0)
+
+        # Controller state transitions: fast visible path, cooldown, kill reset, dry scarcity path, adjacency.
+        ctrl = worker.BoundsExpansionController(
+            [0, 100, 0, 100],
+            {
+                'enabled': True,
+                'dry_seconds': 35.0,
+                'dry_search_steps': 4,
+                'visible_outside_dry_seconds': 20.0,
+                'visible_outside_dry_steps': 2,
+                'step_cooldown_seconds': 30.0,
+                'zones': [
+                    {'id': 'east', 'rects': [[100, 180, 0, 100]]},
+                    {'id': 'far_east', 'rects': [[180, 260, 0, 100]]},  # adjacent only after 'east' unlocks
+                    {'id': 'south', 'rects': [[0, 100, -80, 0]]},
+                ],
+            },
+            now=100.0,
+        )
+        # Only adjacent zones ('east', 'south') are candidates initially; 'far_east' is gated.
+        self.assertEqual([z['id'] for z in ctrl.inactive_zones()], ['east', 'south'])
+        # Active target blocks expansion even when dry.
+        ctrl.note_search_step(found_target=False)
+        ctrl.note_search_step(found_target=False)
+        self.assertIsNone(ctrl.maybe_expand(125.0, has_active_target=True, visible_by_zone={'east': 2}))
+        # Fast path picks the adjacent zone with more visible mobs.
+        rec1 = ctrl.maybe_expand(125.0, has_active_target=False, visible_by_zone={'east': 1, 'south': 3})
+        self.assertIsNotNone(rec1)
+        self.assertEqual(rec1['zone_id'], 'south')
+        self.assertEqual(rec1['reason'], 'visible_mob_in_expansion_zone')
+        self.assertEqual(len(ctrl.active_rects()), 2)
+        # Step cooldown blocks immediate second expansion.
+        ctrl.note_search_step(found_target=False)
+        ctrl.note_search_step(found_target=False)
+        self.assertIsNone(ctrl.maybe_expand(145.0, has_active_target=False, visible_by_zone={'east': 4}))
+        # Found target resets dry_search_steps.
+        ctrl.note_search_step(found_target=True)
+        self.assertEqual(ctrl.dry_search_steps, 0)
+        # Kill resets dry clock; after cooldown + general scarcity (35s, 4 steps) expands to 'east'.
+        ctrl.note_kill(150.0)
+        for _ in range(4):
+            ctrl.note_search_step(found_target=False)
+        rec2 = ctrl.maybe_expand(186.0, has_active_target=False, visible_by_zone={}, here=[95.0, 50.0, 0.0])
+        self.assertIsNotNone(rec2)
+        self.assertEqual(rec2['zone_id'], 'east')
+        self.assertEqual(rec2['reason'], 'dry_patrol_scarcity')
+        # Now 'far_east' becomes adjacent and expand_all unlocks it.
+        self.assertEqual([z['id'] for z in ctrl.inactive_zones()], ['far_east'])
+        rem = ctrl.expand_all(200.0)
+        self.assertEqual([r['zone_id'] for r in rem], ['far_east'])
+
+    def test_count_visible_targets_in_rects_and_multi_rect_escape_corridor(self):
+        spec_path = ROOT / 'data/stages/21_22_barrens_south.json'
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('bexp_vis_test', spec_path, char_guid='9')
+        worker.P.update(spec.get('default_flags') or {})
+        worker.P['_active_bounds_rects'] = None
+
+        prim = spec['bounds']
+        pocket = spec['bounds_expansion']['zones'][0]['bounds']
+        here = [-2560.0, -2045.0, 92.0]
+
+        def mob(guid, entry, lv, x, y, hp=500):
+            return {
+                'guid': guid, 'type_id': 3, 'entry': entry, 'rank': 0,
+                'level': lv, 'health': hp, 'max_health': 500,
+                'movement': {'position_xyzo': [x, y, 92.0, 0.0]},
+            }
+
+        state = {
+            'self': {'guid': '9', 'level': 23, 'health': 1223, 'max_health': 1223, 'in_combat': False},
+            'visible_objects': [
+                mob('in_primary', 3239, 21, -2565.0, -2050.0),      # already inside primary -> excluded
+                mob('in_pocket_1', 3239, 21, -2568.0, -2083.0),     # eligible in east_south_pocket (~39yd)
+                mob('in_pocket_2', 3466, 20, -2579.0, -2087.0),     # eligible in east_south_pocket (~46yd)
+                mob('in_pocket_gray', 3239, 15, -2570.0, -2090.0),  # gray for lv23 -> excluded
+                mob('in_pocket_far', 3239, 21, -2702.0, -2055.0),   # > 75yd away -> excluded
+                mob('in_pocket_other', 3424, 21, -2575.0, -2080.0), # non-stage entry -> excluded
+            ],
+        }
+        cnt = worker.count_visible_targets_in_rects(
+            state, here, 1000.0, set(), {}, 10.0, [pocket], exclude_rects=[prim],
+        )
+        self.assertEqual(cnt, 2)
+
+        # Dynamic inside() and multi-rect escape corridor validation.
+        self.assertFalse(worker.inside([-2681.0, -2101.0, 95.0]))
+        worker.P['_active_bounds_rects'] = [prim, pocket]
+        self.assertTrue(worker.inside([-2681.0, -2101.0, 95.0]))
+        exp_path = [
+            {'x': -2681.0, 'y': -2101.0, 'z': 95.0},
+            {'x': -2580.0, 'y': -2080.0, 'z': 92.0},
+            {'x': -2500.0, 'y': -2060.0, 'z': 92.4},
+            {'x': -2445.0, 'y': -2060.0, 'z': 97.7},
+        ]
+        self.assertFalse(worker.in_escape_corridor(exp_path, prim, spec['base']['back']))
+        self.assertTrue(worker.in_escape_corridor(exp_path, worker.active_bounds_rects(), spec['base']['back']))
+        # Stepping stones bridge long cross-zone corridor hops strictly toward target, preferring ~65yd hops.
+        stones = worker.choose_patrol_stepping_stones(
+            [-2463.6, -1680.3, 92.2],
+            [-2621.5, -2118.5, 94.3],
+            [
+                [-2494.8, -1818.2, 92.6],  # ~141yd -> over max_hop=105
+                [-2497.8, -1775.6, 91.7],  # ~101yd -> valid, longer hop
+                [-2511.7, -1742.5, 92.0],  # ~79yd -> closer to ideal 65yd hop, low detour
+                [-2500.0, -1890.0, 92.0],  # ~213yd -> over max_hop
+                [-2465.0, -1690.0, 92.0],  # < 25yd -> too close
+                [-2450.0, -1640.0, 92.0],  # wrong direction (further from target)
+            ],
+        )
+        self.assertEqual(len(stones), 2)
+        self.assertEqual(stones[0], [-2511.7, -1742.5, 92.0])
+        self.assertEqual(stones[1], [-2497.8, -1775.6, 91.7])
+        worker.P['_active_bounds_rects'] = None
+
 
 if __name__ == '__main__':
     unittest.main()
