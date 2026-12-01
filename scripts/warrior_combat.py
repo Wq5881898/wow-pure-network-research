@@ -14,18 +14,21 @@ from agent_wow_spell_cast_evidence import decode_spell
 from warrior_shout import aura_records
 
 # Spell IDs (WotLK 3.3.5a Spell.dbc verified against local server)
-BATTLE_SHOUT_RANKS = (5242, 6673)
-HEROIC_STRIKE_RANKS = (285, 284, 78)
-REND_RANKS = (6546, 772)
+BATTLE_SHOUT_RANKS = (6192, 5242, 6673)
+HEROIC_STRIKE_RANKS = (1608, 285, 284, 78)
+REND_RANKS = (6547, 6546, 772)
 VICTORY_RUSH = 34428
 VICTORIOUS_AURA = 32216
 OVERPOWER = 7384
+EXECUTE = 5308
+BLOODRAGE = 2687
 BLOOD_FURY = 20572
 HAMSTRING = 1715
 IMP_HS_TALENT_SPELLS = {12282: 10, 12663: 20, 12664: 30}  # rage*10 reduction
 
 DEFAULT_EXECUTE_HP = 80
 DEFAULT_EXECUTE_RATIO = 0.25
+EXECUTE_MIN_TARGET_HP = 35
 
 
 def decode_initial_spells(raw):
@@ -193,19 +196,22 @@ class WarriorCombat:
     """Stateful incremental warrior rotation controller over bridge.cast_warrior_spell."""
 
     def __init__(self, backend, *, clock=time.monotonic, learned_spells=None,
-                 self_guid='9', use_blood_fury=True, use_heroic_strike=True,
-                 use_rend=True, use_battle_shout=True, use_victory_rush=True,
-                 use_overpower=True, use_retreat_hamstring=True):
+                 self_guid='9', use_blood_fury=True, use_bloodrage=True,
+                 use_heroic_strike=True, use_rend=True, use_battle_shout=True,
+                 use_victory_rush=True, use_overpower=True, use_execute=True,
+                 use_retreat_hamstring=True):
         self.backend = backend
         self.clock = clock
         self.self_guid = str(self_guid)
         self.learned_spells = set(learned_spells or ())
         self.use_blood_fury = use_blood_fury
+        self.use_bloodrage = use_bloodrage
         self.use_heroic_strike = use_heroic_strike
         self.use_rend = use_rend
         self.use_battle_shout = use_battle_shout
         self.use_victory_rush = use_victory_rush
         self.use_overpower = use_overpower
+        self.use_execute = use_execute
         self.use_retreat_hamstring = use_retreat_hamstring
 
         self.cursor = 0
@@ -214,6 +220,7 @@ class WarriorCombat:
         self.auras = {}  # guid -> {slot: {'spell': int, 'caster': str|None, 'expires': float}}
         self.gcd_until = 0.0
         self.blood_fury_cd_until = 0.0
+        self.bloodrage_cd_until = 0.0
         self.hs_queued = False
         self.hs_queued_at = -100.0
         self.overpower_target = None
@@ -348,13 +355,15 @@ class WarriorCombat:
                 if op == 0x132:
                     if spell == BLOOD_FURY:
                         self.blood_fury_cd_until = now + 120.0
+                    elif spell == BLOODRAGE:
+                        self.bloodrage_cd_until = now + 60.0
                     if spell in HEROIC_STRIKE_RANKS:
                         self.hs_queued = False
                     if spell == OVERPOWER:
                         self.overpower_until = 0.0
                     if (self.pending_rage_spend > 0
                             and spell not in HEROIC_STRIKE_RANKS
-                            and spell != BLOOD_FURY):
+                            and spell not in (BLOOD_FURY, BLOODRAGE)):
                         self.pending_rage_seen_go = True
                     if dec.get('misses'):
                         self._bump('go_misses', spell)
@@ -367,9 +376,11 @@ class WarriorCombat:
                     elif spell == BLOOD_FURY and dec.get('reason') == 67:
                         # SPELL_FAILED_NOT_READY: back off Blood Fury check
                         self.blood_fury_cd_until = max(self.blood_fury_cd_until, now + 15.0)
+                    elif spell == BLOODRAGE and dec.get('reason') == 67:
+                        self.bloodrage_cd_until = max(self.bloodrage_cd_until, now + 15.0)
                     elif spell == OVERPOWER:
                         self.overpower_until = 0.0
-                    if op == 0x130 and spell not in HEROIC_STRIKE_RANKS and spell != BLOOD_FURY:
+                    if op == 0x130 and spell not in HEROIC_STRIKE_RANKS and spell not in (BLOOD_FURY, BLOODRAGE):
                         self.pending_rage_spend = 0
                         self.pending_rage_seen_go = False
                         if dec.get('reason') != 67:
@@ -458,17 +469,25 @@ class WarriorCombat:
         now = self.clock()
         rage = self._effective_rage(me, now)
         t_hp = int(target['health'])
+        t_max = int(target.get('max_health') or 0)
         self_hp = int(me['health'])
+        self_max = int(me.get('max_health') or 0)
         dispatched = []
 
-        # 1. Off-GCD: Blood Fury (0 rage, 2-min CD) on healthy pull vs substantial target
+        # 1. Off-GCD: Blood Fury (0 rage, 2-min CD) & Bloodrage (0 rage, 1-min CD) on healthy pull
         if (self.use_blood_fury and BLOOD_FURY in self.learned_spells
                 and now >= self.blood_fury_cd_until
                 and now - self.last_cast_by_spell.get(BLOOD_FURY, -100) >= 3.0
                 and t_hp >= 200 and self_hp >= 220):
             dispatched.append(self._dispatch(BLOOD_FURY, 0, gcd=False, reason='blood_fury_burst'))
+        if (self.use_bloodrage and BLOODRAGE in self.learned_spells
+                and now >= self.bloodrage_cd_until
+                and now - self.last_cast_by_spell.get(BLOODRAGE, -100) >= 3.0
+                and rage < 200 and t_hp >= 220
+                and self_hp >= max(300, int(self_max * 0.70))):
+            dispatched.append(self._dispatch(BLOODRAGE, 0, gcd=False, reason='bloodrage_opener'))
 
-        # 2. GCD priority: Victory Rush -> Battle Shout -> Overpower -> Rend
+        # 2. GCD priority: Victory Rush -> Execute (<20% HP) -> Battle Shout -> Overpower -> Rend
         bs_spell = self._highest(BATTLE_SHOUT_RANKS) if self.use_battle_shout else None
         rend_spell = self._highest(REND_RANKS) if self.use_rend else None
         hs_spell = self._highest(HEROIC_STRIKE_RANKS) if self.use_heroic_strike else None
@@ -477,12 +496,24 @@ class WarriorCombat:
             self.hs_queued = False
         need_bs = bool(bs_spell and not self.has_battle_shout(now, margin=10.0))
         need_rend = bool(rend_spell and t_hp >= 150 and not self.has_rend(t_guid, now))
+        # Exact AzerothCore Unit.cpp:631 AURA_STATE_HEALTHLESS_20_PERCENT: HealthBelowPct(20) => hp*100 < max*20
+        need_execute = bool(
+            self.use_execute and EXECUTE in self.learned_spells
+            and t_max > 0 and t_hp * 100 < t_max * 20
+            and t_hp >= EXECUTE_MIN_TARGET_HP
+        )
 
         if now >= self.gcd_until:
             if (self.use_victory_rush and VICTORY_RUSH in self.learned_spells
                     and self.has_victorious(now)
                     and now - self.last_cast_by_spell.get(VICTORY_RUSH, -100) >= 1.5):
                 dispatched.append(self._dispatch(VICTORY_RUSH, t_guid, gcd=True, reason='victory_rush'))
+            elif (need_execute and rage >= 150
+                  and now - self.last_cast_by_spell.get(EXECUTE, -100) >= 1.5):
+                exec_spend = min(rage, 300)
+                dispatched.append(self._dispatch(EXECUTE, t_guid, gcd=True, reason='execute_finisher', rage_cost=exec_spend))
+                rage = max(0, rage - exec_spend)
+                need_execute = False
             elif (need_bs and rage >= 100
                   and (not self.hs_queued or rage >= 100 + hs_cost)
                   and now - self.last_cast_by_spell.get(bs_spell, -100) >= 4.0):
@@ -505,8 +536,13 @@ class WarriorCombat:
 
         # 3. Off-GCD: Heroic Strike (next melee swing queue)
         if hs_spell:
-            # Keep 100 (10 rage) reserve only if we still need Battle Shout or Rend on a non-dying mob
-            reserve = 100 if (need_bs or need_rend) and t_hp > 110 else 0
+            # Reserve rage for Execute (<20% target) or Battle Shout/Rend on a non-dying mob
+            if need_execute:
+                reserve = 150
+            elif (need_bs or need_rend) and t_hp > 110:
+                reserve = 100
+            else:
+                reserve = 0
             if (not self.hs_queued and rage >= hs_cost + reserve
                     and now - self.hs_queued_at >= 0.5):
                 dispatched.append(self._dispatch(hs_spell, t_guid, gcd=False, reason='heroic_strike'))
@@ -651,8 +687,8 @@ class WarriorCombat:
             'learned_combat_spells': sorted(
                 s for s in self.learned_spells
                 if s in (*BATTLE_SHOUT_RANKS, *HEROIC_STRIKE_RANKS, *REND_RANKS,
-                         VICTORY_RUSH, OVERPOWER, BLOOD_FURY, HAMSTRING,
-                         *IMP_HS_TALENT_SPELLS)
+                         VICTORY_RUSH, OVERPOWER, EXECUTE, BLOODRAGE, BLOOD_FURY,
+                         HAMSTRING, *IMP_HS_TALENT_SPELLS)
             ),
             'heroic_strike_cost': self.heroic_strike_cost(),
             'shapeshift': self.shapeshift,

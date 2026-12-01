@@ -17,22 +17,38 @@ var allowedWarriorSpells = map[uint32]bool{
 	// Self / caster-centered abilities
 	6673:  false, // Battle Shout (Rank 1)
 	5242:  false, // Battle Shout (Rank 2)
+	6192:  false, // Battle Shout (Rank 3)
 	20572: false, // Blood Fury (Orc Racial)
 	2687:  false, // Bloodrage
 	6343:  false, // Thunder Clap (Rank 1)
 	8198:  false, // Thunder Clap (Rank 2)
 	1160:  false, // Demoralizing Shout (Rank 1)
+	6190:  false, // Demoralizing Shout (Rank 2)
+	2565:  false, // Shield Block
+	20230: false, // Retaliation
+	1161:  false, // Challenging Shout
 	2457:  false, // Battle Stance
 	// Unit-targeted melee abilities
 	78:    true, // Heroic Strike (Rank 1)
 	284:   true, // Heroic Strike (Rank 2)
 	285:   true, // Heroic Strike (Rank 3)
+	1608:  true, // Heroic Strike (Rank 4)
 	772:   true, // Rend (Rank 1)
 	6546:  true, // Rend (Rank 2)
+	6547:  true, // Rend (Rank 3)
 	34428: true, // Victory Rush
 	7384:  true, // Overpower
+	5308:  true, // Execute (Rank 1)
+	845:   true, // Cleave (Rank 1)
+	6572:  true, // Revenge (Rank 1)
+	6574:  true, // Revenge (Rank 2)
+	72:    true, // Shield Bash
+	694:   true, // Mocking Blow
+	676:   true, // Disarm
+	5246:  true, // Intimidating Shout
 	1715:  true, // Hamstring
 	100:   true, // Charge (Rank 1)
+	6178:  true, // Charge (Rank 2)
 }
 
 // CMSG_CAST_SPELL (0x12e): SpellHandler.cpp:384 & SpellCastTargets::Read.

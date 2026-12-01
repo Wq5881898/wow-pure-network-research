@@ -24,8 +24,14 @@ func TestWarriorSpellPayload(t *testing.T) {
 	if err != nil || !bytes.Equal(p, wantUnit) {
 		t.Fatalf("unit wire %x want %x: %v", p, wantUnit, err)
 	}
-	// Unit-targeted Heroic Strike Rank 2 (284) & Rend Rank 2 (6546)
-	for _, sid := range []uint32{78, 284, 285, 772, 6546, 7384, 1715} {
+	// Self-cast high-rank Battle Shout R3 (6192), Bloodrage (2687), Demo Shout R2 (6190)
+	for _, sid := range []uint32{6673, 5242, 6192, 2687, 6190, 20230, 2565, 1161} {
+		if _, err := warriorSpellPayload(sid, 0, 1); err != nil {
+			t.Fatalf("expected self spell %d valid: %v", sid, err)
+		}
+	}
+	// Unit-targeted Heroic Strike R1-R4, Rend R1-R3, Overpower, Execute, Cleave, Hamstring
+	for _, sid := range []uint32{78, 284, 285, 1608, 772, 6546, 6547, 7384, 5308, 845, 1715} {
 		if _, err := warriorSpellPayload(sid, 9, 1); err != nil {
 			t.Fatalf("expected spell %d valid: %v", sid, err)
 		}

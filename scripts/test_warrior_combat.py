@@ -17,6 +17,8 @@ from agent_wow_combat_outcome import CombatOutcome
 from agent_wow_worldstate import IncrementalWorld
 from warrior_combat import (
     BLOOD_FURY,
+    BLOODRAGE,
+    EXECUTE,
     HAMSTRING,
     OVERPOWER,
     VICTORIOUS_AURA,
@@ -631,6 +633,79 @@ class WarriorCombatRotationTests(unittest.TestCase):
                 checked_ranged_sprint = True
                 break
         self.assertTrue(checked_ranged_sprint)
+
+    def test_lv27_high_ranks_bloodrage_execute_and_no_charge(self):
+        clock = FakeClock(700.0)
+        b = FakeBackend()
+        # Full lv27 learned kit including Charge R1/R2 (100/6178), which MUST NOT be dispatched.
+        learned = {
+            78, 284, 285, 1608, 772, 6546, 6547, 6673, 5242, 6192,
+            VICTORY_RUSH, OVERPOWER, EXECUTE, BLOODRAGE, BLOOD_FURY,
+            HAMSTRING, 100, 6178, 12664,
+        }
+        rot = WarriorCombat(b, clock=clock, learned_spells=learned)
+        evs = [{'sequence': 1, 'guid': '9', 'fields': {'122': 17 << 24}}]
+
+        # 1) Low rage opener on healthy pull -> Blood Fury + Bloodrage (both off-GCD), NO Charge!
+        st = self._state(rage=40, self_hp=400, tgt_hp=350, events=evs)
+        rot.tick_combat(st, st['visible_objects'][0], 3.0)
+        self.assertEqual([p['spell'] for _, p in b.calls], [BLOOD_FURY, BLOODRAGE])
+        self.assertEqual(b.calls[1][1]['targetGuid'], '0')
+
+        # Confirm GO puts both on CD; next tick with high rage picks highest ranks: BS R3 (6192) + HS R4 (1608)
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.extend([
+            {'sequence': 2, 'opcode': 0x132, 'payload_base64': spell_go_payload(9, BLOOD_FURY)},
+            {'sequence': 3, 'opcode': 0x132, 'payload_base64': spell_go_payload(9, BLOODRAGE)},
+        ])
+        st2 = self._state(rage=350, self_hp=380, tgt_hp=340, events=evs)
+        rot.tick_combat(st2, st2['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [6192, 1608])
+
+        # With BS R3 aura active and outgoing swing -> Rend R3 (6547) + HS R4 (1608)
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.extend([
+            {'sequence': 4, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 1, 6192, duration_ms=120000)},
+            {'sequence': 5, 'kind': 'attacker_state', 'attack': {'attacker_guid': '9', 'target_guid': '1001', 'victim_state': 1}},
+        ])
+        st3 = self._state(rage=260, self_hp=380, tgt_hp=300, events=evs)
+        rot.tick_combat(st3, st3['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [6547, 1608])
+
+        # 2) Execute strict <20% gate (max_health=500 => 100 is exactly 20% -> NOT Execute; 99 -> Execute!)
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.extend([
+            {'sequence': 6, 'opcode': 0x496, 'payload_base64': aura_update_payload(1001, 0, 6547, caster_guid_int=9, duration_ms=15000)},
+            {'sequence': 7, 'kind': 'attacker_state', 'attack': {'attacker_guid': '9', 'target_guid': '1001', 'victim_state': 1}},
+        ])
+        st_at20 = self._state(rage=200, self_hp=380, tgt_hp=100, events=evs)
+        st_at20['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st_at20, st_at20['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [1608])  # Not Execute at exact 20%
+
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.append({'sequence': 8, 'kind': 'attacker_state', 'attack': {'attacker_guid': '9', 'target_guid': '1001', 'victim_state': 1}})
+        st_below20 = self._state(rage=220, self_hp=380, tgt_hp=99, events=evs)
+        st_below20['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st_below20, st_below20['visible_objects'][0], 2.5)
+        # Execute spends up to 300 rage (all 220 here), so HS is NOT double-queued!
+        self.assertEqual([p['spell'] for _, p in b.calls], [EXECUTE])
+        self.assertEqual(b.calls[0][1]['targetGuid'], '1001')
+
+        # 3) Tiny dying mob (<35 HP) skips Execute; low self HP (<70%) skips Bloodrage even after 60s CD
+        clock.advance(65.0)
+        b.calls.clear()
+        st_low = self._state(rage=160, self_hp=250, tgt_hp=25, events=evs)
+        st_low['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st_low, st_low['visible_objects'][0], 2.5)
+        self.assertNotIn(EXECUTE, [p['spell'] for _, p in b.calls])
+        self.assertNotIn(BLOODRAGE, [p['spell'] for _, p in b.calls])
+        self.assertNotIn(100, [p['spell'] for _, p in b.calls])
+        self.assertNotIn(6178, [p['spell'] for _, p in b.calls])
 
 
 if __name__ == '__main__':
