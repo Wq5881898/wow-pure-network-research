@@ -1685,12 +1685,16 @@ class ReusableRectangleTests(unittest.TestCase):
                       'movement': {'position_xyzo': [2024.0, -2260.0, 106.0, 0.0]}}
             mob29 = {'guid': 'm29', 'type_id': 3, 'entry': 3825, 'level': 29, 'rank': 0, 'health': 800,
                      'movement': {'position_xyzo': [2030.0, -2260.0, 106.0, 0.0]}}
-            # At lv27: never voluntarily pull lv28, but still defend against it; at lv28 unlocks automatically!
-            self.assertFalse(worker.candidate_identity(wolf28, defending=False, player_level=27))
-            self.assertTrue(worker.candidate_identity(wolf28, defending=True, player_level=27))
-            self.assertTrue(worker.candidate_identity(wolf28, defending=False, player_level=28))
+            # At lv27 with level_band=[24,28]: +1 lv28 wolf is allowed (within hi and <= cur_lv+1),
+            # while +2 lv29 is still forbidden voluntarily even if level_band widened.
+            self.assertTrue(worker.candidate_identity(wolf28, defending=False, player_level=27))
+            worker.P['level_band'] = [24, 29]
+            self.assertFalse(worker.candidate_identity(mob29, defending=False, player_level=27))
+            self.assertTrue(worker.candidate_identity(mob29, defending=True, player_level=27))
+            worker.P['level_band'] = [24, 28]
             # Field guard: +1 mob uses exact 18+1+3=22yd envelope (not blocked at 24yd, blocked at 21yd);
-            # +2 mob still enforces full 35yd buffer (blocked at 30yd).
+            # +2 mob still enforces full 35yd buffer (blocked at 30yd);
+            # when selected as target with selected_max=28, approaching lv28 is allowed while lv29 stays blocked.
             st = {
                 'transport_poll': {'caught_up': True},
                 'self': {'guid': '9', 'level': 27},
@@ -1703,6 +1707,11 @@ class ReusableRectangleTests(unittest.TestCase):
             wolf28['movement']['position_xyzo'][0] = 2021.0
             res2 = {r['guid']: r for r in worker.assess(st, here, [{'x': 2000.0, 'y': -2260.0, 'z': 106.0}], None, {3825}, 1000.0, set())}
             self.assertTrue(res2['w28']['blocked'])
+            # Selected target exemption allows approaching lv28 when selected_max=28, never lv29
+            res_tgt = worker.assess(st, here, [{'x': 2020.0, 'y': -2260.0, 'z': 106.0}], wolf28, {3825}, 1000.0, set(), selected_min=24, selected_max=28)
+            self.assertNotIn('w28', {r['guid'] for r in res_tgt})
+            res_tgt29 = worker.assess(st, here, [{'x': 2029.0, 'y': -2260.0, 'z': 106.0}], mob29, {3825}, 1000.0, set(), selected_min=24, selected_max=29)
+            self.assertTrue(any(r['guid'] == 'm29' and r['blocked'] for r in res_tgt29))
         finally:
             worker.P.clear()
             worker.P.update(old_p)

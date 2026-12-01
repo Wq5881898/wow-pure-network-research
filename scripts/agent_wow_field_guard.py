@@ -73,7 +73,7 @@ def _min_path_distance(px, py, pz, blocks):
     return math.sqrt(best_sq)
 
 
-def assess(state, here, points, target, hostile_entries, now, attackers, *, selected_min=None):
+def assess(state, here, points, target, hostile_entries, now, attackers, *, selected_min=None, selected_max=None):
     if not state.get('transport_poll', {}).get('caught_up'):
         raise RuntimeError('movement transport unknown')
     if attackers - ({target['guid']} if target else set()):
@@ -86,12 +86,13 @@ def assess(state, here, points, target, hostile_entries, now, attackers, *, sele
     hx, hy, hz = path[0]
     self_level = state['self']['level']
     minimum = self_level - 1 if selected_min is None else selected_min
+    maximum = self_level if selected_max is None else min(self_level + 1, selected_max)
     target_guid = target['guid'] if target else None
     for o in state['visible_objects']:
         if o.get('entry') not in hostile_entries or not o.get('movement') or o.get('health', 0) <= 0:
             continue
         lv = o.get('level', 99)
-        if target_guid is not None and o['guid'] == target_guid and minimum <= lv <= self_level:
+        if target_guid is not None and o['guid'] == target_guid and minimum <= lv <= maximum:
             continue
         pos, source = estimated_position(o, now)
         future = estimated_position(o, now + 2000)[0] if o.get('server_motion') else pos

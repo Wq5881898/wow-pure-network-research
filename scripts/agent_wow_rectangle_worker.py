@@ -662,7 +662,7 @@ def candidate_identity(o, *, defending=False, player_level=None):
     cur_lv=P.get('start_level',18) if player_level is None else player_level
     if not defending and P.get('skip_gray_mobs') and is_gray_mob(o.get('level',0),cur_lv):
         return False
-    if not defending and o.get('level',99) > cur_lv:
+    if not defending and o.get('level',99) > min(hi, cur_lv + 1):
         return False
     return (o['entry'] in P.get('entries',(3248,4127)) and o.get('rank',0)==0 and lo<=o['level']<=hi
             and o['health']>0 and o['guid'] not in FAILED_TARGETS and not held(o,route))
@@ -2341,7 +2341,8 @@ def main():
     def assess_path(state,here,ps,target=None):
         aa={x['guid'] for x in active_attackers(state,self_guid)}
         # Target exception is usable only in a validated contact approach.
-        opts={'selected_min':P.get('level_band',(16,18))[0] if P.get('database_targets') else 16} if target and P.get('reviewed_contact') else {}
+        lb=P.get('level_band',(16,18))
+        opts={'selected_min':lb[0] if P.get('database_targets') else 16,'selected_max':lb[1]} if target and P.get('reviewed_contact') else {}
         risks=[x for x in assess(state,here,ps,target,hostile,b.stream_now(),aa,**opts) if x['blocked']]
         if risks:d['last_path_blockers']=risks
         return not risks
