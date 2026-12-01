@@ -662,6 +662,8 @@ def candidate_identity(o, *, defending=False, player_level=None):
     cur_lv=P.get('start_level',18) if player_level is None else player_level
     if not defending and P.get('skip_gray_mobs') and is_gray_mob(o.get('level',0),cur_lv):
         return False
+    if not defending and o.get('level',99) > cur_lv:
+        return False
     return (o['entry'] in P.get('entries',(3248,4127)) and o.get('rank',0)==0 and lo<=o['level']<=hi
             and o['health']>0 and o['guid'] not in FAILED_TARGETS and not held(o,route))
 
@@ -1063,8 +1065,9 @@ def scan_candidates(state, here, now, excluded, retry_at, clock):
 
 def neighbor_xy(state, now):
     points=[]
+    cur_lv=(state.get('self') or {}).get('level')
     for o in state['visible_objects']:
-        if not candidate_identity(o):continue
+        if not candidate_identity(o, player_level=cur_lv):continue
         if not o.get('server_motion') and not (o.get('movement') or {}).get('position_xyzo'):continue
         pos,_=estimated_position(o,now)
         points.append(pos[:2])
@@ -1077,13 +1080,14 @@ def search_boundary(state, here, healthy, scan):
 
 def survey_score(state, here, edge, now, radius):
     scores=[]
+    cur_lv=(state.get('self') or {}).get('level')
     for o in state['visible_objects']:
-        if o.get('entry') not in P.get('entries',(3248,4127)) or not candidate_identity(o):continue
+        if o.get('entry') not in P.get('entries',(3248,4127)) or not candidate_identity(o, player_level=cur_lv):continue
         # Hints are optional; movement metadata alone is not position evidence.
         if not o.get('server_motion') and not (o.get('movement') or {}).get('position_xyzo'):continue
         pos,_=estimated_position(o,now)
         distance=math.dist(here,pos)
-        if not 30<distance<=radius or not allowed(o,pos,pos):continue
+        if not 30<distance<=radius or not allowed(o,pos,pos,player_level=cur_lv):continue
         end_distance=math.dist(edge['path'][-1],pos)
         if end_distance<distance:scores.append(end_distance)
     return min(scores,default=math.inf)
@@ -3391,7 +3395,7 @@ def main():
                                 or not assess_path(s,actual,points([actual]))):break
                             now=b.stream_now()
                             if any(o.get('entry') in P['entries'] and o.get('movement') and time.monotonic()>=retry_at.get(o['guid'],0)
-                                   and allowed(o,estimated_position(o,now)[0],actual) for o in s['visible_objects']):
+                                   and allowed(o,estimated_position(o,now)[0],actual,player_level=(s.get('self') or {}).get('level')) for o in s['visible_objects']):
                                 observed=True;break
                             time.sleep(2)
                         d['waits'].append({'purpose':'postkill dwell','seconds':time.monotonic()-start,'fresh_candidate':observed})

@@ -100,7 +100,7 @@ def assess(state, here, points, target, hostile_entries, now, attackers, *, sele
         distance = d1 if d1 <= d2 else d2
         threshold = max(5, min(45, 18 + lv - self_level)) + 3
         block = distance < threshold
-        if lv > self_level and distance < 35:
+        if lv > self_level + 1 and distance < 35:
             block = True
         records.append({
             'guid': o['guid'],

@@ -1677,6 +1677,36 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertTrue(rec['refuge_defense']['cleared_combat'])
         self.assertEqual(pos[0], anchor)
 
+    def test_plus1_mob_clearance_and_no_voluntary_overlevel_pull(self):
+        old_p = dict(worker.P)
+        try:
+            worker.P.update(entries=[3818, 3825], level_band=[24, 28], start_level=27, skip_gray_mobs=True)
+            wolf28 = {'guid': 'w28', 'type_id': 3, 'entry': 3825, 'level': 28, 'rank': 0, 'health': 700,
+                      'movement': {'position_xyzo': [2024.0, -2260.0, 106.0, 0.0]}}
+            mob29 = {'guid': 'm29', 'type_id': 3, 'entry': 3825, 'level': 29, 'rank': 0, 'health': 800,
+                     'movement': {'position_xyzo': [2030.0, -2260.0, 106.0, 0.0]}}
+            # At lv27: never voluntarily pull lv28, but still defend against it; at lv28 unlocks automatically!
+            self.assertFalse(worker.candidate_identity(wolf28, defending=False, player_level=27))
+            self.assertTrue(worker.candidate_identity(wolf28, defending=True, player_level=27))
+            self.assertTrue(worker.candidate_identity(wolf28, defending=False, player_level=28))
+            # Field guard: +1 mob uses exact 18+1+3=22yd envelope (not blocked at 24yd, blocked at 21yd);
+            # +2 mob still enforces full 35yd buffer (blocked at 30yd).
+            st = {
+                'transport_poll': {'caught_up': True},
+                'self': {'guid': '9', 'level': 27},
+                'visible_objects': [wolf28, mob29],
+            }
+            here = [2000.0, -2260.0, 106.0]
+            res = {r['guid']: r for r in worker.assess(st, here, [{'x': 2000.0, 'y': -2260.0, 'z': 106.0}], None, {3825}, 1000.0, set())}
+            self.assertFalse(res['w28']['blocked'])
+            self.assertTrue(res['m29']['blocked'])
+            wolf28['movement']['position_xyzo'][0] = 2021.0
+            res2 = {r['guid']: r for r in worker.assess(st, here, [{'x': 2000.0, 'y': -2260.0, 'z': 106.0}], None, {3825}, 1000.0, set())}
+            self.assertTrue(res2['w28']['blocked'])
+        finally:
+            worker.P.clear()
+            worker.P.update(old_p)
+
 
 if __name__ == '__main__':
     unittest.main()
