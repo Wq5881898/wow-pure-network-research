@@ -11,9 +11,44 @@ VERIFIED_FRIENDLY_PAIRS = frozenset({
     (3501, 85),
     (3489, 29),
     (3682, 29),
+    # Ashenvale · Splintertree Post & Warsong road Horde friendlies (verified acore_world)
+    (12903, 85),
+    (6028, 104),
+    (15131, 29),
+    (12196, 29),
+    (12616, 29),
+    (17355, 1074),
+    (12724, 29),
+    (12696, 104),
+    (12737, 29),
+    (11720, 104),
+    (11829, 29),
+    (12877, 29),
+    (12720, 126),
+    (12722, 68),
+    (12723, 104),
+    (12837, 104),
+    (11656, 83),
+    (11680, 83),
+    (11681, 83),
+    (11682, 83),
+    (11683, 83),
+    (11684, 83),
+    (8016, 85),
+    (8582, 125),
+    (12718, 29),
+    (11820, 29),
+    (12862, 29),
+    (11749, 104),
+    (12867, 126),
+    (25884, 83),
+    (17100, 1604),
+    (26520, 188),
+    (16781, 35),
+    (25994, 775),
 })
 
-REVIEWED_NEUTRAL_BEASTS = frozenset({3248, 3426, 3463, 3466})
+REVIEWED_NEUTRAL_BEASTS = frozenset({3248, 3426, 3463, 3466, 3818})
 
 
 def evaluate(state, target, here, now, rows, attackers, caught_up):
@@ -79,7 +114,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
                 'future_target_gap': future_tg,
                 'faction14_helper_qualified': helper,
             }
-        elif entry in (3241, 3239) and faction == 16 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (3241, 3239, 3782, 3784) and faction == 16 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
@@ -102,7 +137,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
             block = future_pg < aggro or (helper and future_tg < 13)
             reason = 'reviewed3425 active detection and samefaction10yd delay margin'
             extra = {'future_player_gap': future_pg, 'future_target_gap': future_tg}
-        elif entry in (4127, 4128, 4129) and faction == 38 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (4127, 4128, 4129, 3825) and faction == 38 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
@@ -115,6 +150,20 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
                 'future_player_gap': future_pg,
                 'future_target_gap': future_tg,
                 'faction38_helper_qualified': helper,
+            }
+        elif entry in (3810,) and faction == 44 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+            future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
+            future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
+            future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
+            aggro = max(5, min(45, 18 + o.get('level', 99) - self_level))
+            helper = rows.get(target.get('entry'), {}).get('faction') == 44
+            block = future_pg < aggro + 3 or (helper and future_tg < 13)
+            reason = f'reviewed{entry} detection18+leveldelta/motion2s; faction44 assist only qualified same faction'
+            extra = {
+                'actual_aggro': aggro,
+                'future_player_gap': future_pg,
+                'future_target_gap': future_tg,
+                'faction44_helper_qualified': helper,
             }
         else:
             aggro = max(5, min(45, 20 + o.get('level', 13) - self_level))
