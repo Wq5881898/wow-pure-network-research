@@ -3486,6 +3486,10 @@ def main():
                 fresh=b.drain()
                 if not healthy_search(fresh):
                     if (add_trial or P.get('engage_on_contact_trial')) and (fresh['self']['in_combat'] is not False or directed_attacker_ids(fresh,self_guid)):continue
+                    if (time.monotonic()>=deadline and not fresh['self'].get('ghost')
+                        and fresh['self'].get('health',0)>combat_floor()
+                        and level_in_stage(fresh['self'].get('level',0)) and not fresh.get('errors')):
+                        break
                     d['field_stop']=result['branch'];break
                 b.target=None;continue
             contact=result['contact'];here=list(b.submitted_position[:3]);handoff=result.get('handoff')
