@@ -116,7 +116,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
             reason = 'reviewed neutral wildlife; current and predicted adjacency'
         elif entry in (3244, 3246, 3242) and faction == 189:
             block, reason = tg < 8 or pg < 8, 'neutral adjacency'
-        elif entry in (3255, 3256, 685, 686) and faction == 48 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (3255, 3256, 685, 686, 856) and faction == 48 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
