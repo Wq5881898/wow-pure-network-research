@@ -660,14 +660,15 @@ def trim_path_to_radius(ps, dest, radius):
 def candidate_identity(o, *, defending=False, player_level=None):
     lo,hi=P.get('level_band',(16,18))
     cur_lv=P.get('start_level',18) if player_level is None else player_level
+    max_delta=int(P.get('max_target_level_delta',1))
     if defending:
         lv=o.get('level',99)
         in_stage=o.get('entry') in P.get('entries',(3248,4127)) and lo<=lv<=hi
-        return (o.get('rank',0)==0 and (in_stage or 1<=lv<=cur_lv+1)
+        return (o.get('rank',0)==0 and (in_stage or 1<=lv<=cur_lv+max_delta)
                 and o.get('health',0)>0 and o.get('guid') not in FAILED_TARGETS and not held(o,route))
     if P.get('skip_gray_mobs') and is_gray_mob(o.get('level',0),cur_lv):
         return False
-    if o.get('level',99) > min(hi, cur_lv + 1):
+    if o.get('level',99) > min(hi, cur_lv + max_delta):
         return False
     return (o['entry'] in P.get('entries',(3248,4127)) and o.get('rank',0)==0 and lo<=o['level']<=hi
             and o['health']>0 and o['guid'] not in FAILED_TARGETS and not held(o,route))
@@ -1098,7 +1099,7 @@ def survey_score(state, here, edge, now, radius):
     return min(scores,default=math.inf)
 
 def reviewed_exit_risks(state, here, ps, target, hostile, now, attackers, endpoint):
-    risks=assess(state,here,ps,None,hostile,now,attackers-{target['guid']})
+    risks=assess(state,here,ps,None,hostile,now,attackers-{target['guid']},max_level_delta=int(P.get('max_target_level_delta',1)))
     if P.get('engage_on_contact_trial'):
         return [r for r in risks if r['blocked'] and r['guid']!=target['guid']]
     refs=[estimated_position(target,now+offset)[0] for offset in (0,2000)]
@@ -1395,7 +1396,7 @@ def score_escape_candidate(cand, origin, anchor, state, hostile, self_guid, now,
     new_adds = 0
     if state and (state.get('transport_poll') or {}).get('caught_up'):
         try:
-            risks = assess(state, orig, cand, None, hostile, now, set())
+            risks = assess(state, orig, cand, None, hostile, now, set(), max_level_delta=int(P.get('max_target_level_delta', 1)))
         except RuntimeError:
             risks = []
         for r in risks:
@@ -2362,7 +2363,9 @@ def main():
         aa={x['guid'] for x in active_attackers(state,self_guid)}
         # Target exception is usable only in a validated contact approach.
         lb=P.get('level_band',(16,18))
-        opts={'selected_min':lb[0] if P.get('database_targets') else 16,'selected_max':lb[1]} if target and P.get('reviewed_contact') else {}
+        opts={'max_level_delta':int(P.get('max_target_level_delta',1))}
+        if target and P.get('reviewed_contact'):
+            opts.update({'selected_min':lb[0] if P.get('database_targets') else 16,'selected_max':lb[1]})
         risks=[x for x in assess(state,here,ps,target,hostile,b.stream_now(),aa,**opts) if x['blocked']]
         if risks:d['last_path_blockers']=risks
         return not risks
