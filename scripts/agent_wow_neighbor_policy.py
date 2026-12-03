@@ -46,6 +46,36 @@ VERIFIED_FRIENDLY_PAIRS = frozenset({
     (26520, 188),
     (16781, 35),
     (25994, 775),
+    # Stranglethorn Vale · Nesingwary's Expedition & Grom'gol Base Camp friendlies (verified acore_world)
+    (715, 35),
+    (716, 35),
+    (717, 35),
+    (718, 35),
+    (1064, 85),
+    (1146, 29),
+    (1147, 29),
+    (1148, 29),
+    (1149, 29),
+    (1381, 29),
+    (1382, 29),
+    (1385, 29),
+    (1387, 29),
+    (1404, 29),
+    (2464, 29),
+    (2465, 29),
+    (2483, 35),
+    (2497, 126),
+    (2519, 126),
+    (2856, 29),
+    (3149, 29),
+    (3624, 29),
+    (5814, 29),
+    (7485, 29),
+    (12137, 29),
+    (15760, 35),
+    (16094, 29),
+    (16096, 85),
+    (32823, 35),
 })
 
 REVIEWED_NEUTRAL_BEASTS = frozenset({3248, 3426, 3463, 3466, 3818})
@@ -86,7 +116,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
             reason = 'reviewed neutral wildlife; current and predicted adjacency'
         elif entry in (3244, 3246, 3242) and faction == 189:
             block, reason = tg < 8 or pg < 8, 'neutral adjacency'
-        elif entry in (3255, 3256) and faction == 48 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (3255, 3256, 685, 686) and faction == 48 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
@@ -114,7 +144,7 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
                 'future_target_gap': future_tg,
                 'faction14_helper_qualified': helper,
             }
-        elif entry in (3241, 3239, 3782, 3784) and faction == 16 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
+        elif entry in (3241, 3239, 3782, 3784, 681, 682, 683, 736, 1085) and faction == 16 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0:
             future = estimated_position(o, now + 2000)[0][:3] if motion else pos[:3]
             future_pg = min(math.dist(pos[:3], here), math.dist(future, here))
             future_tg = min(math.dist(pos[:3], target['position']), math.dist(future, target['position']))
@@ -166,7 +196,12 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
                 'faction44_helper_qualified': helper,
             }
         else:
-            aggro = max(5, min(45, 20 + o.get('level', 13) - self_level))
+            o_lv = o.get('level')
+            fightable_ordinary = (
+                isinstance(o_lv, (int, float)) and 1 <= o_lv <= self_level + 1
+                and q.get('rank', 0) == 0 and o.get('rank', 0) == 0
+            )
+            aggro = max(5, min(45, (18 if fightable_ordinary else 20) + (o_lv if isinstance(o_lv, (int, float)) else 99) - self_level))
             active = entry in (3415, 3243) and faction == 16
             future = estimated_position(o, now + 2000)[0] if motion else pos
             future_pg = math.dist(future[:3], here)
@@ -174,6 +209,17 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
             if active:
                 block = min(pg, future_pg) < aggro + 3 or min(tg, future_tg) < 13
                 reason = 'near active aggro or10yd assistance with delay margin'
+            elif fightable_ordinary:
+                t_faction = rows.get(target.get('entry'), {}).get('faction')
+                same_faction = faction is not None and faction == t_faction
+                block = min(pg, future_pg) < aggro + 3 or (same_faction and min(tg, future_tg) < 13)
+                reason = 'unreviewed fightable ordinary mob; detection18+leveldelta/motion2s'
+                extra = {
+                    'actual_aggro': aggro,
+                    'future_player_gap': min(pg, future_pg),
+                    'future_target_gap': min(tg, future_tg),
+                    'same_faction_helper': same_faction,
+                }
             elif min(pg, tg) < 30:
                 block, reason = True, 'near unreviewed qualification'
         row = {

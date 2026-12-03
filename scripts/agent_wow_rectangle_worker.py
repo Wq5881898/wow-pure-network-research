@@ -660,9 +660,14 @@ def trim_path_to_radius(ps, dest, radius):
 def candidate_identity(o, *, defending=False, player_level=None):
     lo,hi=P.get('level_band',(16,18))
     cur_lv=P.get('start_level',18) if player_level is None else player_level
-    if not defending and P.get('skip_gray_mobs') and is_gray_mob(o.get('level',0),cur_lv):
+    if defending:
+        lv=o.get('level',99)
+        in_stage=o.get('entry') in P.get('entries',(3248,4127)) and lo<=lv<=hi
+        return (o.get('rank',0)==0 and (in_stage or 1<=lv<=cur_lv+1)
+                and o.get('health',0)>0 and o.get('guid') not in FAILED_TARGETS and not held(o,route))
+    if P.get('skip_gray_mobs') and is_gray_mob(o.get('level',0),cur_lv):
         return False
-    if not defending and o.get('level',99) > min(hi, cur_lv + 1):
+    if o.get('level',99) > min(hi, cur_lv + 1):
         return False
     return (o['entry'] in P.get('entries',(3248,4127)) and o.get('rank',0)==0 and lo<=o['level']<=hi
             and o['health']>0 and o['guid'] not in FAILED_TARGETS and not held(o,route))
@@ -681,9 +686,9 @@ def field_move_params(here,chunk):
     if not field_path(here,chunk):raise RuntimeError('field surface outside rectangle')
     return {'points':chunk,'run':True}
 
-MULTI_ATTACKER_FLOOR_RATIO = 0.50
-MULTI_ATTACKER_ABORT_TARGET_RATIO = 0.40
-MULTI_ATTACKER_LEVEL_DELTA = 3
+MULTI_ATTACKER_FLOOR_RATIO = 0.35
+MULTI_ATTACKER_ABORT_TARGET_RATIO = 0.20
+MULTI_ATTACKER_LEVEL_DELTA = 2
 RETREAT_FAST_CHUNK_YARDS = 30
 RETREAT_HAMSTRING_CHUNK_YARDS = 14
 MIGRATION_CHUNK_SEGMENT_YARDS = 12
@@ -1791,11 +1796,13 @@ def single_attacker_engage_min_ratio(player_lv, attacker_lv):
     """Minimum self HP ratio to stand and fight a single ordinary incoming attacker when self_hp <= enemy_hp."""
     delta=int(attacker_lv)-int(player_lv)
     if delta<=-2:
-        return 0.65
+        return 0.45
     if delta==-1:
-        return 0.80
+        return 0.50
     if delta==0:
-        return 0.85
+        return 0.55
+    if delta==1:
+        return 0.60
     return None
 
 def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms):
@@ -1831,6 +1838,10 @@ def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, 
         if min_ratio is not None and self_hp>=min_ratio*max_hp:
             reason='healthy_single_lower_level_attacker' if atk_lv<=player_lv-2 else 'healthy_single_near_level_attacker'
             return 'engage',{**detail,'reason':reason,'min_ratio':min_ratio}
+    elif len(attackers)==2:
+        max_atk_lv=max(int(u.get('level',player_lv)) for u in attackers)
+        if max_atk_lv<=player_lv+1 and self_hp>=0.65*max_hp:
+            return 'engage',{**detail,'reason':'healthy_two_ordinary_attackers','min_ratio':0.65}
     return 'retreat',{**detail,'reason':'self_hp_not_above_enemy'}
 
 
@@ -1973,10 +1984,15 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
         self_lv = int(me.get('level') or 0)
         att_ids = directed_attacker_ids(state, self_guid)
         units_by_guid = {o['guid']: o for o in state.get('visible_objects', [])}
-        max_att_lv = max((int((units_by_guid.get(g) or {}).get('level') or 0) for g in att_ids), default=0)
+        att_objs = [units_by_guid.get(g) or {} for g in att_ids]
+        max_att_lv = max((int(u.get('level') or 0) for u in att_objs), default=0)
+        any_elite = any(int(u.get('rank') or 0) > 0 for u in att_objs)
         t_hp = living_target.get('health') or 0
         t_max = living_target.get('max_health') or 0
-        if max_att_lv >= self_lv - MULTI_ATTACKER_LEVEL_DELTA and t_max > 0 and t_hp > t_max * MULTI_ATTACKER_ABORT_TARGET_RATIO:
+        # Stand and fight 2 ordinary fightable mobs (lv <= self+1, rank 0) down to eff_floor;
+        # only early-abort on 3+ attackers, elites, or over-leveled (+2) adds when primary isn't in execute range.
+        overwhelming = len(att_ids) >= 3 or any_elite or max_att_lv >= self_lv + MULTI_ATTACKER_LEVEL_DELTA
+        if overwhelming and t_max > 0 and t_hp > t_max * MULTI_ATTACKER_ABORT_TARGET_RATIO:
             return ('refresh_multi_attacker_retreat', {
                 'stage': 'refresh',
                 'guid': target_guid,
@@ -1986,6 +2002,7 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
                 'target_health': t_hp,
                 'target_max_health': t_max,
                 'max_attacker_level': max_att_lv,
+                'any_elite': any_elite,
                 'directed_attackers': sorted(att_ids),
                 'health_floor': eff_floor,
             }), None
@@ -1996,7 +2013,7 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             execute_hp=execute_hp, execute_ratio=execute_ratio,
             self_guid=self_guid,
         )
-        if override and not multi_attackers:
+        if override:
             committed = commit_detail
         else:
             return ('refresh_recovery_required', {
@@ -2013,13 +2030,10 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             }), None
     if me['health'] <= eff_floor:
         if committed is None:
-            override, commit_detail = (
-                (False, {'reason': 'multi_attacker_floor_reached', 'self_hp': me.get('health'), 'health_floor': eff_floor})
-                if multi_attackers else commit_to_kill_allowed(
-                    state, living_target, eff_floor,
-                    execute_hp=execute_hp, execute_ratio=execute_ratio,
-                    self_guid=self_guid,
-                )
+            override, commit_detail = commit_to_kill_allowed(
+                state, living_target, eff_floor,
+                execute_hp=execute_hp, execute_ratio=execute_ratio,
+                self_guid=self_guid,
             )
             if override:
                 committed = commit_detail
@@ -2194,8 +2208,14 @@ def evaluate_dispatch_guard(
             'escape_origin_gap': escape_origin_gap,
         }), None
 
+    # When already engaged in melee by an eligible attacker (defending / landing), fight back instead of aborting over bystanders
+    defending_active = (
+        handoff == 'bounded_add_trial'
+        or (handoff == 'selected_attacker_at_accepted_landing' and add_trial and incoming_check_fn(state, target_guid))
+    )
+
     exit_risks_ms = 0.0
-    if not P.get('continuous_grind') and P.get('reviewed_contact') and handoff != 'bounded_add_trial':
+    if not P.get('continuous_grind') and P.get('reviewed_contact') and not defending_active:
         t0 = time.perf_counter()
         exit_risks = reviewed_exit_risks(state, origin_xyz, escape['points'], v, hostile, now, set() if add_trial else attackers, anchor)
         exit_risks_ms = (time.perf_counter() - t0) * 1000
@@ -2222,7 +2242,7 @@ def evaluate_dispatch_guard(
             }), None
 
     neighbors_ms = 0.0
-    if not P.get('continuous_grind') and handoff != 'bounded_add_trial':
+    if not P.get('continuous_grind') and not defending_active:
         t0 = time.perf_counter()
         neighbors = list(neighbor_blockers_fn(state, dict(v, position=pos_now), origin_xyz, now, attackers, True))
         neighbors_ms = (time.perf_counter() - t0) * 1000
@@ -2316,7 +2336,7 @@ def main():
     auto_loot_enabled=bool(P.get('auto_loot'))
     loot_bags_full=False
     loot_stats={'enabled':auto_loot_enabled,'attempts':0,'looted_corpses':0,'empty_corpses':0,'items_taken':0,'by_entry':{},'bags_full':False,'interrupted':0}
-    b._nav=ObservedNav(b,session.NAV,session.MMAPS,d['nav'].append,wall_budget=4,max_queries=3 if use_resident_nav else 2,query_timeout=2.0 if use_resident_nav else 1.6,min_health_ratio=search_hp_ratio(),persistent=use_resident_nav)
+    b._nav=ObservedNav(b,session.NAV,session.MMAPS,d['nav'].append,wall_budget=4,max_queries=3 if use_resident_nav else 2,query_timeout=2.0 if use_resident_nav else 1.6,min_health_ratio=search_hp_ratio(),persistent=use_resident_nav,map_id=int(P.get('map',1)))
     add_trial=P.get('bounded_add_trial',False)
     def encounter(state,guid):
         return bounded_encounter(state,self_guid,guid) if add_trial else not (directed_attacker_ids(state,self_guid)-{guid})
@@ -3303,7 +3323,7 @@ def main():
             state=b.drain();me=state['self'];here=list(b.submitted_position[:3]);view=[]
             incoming=None
             if not healthy_search(state):
-                req_hp_adv=recovery_incoming_handoff or (P.get('engage_on_contact_trial') and me['health']<me['max_health'] and len(directed_attacker_ids(state,self_guid))<=1)
+                req_hp_adv=recovery_incoming_handoff or (P.get('engage_on_contact_trial') and me['health']<me['max_health'] and len(directed_attacker_ids(state,self_guid))<=2)
                 recovery_incoming_handoff=False
                 if (add_trial or P.get('engage_on_contact_trial')) and (me['in_combat'] is not False or directed_attacker_ids(state,self_guid)):
                     incoming=reconcile_incoming(state,here,require_hp_advantage=req_hp_adv)

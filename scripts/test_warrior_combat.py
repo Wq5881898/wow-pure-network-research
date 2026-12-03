@@ -475,31 +475,45 @@ class WarriorCombatRotationTests(unittest.TestCase):
                     'transport_poll': {'caught_up': True},
                 }
             proof = SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
-            # 1) Exact s2 unit 51 scenario: 436 HP, primary lv17 at 322/386 (83%), lv17 add joins -> abort immediately!
-            st_s2 = mk_state(436, 322, 17, 17)
-            stopped, _ = worker.evaluate_refresh_guard(
-                st_s2, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 10,
+            # 1) 2 ordinary fightable mobs (lv17+lv17 vs lv20 at 436/459 HP) -> stand and fight, do NOT early-abort!
+            st_2v1_ok = mk_state(436, 322, 17, 17)
+            stopped_2v1, _ = worker.evaluate_refresh_guard(
+                st_2v1_ok, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 10,
             )
-            self.assertIsNotNone(stopped)
-            self.assertEqual(stopped[0], 'refresh_multi_attacker_retreat')
+            self.assertIsNone(stopped_2v1)
 
-            # 2) Primary nearly dead (120/386 = 31% <= 40%) and self above 50% (350/459) -> allowed to finish primary.
-            st_finish = mk_state(350, 120, 17, 17)
-            stopped_fin, _ = worker.evaluate_refresh_guard(
-                st_finish, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 11,
+            # 1b) 3 attackers OR over-leveled (+2) add -> early abort immediately!
+            st_over = mk_state(436, 322, 17, 22)
+            stopped_over, _ = worker.evaluate_refresh_guard(
+                st_over, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 10,
             )
-            self.assertIsNone(stopped_fin)
+            self.assertIsNotNone(stopped_over)
+            self.assertEqual(stopped_over[0], 'refresh_multi_attacker_retreat')
 
-            # 3) Same primary (120/386) but self drops to 220/459 (<= 50% raised floor 230) -> retreats, no commit override!
-            st_floor = mk_state(220, 40, 17, 17)
+            # 2) 2 ordinary mobs below 35% raised floor (150/459 <= 161) with primary healthy (200/386) -> retreat!
+            st_floor_retreat = mk_state(150, 200, 17, 17)
             stopped_fl, _ = worker.evaluate_refresh_guard(
-                st_floor, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 12,
+                st_floor_retreat, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 12,
             )
             self.assertIsNotNone(stopped_fl)
             self.assertEqual(stopped_fl[0], 'refresh_low_health')
             self.assertTrue(stopped_fl[1]['multi_attackers'])
-            allowed_commit, _ = commit_to_kill_allowed(st_floor, st_floor['visible_objects'][0], 100)
-            self.assertFalse(allowed_commit)
+
+            # 3) 2 ordinary mobs below 35% raised floor (150/459) with primary IN EXECUTE RANGE (40/386) -> finish kill!
+            st_floor_exec = mk_state(150, 40, 17, 17)
+            stopped_exec, _ = worker.evaluate_refresh_guard(
+                st_floor_exec, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 12,
+            )
+            self.assertIsNone(stopped_exec)
+            allowed_commit, commit_det = commit_to_kill_allowed(st_floor_exec, st_floor_exec['visible_objects'][0], 100)
+            self.assertTrue(allowed_commit)
+            self.assertEqual(commit_det['reason'], 'multi_attacker_execute_finish')
+
+            # 3b) 3 attackers NEVER commit to kill even in execute range
+            ev3 = ev2 + [{'sequence': 3, 'kind': 'attack_start', 'attack': {'attacker_guid': '9999', 'target_guid': '9'}}]
+            st_3v1 = mk_state(150, 40, 17, 17, events=ev3)
+            allowed_3v1, _ = commit_to_kill_allowed(st_3v1, st_3v1['visible_objects'][0], 100)
+            self.assertFalse(allowed_3v1)
 
             # 4) Single-target 1v1 at 150/459 HP keeps normal 100 HP floor (zero regression).
             ev1 = [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': '7885', 'target_guid': '9'}}]
@@ -531,12 +545,12 @@ class WarriorCombatRotationTests(unittest.TestCase):
                 st = iw.apply([pkt])
                 rot.update(st)
                 if pkt['sequence'] == 4177:
-                    # Exact moment lv17 3256 joins lv17 3245: player still 436 HP!
+                    # Exact moment lv17 3256 joins lv17 3245: player at 436 HP stands and fights 2 ordinary lower-level mobs!
+                    st_caught = dict(st, transport_poll={'caught_up': True})
                     stopped, _ = worker.evaluate_refresh_guard(
-                        st, '17379391016465047885', proof, pkt['monotonic_ms'], 9999999.0, clock.t, 100, True, lambda s, g: True, 4177,
+                        st_caught, '17379391016465047885', proof, pkt['monotonic_ms'], 9999999.0, clock.t, 100, True, lambda s, g: True, 4177,
                     )
-                    self.assertIsNotNone(stopped)
-                    self.assertEqual(stopped[0], 'refresh_multi_attacker_retreat')
+                    self.assertIsNone(stopped)
                     self.assertGreaterEqual(st['self']['health'], 400)
                     checked_2v1 = True
                 if pkt['sequence'] == 4284:
@@ -706,6 +720,54 @@ class WarriorCombatRotationTests(unittest.TestCase):
         self.assertNotIn(BLOODRAGE, [p['spell'] for _, p in b.calls])
         self.assertNotIn(100, [p['spell'] for _, p in b.calls])
         self.assertNotIn(6178, [p['spell'] for _, p in b.calls])
+
+    def test_lv30_to_40_spell_ranks_and_taste_for_blood(self):
+        clock = FakeClock(400.0)
+        b = FakeBackend()
+        learned = {6192, 11549, 1608, 11564, 6547, 6548, 5308, 20658, 7384, 12294, 12664}
+        rot = WarriorCombat(b, clock=clock, learned_spells=learned)
+        # Taste for Blood aura (60503) + Battle Shout R4 already active -> Overpower fires on GCD, HS R5 queues off-GCD
+        evs = [
+            {'sequence': 1, 'guid': '9', 'fields': {'122': 17 << 24}},
+            {'sequence': 2, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 0, 11549, duration_ms=120000)},
+            {'sequence': 3, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 1, 60503, duration_ms=9000)},
+        ]
+        st = self._state(rage=350, self_hp=380, tgt_hp=450, events=evs)
+        st['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st, st['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [7384, 11564])
+
+        # Next GCD after TfB consumed: Rend R4 (6548) applies
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.extend([
+            {'sequence': 4, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 1, 0)},
+            {'sequence': 5, 'kind': 'attacker_state', 'attack': {'attacker_guid': '9', 'target_guid': '1001', 'victim_state': 1}},
+        ])
+        st2 = self._state(rage=350, self_hp=380, tgt_hp=400, events=evs)
+        st2['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st2, st2['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [6548, 11564])
+
+        # With Rend R4 up and >=300 rage -> Mortal Strike (12294)
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.extend([
+            {'sequence': 6, 'opcode': 0x496, 'payload_base64': aura_update_payload(1001, 0, 6548, caster_guid_int=9, duration_ms=15000)},
+            {'sequence': 7, 'kind': 'attacker_state', 'attack': {'attacker_guid': '9', 'target_guid': '1001', 'victim_state': 1}},
+        ])
+        st3 = self._state(rage=320, self_hp=380, tgt_hp=350, events=evs)
+        st3['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st3, st3['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [12294])
+
+        # Below 20% HP -> Execute Rank 2 (20658)
+        clock.advance(2.0)
+        b.calls.clear()
+        st4 = self._state(rage=200, self_hp=380, tgt_hp=80, events=evs)
+        st4['visible_objects'][0]['max_health'] = 500
+        rot.tick_combat(st4, st4['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [20658])
 
 
 if __name__ == '__main__':

@@ -14,11 +14,14 @@ from agent_wow_spell_cast_evidence import decode_spell
 from warrior_shout import aura_records
 
 # Spell IDs (WotLK 3.3.5a Spell.dbc verified against local server)
-BATTLE_SHOUT_RANKS = (6192, 5242, 6673)
-HEROIC_STRIKE_RANKS = (1608, 285, 284, 78)
-REND_RANKS = (6547, 6546, 772)
+BATTLE_SHOUT_RANKS = (11549, 6192, 5242, 6673)
+HEROIC_STRIKE_RANKS = (11565, 11564, 1608, 285, 284, 78)
+REND_RANKS = (11572, 6548, 6547, 6546, 772)
+EXECUTE_RANKS = (20660, 20658, 5308)
+MORTAL_STRIKE_RANKS = (12294,)
 VICTORY_RUSH = 34428
 VICTORIOUS_AURA = 32216
+TASTE_FOR_BLOOD_AURA = 60503
 OVERPOWER = 7384
 EXECUTE = 5308
 BLOODRAGE = 2687
@@ -120,7 +123,7 @@ def commit_to_kill_allowed(state, target, health_floor, *,
     if not isinstance(self_hp, (int, float)) or self_hp <= 0 or me.get('ghost'):
         return False, {'reason': 'self_dead_or_ghost', 'self_hp': self_hp}
     attackers = directed_attacker_ids(state, self_guid)
-    if len(attackers) >= 2:
+    if len(attackers) >= 3:
         return False, {'reason': 'multi_attacker_no_commit', 'self_hp': int(self_hp), 'attackers': sorted(attackers)}
     if not target or not target.get('health_transmitted', True):
         return False, {'reason': 'target_health_unknown', 'self_hp': int(self_hp)}
@@ -129,8 +132,26 @@ def commit_to_kill_allowed(state, target, health_floor, *,
         return False, {'reason': 'target_not_alive', 'self_hp': int(self_hp), 'target_hp': target_hp}
 
     self_hp = int(self_hp)
+    max_hp = int(me.get('max_health') or self_hp or 1)
     target_hp = int(target_hp)
     target_max = int(target.get('max_health') or 0)
+    if len(attackers) == 2:
+        strict_exec = (target_hp <= execute_hp) or (
+            target_max > 0 and target_hp <= target_max * min(0.20, execute_ratio)
+        )
+        survivable_2v1 = self_hp > max(120, int(round(max_hp * 0.12)))
+        detail = {
+            'self_hp': self_hp,
+            'max_hp': max_hp,
+            'target_hp': target_hp,
+            'target_max_hp': target_max,
+            'health_floor': health_floor,
+            'attackers': sorted(attackers),
+            'in_execute': strict_exec,
+        }
+        if strict_exec and survivable_2v1:
+            return True, {**detail, 'reason': 'multi_attacker_execute_finish'}
+        return False, {**detail, 'reason': 'multi_attacker_no_commit'}
     in_execute = (target_hp <= execute_hp) or (
         target_max > 0 and target_hp <= target_max * execute_ratio
     )
@@ -487,18 +508,24 @@ class WarriorCombat:
                 and self_hp >= max(300, int(self_max * 0.70))):
             dispatched.append(self._dispatch(BLOODRAGE, 0, gcd=False, reason='bloodrage_opener'))
 
-        # 2. GCD priority: Victory Rush -> Execute (<20% HP) -> Battle Shout -> Overpower -> Rend
+        # 2. GCD priority: Victory Rush -> Execute (<20% HP) -> Battle Shout -> Overpower -> Rend -> Mortal Strike
         bs_spell = self._highest(BATTLE_SHOUT_RANKS) if self.use_battle_shout else None
         rend_spell = self._highest(REND_RANKS) if self.use_rend else None
         hs_spell = self._highest(HEROIC_STRIKE_RANKS) if self.use_heroic_strike else None
+        exec_spell = self._highest(EXECUTE_RANKS) if self.use_execute else None
+        ms_spell = self._highest(MORTAL_STRIKE_RANKS)
         hs_cost = self.heroic_strike_cost()
         if self.hs_queued and now - self.hs_queued_at >= 4.2:
             self.hs_queued = False
         need_bs = bool(bs_spell and not self.has_battle_shout(now, margin=10.0))
         need_rend = bool(rend_spell and t_hp >= 150 and not self.has_rend(t_guid, now))
+        op_ready = bool(
+            (self.overpower_target == t_guid and now < self.overpower_until)
+            or self.has_aura(self.self_guid, (TASTE_FOR_BLOOD_AURA,), now, margin=0.2)
+        )
         # Exact AzerothCore Unit.cpp:631 AURA_STATE_HEALTHLESS_20_PERCENT: HealthBelowPct(20) => hp*100 < max*20
         need_execute = bool(
-            self.use_execute and EXECUTE in self.learned_spells
+            exec_spell
             and t_max > 0 and t_hp * 100 < t_max * 20
             and t_hp >= EXECUTE_MIN_TARGET_HP
         )
@@ -509,9 +536,9 @@ class WarriorCombat:
                     and now - self.last_cast_by_spell.get(VICTORY_RUSH, -100) >= 1.5):
                 dispatched.append(self._dispatch(VICTORY_RUSH, t_guid, gcd=True, reason='victory_rush'))
             elif (need_execute and rage >= 150
-                  and now - self.last_cast_by_spell.get(EXECUTE, -100) >= 1.5):
+                  and now - self.last_cast_by_spell.get(exec_spell, -100) >= 1.5):
                 exec_spend = min(rage, 300)
-                dispatched.append(self._dispatch(EXECUTE, t_guid, gcd=True, reason='execute_finisher', rage_cost=exec_spend))
+                dispatched.append(self._dispatch(exec_spell, t_guid, gcd=True, reason='execute_finisher', rage_cost=exec_spend))
                 rage = max(0, rage - exec_spend)
                 need_execute = False
             elif (need_bs and rage >= 100
@@ -522,7 +549,7 @@ class WarriorCombat:
                 need_bs = False
             elif (self.use_overpower and OVERPOWER in self.learned_spells
                   and self.shapeshift in (None, 17)
-                  and self.overpower_target == t_guid and now < self.overpower_until
+                  and op_ready
                   and rage >= 50
                   and now - self.last_cast_by_spell.get(OVERPOWER, -100) >= 1.5):
                 dispatched.append(self._dispatch(OVERPOWER, t_guid, gcd=True, reason='overpower_proc', rage_cost=50))
@@ -533,6 +560,11 @@ class WarriorCombat:
                 dispatched.append(self._dispatch(rend_spell, t_guid, gcd=True, reason='rend_apply', rage_cost=100))
                 rage -= 100
                 need_rend = False
+            elif (ms_spell and rage >= 300
+                  and (not self.hs_queued or rage >= 300 + hs_cost)
+                  and now - self.last_cast_by_spell.get(ms_spell, -100) >= 6.0):
+                dispatched.append(self._dispatch(ms_spell, t_guid, gcd=True, reason='mortal_strike', rage_cost=300))
+                rage -= 300
 
         # 3. Off-GCD: Heroic Strike (next melee swing queue)
         if hs_spell:
@@ -687,7 +719,8 @@ class WarriorCombat:
             'learned_combat_spells': sorted(
                 s for s in self.learned_spells
                 if s in (*BATTLE_SHOUT_RANKS, *HEROIC_STRIKE_RANKS, *REND_RANKS,
-                         VICTORY_RUSH, OVERPOWER, EXECUTE, BLOODRAGE, BLOOD_FURY,
+                         *EXECUTE_RANKS, *MORTAL_STRIKE_RANKS,
+                         VICTORY_RUSH, OVERPOWER, BLOODRAGE, BLOOD_FURY,
                          HAMSTRING, *IMP_HS_TALENT_SPELLS)
             ),
             'heroic_strike_cost': self.heroic_strike_cost(),

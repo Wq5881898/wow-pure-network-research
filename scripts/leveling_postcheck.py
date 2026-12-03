@@ -509,7 +509,7 @@ def evaluate_postcheck(
             faults.append(f"db_stale:db_epoch={db.get('epoch')}<finished={finished}")
         if db.get('online'):
             faults.append('db_still_online')
-        if db.get('flags'):
+        if int(db.get('flags') or 0) & ~0x20:  # allow PLAYER_FLAGS_RESTING (0x20) at camp/inn anchors
             faults.append(f"db_nonzero_flags:{db.get('flags')}")
         if int(db.get('health', 0)) < min_hp:
             faults.append(f"db_health_below_min:{db.get('health')}<{min_hp}")

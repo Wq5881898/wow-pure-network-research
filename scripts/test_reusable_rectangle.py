@@ -284,15 +284,21 @@ class ReusableRectangleTests(unittest.TestCase):
         dec, det = worker.evaluate_recovery_incoming(make_state(311, [('m1', 16, 356)]), here, escape, 100, lambda s, g: True, 0)
         self.assertEqual(dec, 'engage')
         self.assertEqual(det['reason'], 'healthy_single_lower_level_attacker')
-        # Injured 220/408 (53.9%) vs full lv16 hyena (356 HP) -> retreat
+        # 220/408 (53.9% >= 45%) vs lv16 hyena -> fight back; badly injured 160/408 (39.2% < 45%) -> retreat
         dec, det = worker.evaluate_recovery_incoming(make_state(220, [('m1', 16, 356)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        dec, det = worker.evaluate_recovery_incoming(make_state(160, [('m1', 16, 356)]), here, escape, 100, lambda s, g: True, 0)
         self.assertEqual(dec, 'retreat')
         self.assertEqual(det['reason'], 'self_hp_not_above_enemy')
-        # Healthy 311/408 vs single lv17 (only 1 level below, 380 HP) -> still retreat
+        # Healthy 311/408 (76.2%) vs single lv17 (-1) or lv19 (+1) -> engage
         dec, _ = worker.evaluate_recovery_incoming(make_state(311, [('m1', 17, 380)]), here, escape, 100, lambda s, g: True, 0)
-        self.assertEqual(dec, 'retreat')
-        # Healthy 311/408 vs two mobs (356 + 330 HP) -> retreat
-        dec, _ = worker.evaluate_recovery_incoming(make_state(311, [('m1', 16, 356), ('m2', 15, 330)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        dec, _ = worker.evaluate_recovery_incoming(make_state(311, [('m1', 19, 440)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual(dec, 'engage')
+        # Healthy 311/408 (76.2% >= 65%) vs TWO ordinary mobs -> fight back; injured 220/408 (< 65%) vs two mobs -> retreat
+        dec, det = worker.evaluate_recovery_incoming(make_state(311, [('m1', 16, 356), ('m2', 15, 330)]), here, escape, 100, lambda s, g: True, 0)
+        self.assertEqual((dec, det['reason']), ('engage', 'healthy_two_ordinary_attackers'))
+        dec, _ = worker.evaluate_recovery_incoming(make_state(220, [('m1', 16, 356), ('m2', 15, 330)]), here, escape, 100, lambda s, g: True, 0)
         self.assertEqual(dec, 'retreat')
         # Injured 265/408 vs wounded lv14 (187 HP) -> engage via HP advantage
         dec, det = worker.evaluate_recovery_incoming(make_state(265, [('m1', 14, 187)]), here, escape, 100, lambda s, g: True, 0)
@@ -433,6 +439,10 @@ class ReusableRectangleTests(unittest.TestCase):
              'movement': {'position_xyzo': [-2514.0, -1850.0, 93.0, 0.0]}},
             {'guid': 'hawk_unreviewed', 'type_id': 3, 'entry': 3424, 'level': 22, 'rank': 0, 'health': 540,
              'movement': {'position_xyzo': [-2525.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'hawk_unreviewed_close', 'type_id': 3, 'entry': 3424, 'level': 22, 'rank': 0, 'health': 540,
+             'movement': {'position_xyzo': [-2520.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'hawk_overlevel', 'type_id': 3, 'entry': 3424, 'level': 23, 'rank': 0, 'health': 600,
+             'movement': {'position_xyzo': [-2525.0, -1850.0, 93.0, 0.0]}},
         ]
         state = {'self': {'level': 21}, 'visible_objects': objs}
         recs = {r['neighbor']: r for r in evaluate(state, target, here, 0, rows, set(), True)}
@@ -440,7 +450,10 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertTrue(recs['courser_close']['blocked'])
         self.assertFalse(recs['liz_far']['blocked'])
         self.assertTrue(recs['liz_close']['blocked'])
-        self.assertTrue(recs['hawk_unreviewed']['blocked'])
+        # Unreviewed ordinary +1 mob uses real 18+1+3=22yd envelope (not blocked at 25yd, blocked at 20yd); +2 still blocked at 30yd
+        self.assertFalse(recs['hawk_unreviewed']['blocked'])
+        self.assertTrue(recs['hawk_unreviewed_close']['blocked'])
+        self.assertTrue(recs['hawk_overlevel']['blocked'])
 
     def test_dispatch_guard_allows_bounded_add_self_defense_but_blocks_voluntary_blocked_exit(self):
         orig = (worker.RUN, worker.PLAN)
@@ -559,9 +572,9 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertEqual((dec, det['reason']), ('engage', 'healthy_single_lower_level_attacker'))
         dec, _ = worker.evaluate_recovery_incoming(make_state(301, 3245, 16, 356), here, escape, 100, lambda s, g: True, 0)
         self.assertEqual(dec, 'engage')
-        # s8 (56.6% vs lv16) and s4 (37.6% vs lv16) must still retreat safely
+        # s8 (56.6% >= 45% vs lv16 -3) now fights back; s4 (37.6% < 45% vs lv16) still retreats safely
         dec, _ = worker.evaluate_recovery_incoming(make_state(245, 3245, 16, 356), here, escape, 100, lambda s, g: True, 0)
-        self.assertEqual(dec, 'retreat')
+        self.assertEqual(dec, 'engage')
         dec, _ = worker.evaluate_recovery_incoming(make_state(163, 3256, 16, 356), here, escape, 100, lambda s, g: True, 0)
         self.assertEqual(dec, 'retreat')
         # s3 seq 2780: valid lv17 prowler whose stale pre-charge position is 47.1 yd away must engage, not attacker_ineligible

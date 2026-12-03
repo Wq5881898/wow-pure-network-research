@@ -239,7 +239,7 @@ def preflight_stage(
     min_dur = float(min_durability if min_durability is not None else spec.get('min_durability_ratio', 0.30))
     if db.get('online'):
         blockers.append('db_online')
-    if db.get('flags'):
+    if int(db.get('flags') or 0) & ~0x20:  # allow PLAYER_FLAGS_RESTING (0x20) at camp/inn anchors
         blockers.append(f"db_flags_nonzero:{db.get('flags')}")
     lv = int(db.get('level', 0))
     if stop_lv and lv >= stop_lv:

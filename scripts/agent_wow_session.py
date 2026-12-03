@@ -411,7 +411,8 @@ class PureNetworkBackend:
     @timed_operation('navigation_query', lambda start, destination: {
         'start': list(start)[:3], 'destination': list(destination)[:3]})
     def _nav(self, start, destination):
-        args = [str(NAV), MMAPS, '1', *map(str, list(start)[:3]), *map(str, list(destination)[:3])]
+        map_id = str(((self.state or {}).get('login') or {}).get('map', 1))
+        args = [str(NAV), MMAPS, map_id, *map(str, list(start)[:3]), *map(str, list(destination)[:3])]
         run = subprocess.run(args, capture_output=True, text=True, timeout=10)
         if run.returncode:
             raise RuntimeError('nav path unavailable: ' + run.stderr)

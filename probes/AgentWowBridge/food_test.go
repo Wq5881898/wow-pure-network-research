@@ -11,7 +11,7 @@ func TestFoodWire(t *testing.T) {
     got, err := foodPayload(r)
     want := []byte{255,23,7,178,1,0,0,8,7,6,5,4,3,2,1,0,0,0,0,0,0,0,0,0}
     if err != nil || !bytes.Equal(got,want) { t.Fatalf("wire %x err %v",got,err) }
-    for _, entry := range []uint32{117,2681,4540,2287,4541,4592,3770,4542} {
+    for _, entry := range []uint32{117,2681,4540,2287,4541,4592,3770,4542,1132,5665,5668,46099,18796,18797,18798} {
         r.Entry=entry; r.Bag=19; r.Slot=0
         if _,err:=foodPayload(r); err!=nil { t.Fatal(err) }
     }

@@ -18,37 +18,67 @@ var allowedWarriorSpells = map[uint32]bool{
 	6673:  false, // Battle Shout (Rank 1)
 	5242:  false, // Battle Shout (Rank 2)
 	6192:  false, // Battle Shout (Rank 3)
+	11549: false, // Battle Shout (Rank 4, lv32)
 	20572: false, // Blood Fury (Orc Racial)
 	2687:  false, // Bloodrage
+	18499: false, // Berserker Rage (lv32)
 	6343:  false, // Thunder Clap (Rank 1)
 	8198:  false, // Thunder Clap (Rank 2)
+	8204:  false, // Thunder Clap (Rank 3, lv28)
+	8205:  false, // Thunder Clap (Rank 4, lv38)
 	1160:  false, // Demoralizing Shout (Rank 1)
 	6190:  false, // Demoralizing Shout (Rank 2)
+	11554: false, // Demoralizing Shout (Rank 3, lv34)
 	2565:  false, // Shield Block
+	871:   false, // Shield Wall (lv28)
 	20230: false, // Retaliation
 	1161:  false, // Challenging Shout
+	1680:  false, // Whirlwind (lv36)
 	2457:  false, // Battle Stance
+	// Orc Wolf Ground Mounts (Spell.dbc verified: lv20 60% & lv40 100%)
+	580:   false, // Timber Wolf
+	6653:  false, // Dire Wolf
+	6654:  false, // Brown Wolf
+	64658: false, // Black Wolf
+	23250: false, // Swift Brown Wolf
+	23251: false, // Swift Timber Wolf
+	23252: false, // Swift Gray Wolf
 	// Unit-targeted melee abilities
 	78:    true, // Heroic Strike (Rank 1)
 	284:   true, // Heroic Strike (Rank 2)
 	285:   true, // Heroic Strike (Rank 3)
 	1608:  true, // Heroic Strike (Rank 4)
+	11564: true, // Heroic Strike (Rank 5, lv32)
+	11565: true, // Heroic Strike (Rank 6, lv40)
 	772:   true, // Rend (Rank 1)
 	6546:  true, // Rend (Rank 2)
 	6547:  true, // Rend (Rank 3)
+	6548:  true, // Rend (Rank 4, lv30)
+	11572: true, // Rend (Rank 5, lv40)
 	34428: true, // Victory Rush
 	7384:  true, // Overpower
 	5308:  true, // Execute (Rank 1)
+	20658: true, // Execute (Rank 2, lv32)
+	20660: true, // Execute (Rank 3, lv40)
+	12294: true, // Mortal Strike (Rank 1, lv40)
+	1464:  true, // Slam (Rank 1, lv30)
+	8820:  true, // Slam (Rank 2, lv38)
 	845:   true, // Cleave (Rank 1)
+	7369:  true, // Cleave (Rank 2, lv30)
+	11608: true, // Cleave (Rank 3, lv40)
 	6572:  true, // Revenge (Rank 1)
 	6574:  true, // Revenge (Rank 2)
+	7379:  true, // Revenge (Rank 3, lv34)
+	23922: true, // Shield Slam (Rank 1, lv40)
 	72:    true, // Shield Bash
+	6552:  true, // Pummel (lv38)
 	694:   true, // Mocking Blow
 	676:   true, // Disarm
 	5246:  true, // Intimidating Shout
 	1715:  true, // Hamstring
 	100:   true, // Charge (Rank 1)
 	6178:  true, // Charge (Rank 2)
+	20252: true, // Intercept (lv30)
 }
 
 // CMSG_CAST_SPELL (0x12e): SpellHandler.cpp:384 & SpellCastTargets::Read.

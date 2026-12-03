@@ -46,8 +46,8 @@ def prepare(spec, output):
     if spec.get('cycle_patrol') and not patrol:
         raise ValueError('cycle_patrol requires explicit ordered patrol coordinates')
     if spec.get('cycle_patrol'):
-        if spec.get('map', 1) != 1:
-            raise ValueError('this surface planner uses map 1')
+        if int(spec.get('map', 1)) not in (0, 1):
+            raise ValueError('this surface planner supports map 0 or 1')
         if spec.get('continuous_grind'):
             raise ValueError('cycle_patrol cannot bypass contact and exit checks')
         if not spec.get('reviewed_surface'):
@@ -58,9 +58,9 @@ def prepare(spec, output):
         spec.setdefault('reapproaches', 3)
 
     if spec.get('database_targets'):
-        map_id = spec.get('map', 1)
-        if map_id != 1:
-            raise ValueError('this surface planner uses map 1')
+        map_id = int(spec.get('map', 1))
+        if map_id not in (0, 1):
+            raise ValueError('this surface planner supports map 0 or 1')
         area = plan(spec, map_id, spec['start_level'])
         if not area['suggested_entries']:
             raise ValueError('no eligible spawn entries in the selected area')
@@ -319,7 +319,7 @@ def main():
     ps=subprocess.check_output(['ps','-eo','args'],text=True)
     min_hp=int(spec.get('min_start_health',1))
     min_dur=float(spec.get('min_durability_ratio',0.3))
-    if (db['online'] or db['flags'] or not (start_lv <= db['level'] < stop_lv)
+    if (db['online'] or (int(db.get('flags') or 0) & ~0x20) or not (start_lv <= db['level'] < stop_lv)
         or db['health'] < min_hp or db['durability_ratio'] < min_dur
         or math.dist(db['position'], spec['base']['login_anchor']) > .1
         or 'agent-wow-cli' in ps or 'netprobe_idle.py _hold' in ps
