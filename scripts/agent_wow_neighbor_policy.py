@@ -81,7 +81,7 @@ VERIFIED_FRIENDLY_PAIRS = frozenset({
 REVIEWED_NEUTRAL_BEASTS = frozenset({3248, 3426, 3463, 3466, 3818})
 
 
-def evaluate(state, target, here, now, rows, attackers, caught_up):
+def evaluate(state, target, here, now, rows, attackers, caught_up, *, max_defend_level_delta=2):
     records = []
     self_level = state['self']['level']
     for o in state['visible_objects']:
@@ -198,7 +198,8 @@ def evaluate(state, target, here, now, rows, attackers, caught_up):
         else:
             o_lv = o.get('level')
             fightable_ordinary = (
-                isinstance(o_lv, (int, float)) and 1 <= o_lv <= self_level + 1
+                isinstance(o_lv, (int, float))
+                and 1 <= o_lv <= self_level + int(max_defend_level_delta)
                 and q.get('rank', 0) == 0 and o.get('rank', 0) == 0
             )
             aggro = max(5, min(45, (18 if fightable_ordinary else 20) + (o_lv if isinstance(o_lv, (int, float)) else 99) - self_level))

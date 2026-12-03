@@ -112,9 +112,12 @@ class PureNetworkBackend:
     """Contract backend over the pure-network bridge."""
 
     def __init__(self, run_id, self_guid='9', advisory=False, enforce=False,
-                 combat_config=None):
+                 combat_config=None, checkpoint_interval_seconds=5.0):
         self.run_id = run_id
         self.self_guid = self_guid
+        self.checkpoint_interval_seconds = float(checkpoint_interval_seconds)
+        self._last_checkpoint_wall = None
+        self._checkpoint_cursor = -1
         # Advisory records the combat recovery state machine's decisions into
         # the existing evidence without changing dispatch order, outcome
         # strings or start_sent_once semantics. It is opt-in and never
@@ -183,43 +186,75 @@ class PureNetworkBackend:
         self._stream_high_water = max(getattr(self, '_stream_high_water', 0), estimate)
         return self._stream_high_water
 
+    def write_checkpoint(self, *, force=False, now=None):
+        """Write live packet checkpoint, throttled by checkpoint_interval_seconds unless forced."""
+        path = getattr(self, 'checkpoint_path', None)
+        if path is None:
+            return False
+        wall = time.monotonic() if now is None else float(now)
+        interval = float(getattr(self, 'checkpoint_interval_seconds', 5.0))
+        last_wall = getattr(self, '_last_checkpoint_wall', None)
+        if not force and last_wall is not None and interval > 0 and (wall - last_wall) < interval:
+            return False
+        packets = getattr(self, 'packets', None)
+        if packets is None:
+            return False
+        if force and not packets and not path.parent.is_dir():
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            'schema': 1, 'session_id': getattr(self, 'session_id', None),
+            'self_guid': getattr(self, 'self_guid', '9'), 'capture_complete': False,
+            'scope': 'live checkpoint; prefix only', 'packets': packets,
+        }))
+        self._last_checkpoint_wall = wall
+        self._checkpoint_cursor = getattr(self, 'cursor', len(packets))
+        return True
+
     @timed_operation('receive_decode_checkpoint')
     def drain(self):
         process_evidence = session_process_evidence(self.session)
         cursor_before_poll = self.cursor
         caught_up = False
-        for _ in range(32):
-            reply = self.rpc('bridge.poll', {'after': str(self.cursor), 'limit': 128})
-            if 'error' in reply:
-                raise RuntimeError('bridge poll failed; cached world state is unusable')
-            body = reply['result']
-            if body.get('gap'):
-                raise RuntimeError('capture gap')
-            if self.session_id and body['sessionId'] != self.session_id:
-                raise RuntimeError('session mismatch')
-            self.session_id = body['sessionId']
-            for packet in body.get('packets', []):
-                sequence = int(packet['sequence'])
-                if sequence != self.cursor + 1:
-                    raise RuntimeError('sequence gap')
-                self.packets.append({'sequence': sequence, 'monotonic_ms': packet.get('monotonicMs', 0), 'opcode': packet['opcode'], 'payload_base64': packet['payload']})
-                self.cursor = sequence
-            if self.cursor >= int(body.get('lastSequence', 0)):
-                caught_up = True
-                break
-        if not caught_up:
-            raise RuntimeError('receive queue not caught up; cached world state is unusable')
-        process_evidence = session_process_evidence(self.session)
-        if self.incremental is None:
-            self.incremental = IncrementalWorld(self.session_id, self.self_guid)
-        decoded = self.incremental.apply(self.packets[self.incremental_cursor:])
-        if not hasattr(self, 'connection_evidence'):
-            self.connection_evidence = ConnectionEvidence()
-        self.connection_evidence.update(
-            self.session_id, self.packets[self.incremental_cursor:])
-        self.incremental_cursor = len(self.packets)
-        if decoded['errors']:
-            raise RuntimeError('world state decode error: ' + str(decoded['errors']))
+        try:
+            for _ in range(32):
+                reply = self.rpc('bridge.poll', {'after': str(self.cursor), 'limit': 128})
+                if 'error' in reply:
+                    raise RuntimeError('bridge poll failed; cached world state is unusable')
+                body = reply['result']
+                if body.get('gap'):
+                    raise RuntimeError('capture gap')
+                if self.session_id and body['sessionId'] != self.session_id:
+                    raise RuntimeError('session mismatch')
+                self.session_id = body['sessionId']
+                for packet in body.get('packets', []):
+                    sequence = int(packet['sequence'])
+                    if sequence != self.cursor + 1:
+                        raise RuntimeError('sequence gap')
+                    self.packets.append({'sequence': sequence, 'monotonic_ms': packet.get('monotonicMs', 0), 'opcode': packet['opcode'], 'payload_base64': packet['payload']})
+                    self.cursor = sequence
+                if self.cursor >= int(body.get('lastSequence', 0)):
+                    caught_up = True
+                    break
+            if not caught_up:
+                raise RuntimeError('receive queue not caught up; cached world state is unusable')
+            process_evidence = session_process_evidence(self.session)
+            if self.incremental is None:
+                self.incremental = IncrementalWorld(self.session_id, self.self_guid)
+            decoded = self.incremental.apply(self.packets[self.incremental_cursor:])
+            if not hasattr(self, 'connection_evidence'):
+                self.connection_evidence = ConnectionEvidence()
+            self.connection_evidence.update(
+                self.session_id, self.packets[self.incremental_cursor:])
+            self.incremental_cursor = len(self.packets)
+            if decoded['errors']:
+                raise RuntimeError('world state decode error: ' + str(decoded['errors']))
+        except Exception:
+            try:
+                self.write_checkpoint(force=True)
+            except Exception:
+                pass
+            raise
         poll_wall = time.monotonic()
         if self.cursor != cursor_before_poll:
             self._sample_wall = poll_wall
@@ -231,7 +266,7 @@ class PureNetworkBackend:
             'caught_up': caught_up,
             'scope': 'bridge poll completed; cached self fields may be unchanged'}
         decoded['transport_poll'] = dict(self.last_poll_evidence)
-        self.checkpoint_path.write_text(json.dumps({'schema': 1, 'session_id': self.session_id, 'self_guid': self.self_guid, 'capture_complete': False, 'scope': 'live checkpoint; prefix only', 'packets': self.packets}))
+        self.write_checkpoint(force=False, now=poll_wall)
         self.state = decoded
         if decoded.get('login'):
             self.position_context.update(decoded, self.self_guid, time.monotonic())
@@ -311,6 +346,10 @@ class PureNetworkBackend:
         self._write_trace(capture_complete=self.result.get('status') == 'PASS')
 
     def _write_trace(self, capture_complete):
+        try:
+            self.write_checkpoint(force=True)
+        except Exception:
+            pass
         trace = {'schema': 1, 'session_id': self.session_id, 'self_guid': self.self_guid,
                  'capture_complete': capture_complete,
                  'scope': 'bridge packets polled before logout; not entire session', 'packets': self.packets}

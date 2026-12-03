@@ -288,20 +288,91 @@ def gray_level(player_level):
 def is_gray_mob(mob_level, player_level=18):
     return int(mob_level)<=gray_level(player_level)
 
-def search_hp_ratio():
-    if 'search_hp_ratio' in P:
-        return float(P['search_hp_ratio'])
-    if P.get('engage_on_contact_trial'):
+def search_hp_ratio(spec=None):
+    cfg=P if spec is None else spec
+    if 'search_hp_ratio' in cfg:
+        return float(cfg['search_hp_ratio'])
+    if cfg.get('engage_on_contact_trial'):
         return 0.75
-    if P.get('continuous_grind'):
+    if cfg.get('continuous_grind'):
         return 0.85
     return 1.0
 
-def target_engage_min_ratio(player_level, target_level):
-    base=search_hp_ratio()
-    if not P.get('engage_on_contact_trial'):
-        return base
-    return max(base,0.90) if int(target_level)>=int(player_level)-3 else base
+def target_engage_min_ratio(player_level, target_level, spec=None):
+    cfg=P if spec is None else spec
+    if 'pre_pull_hp_ratio' in cfg and cfg['pre_pull_hp_ratio'] is not None:
+        return max(0.0, min(1.0, float(cfg['pre_pull_hp_ratio'])))
+    return search_hp_ratio(cfg)
+
+DEFAULT_MAX_TARGET_LEVEL_DELTA = 1
+DEFAULT_MAX_DEFEND_LEVEL_DELTA = 2
+DEFAULT_MAX_SIMULTANEOUS_ATTACKERS = 2
+DEFAULT_MULTI_ATTACKER_ENGAGE_MIN_RATIO = 0.65
+DEFAULT_SINGLE_ATTACKER_ENGAGE_RATIOS = {
+    '<=-2': 0.45,
+    '-1': 0.50,
+    '0': 0.55,
+    '1': 0.60,
+    '2': 0.65,
+}
+
+def max_target_level_delta(spec=None):
+    cfg=P if spec is None else spec
+    return int(cfg.get('max_target_level_delta', DEFAULT_MAX_TARGET_LEVEL_DELTA))
+
+def max_defend_level_delta(spec=None):
+    cfg=P if spec is None else spec
+    return int(cfg.get('max_defend_level_delta', DEFAULT_MAX_DEFEND_LEVEL_DELTA))
+
+def max_simultaneous_attackers(spec=None):
+    cfg=P if spec is None else spec
+    return max(1, int(cfg.get('max_simultaneous_attackers', DEFAULT_MAX_SIMULTANEOUS_ATTACKERS)))
+
+def multi_attacker_floor_ratio(spec=None):
+    cfg=P if spec is None else spec
+    return float(cfg.get('multi_attacker_floor_ratio', MULTI_ATTACKER_FLOOR_RATIO))
+
+def multi_attacker_engage_min_ratio(spec=None):
+    cfg=P if spec is None else spec
+    return float(cfg.get('multi_attacker_engage_min_ratio', DEFAULT_MULTI_ATTACKER_ENGAGE_MIN_RATIO))
+
+def single_attacker_engage_ratios(spec=None):
+    cfg=P if spec is None else spec
+    raw=cfg.get('single_attacker_engage_ratios')
+    merged=dict(DEFAULT_SINGLE_ATTACKER_ENGAGE_RATIOS)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if v is None:
+                merged[str(k)] = None
+            else:
+                merged[str(k)] = float(v)
+    return merged
+
+def blockers_all_fightable(blockers, player_level, *, max_defend_delta=None):
+    if not blockers:
+        return False
+    delta = max_defend_level_delta() if max_defend_delta is None else int(max_defend_delta)
+    plv = int(player_level)
+    return all(
+        int(r.get('rank') or 0) == 0
+        and not r.get('high_danger')
+        and isinstance(r.get('level'), (int, float))
+        and 1 <= r['level'] <= plv + delta
+        for r in blockers
+    )
+
+def has_high_danger_blocker(blockers, player_level, *, max_defend_delta=None):
+    if not blockers:
+        return False
+    delta = max_defend_level_delta() if max_defend_delta is None else int(max_defend_delta)
+    plv = int(player_level)
+    return any(
+        int(r.get('rank') or 0) > 0
+        or bool(r.get('high_danger'))
+        or not isinstance(r.get('level'), (int, float))
+        or r['level'] > plv + delta
+        for r in blockers
+    )
 
 TRANSIENT_APPROACH_REASONS=frozenset({
     'reapproach_not_short','reapproach_path_not_short','reapproach_limit','approach_move_rejected',
@@ -660,24 +731,25 @@ def trim_path_to_radius(ps, dest, radius):
 def candidate_identity(o, *, defending=False, player_level=None):
     lo,hi=P.get('level_band',(16,18))
     cur_lv=P.get('start_level',18) if player_level is None else player_level
-    max_delta=int(P.get('max_target_level_delta',1))
+    hunt_delta=max_target_level_delta()
+    defend_delta=max_defend_level_delta()
     if defending:
         lv=o.get('level',99)
-        in_stage=o.get('entry') in P.get('entries',(3248,4127)) and lo<=lv<=hi
-        return (o.get('rank',0)==0 and (in_stage or 1<=lv<=cur_lv+max_delta)
+        return (o.get('rank',0)==0 and 1<=lv<=cur_lv+defend_delta
                 and o.get('health',0)>0 and o.get('guid') not in FAILED_TARGETS and not held(o,route))
     if P.get('skip_gray_mobs') and is_gray_mob(o.get('level',0),cur_lv):
         return False
-    if o.get('level',99) > min(hi, cur_lv + max_delta):
+    if o.get('level',99) > min(hi, cur_lv + hunt_delta):
         return False
     return (o['entry'] in P.get('entries',(3248,4127)) and o.get('rank',0)==0 and lo<=o['level']<=hi
             and o['health']>0 and o['guid'] not in FAILED_TARGETS and not held(o,route))
 
-def allowed(o,pos,here,*,defending=False,player_level=None):
+def allowed(o,pos,here,*,defending=False,player_level=None,allow_outside_here=False):
     band=P.get('target_band')
     radius=float(P.get('attack_radius',30))
     limit=max(radius,30.0) if defending else radius
-    if not (candidate_identity(o,defending=defending,player_level=player_level) and inside(here) and math.dist(here,pos)<=limit):
+    here_ok = True if allow_outside_here else inside(here)
+    if not (candidate_identity(o,defending=defending,player_level=player_level) and here_ok and math.dist(here,pos)<=limit):
         return False
     if defending:
         return True
@@ -1055,7 +1127,8 @@ def effective_combat_floor(state, base_floor, self_guid=None):
     if len(attackers) < 2:
         return int(base_floor), False
     max_hp = int(((state or {}).get('self') or {}).get('max_health') or 0)
-    raised = max(int(base_floor), int(round(max_hp * MULTI_ATTACKER_FLOOR_RATIO))) if max_hp > 0 else int(base_floor)
+    ratio = multi_attacker_floor_ratio()
+    raised = max(int(base_floor), int(round(max_hp * ratio))) if max_hp > 0 else int(base_floor)
     return raised, True
 
 def scan_candidates(state, here, now, excluded, retry_at, clock):
@@ -1099,7 +1172,11 @@ def survey_score(state, here, edge, now, radius):
     return min(scores,default=math.inf)
 
 def reviewed_exit_risks(state, here, ps, target, hostile, now, attackers, endpoint):
-    risks=assess(state,here,ps,None,hostile,now,attackers-{target['guid']},max_level_delta=int(P.get('max_target_level_delta',1)))
+    risks=assess(
+        state,here,ps,None,hostile,now,attackers-{target['guid']},
+        max_level_delta=max_target_level_delta(),
+        max_defend_level_delta=max_defend_level_delta(),
+    )
     if P.get('engage_on_contact_trial'):
         return [r for r in risks if r['blocked'] and r['guid']!=target['guid']]
     refs=[estimated_position(target,now+offset)[0] for offset in (0,2000)]
@@ -1396,7 +1473,11 @@ def score_escape_candidate(cand, origin, anchor, state, hostile, self_guid, now,
     new_adds = 0
     if state and (state.get('transport_poll') or {}).get('caught_up'):
         try:
-            risks = assess(state, orig, cand, None, hostile, now, set(), max_level_delta=int(P.get('max_target_level_delta', 1)))
+            risks = assess(
+                state, orig, cand, None, hostile, now, set(),
+                max_level_delta=max_target_level_delta(),
+                max_defend_level_delta=max_defend_level_delta(),
+            )
         except RuntimeError:
             risks = []
         for r in risks:
@@ -1657,6 +1738,12 @@ def in_session_resume_enabled(spec=None):
         and not cfg.get('return_only')
     )
 
+def field_leash_resume_enabled(spec=None):
+    cfg=P if spec is None else spec
+    if 'field_leash_resume' in cfg and cfg['field_leash_resume'] is not None:
+        return bool(cfg['field_leash_resume'])
+    return in_session_resume_enabled(cfg)
+
 def can_resume_in_session(
     *,
     enabled,
@@ -1672,6 +1759,7 @@ def can_resume_in_session(
     self_state,
     has_valid_escape,
     has_corridor,
+    allow_zero_kill_first_resume=False,
 ):
     if not enabled:
         return False,'disabled'
@@ -1681,7 +1769,7 @@ def can_resume_in_session(
         return False,'stop_not_resumable'
     if int(kills)>=int(max_kills):
         return False,'max_kills_reached'
-    if int(kills)<=int(last_resume_kills):
+    if int(kills)<=int(last_resume_kills) and not (allow_zero_kill_first_resume and int(resumes_done)==0):
         return False,'no_kill_since_last_resume'
     if int(resumes_done)>=int(max_resumes):
         return False,'max_resumes_reached'
@@ -1695,6 +1783,362 @@ def can_resume_in_session(
     if not has_valid_escape or not has_corridor:
         return False,'missing_escape_or_corridor'
     return True,'eligible'
+
+def nearest_point_in_bounds(here, rects, *, margin=2.0):
+    """Return the closest point inside `rects` (inset by `margin` when possible) to `here`."""
+    hx, hy, hz = float(here[0]), float(here[1]), float(here[2])
+    best = None
+    best_dist = math.inf
+    for r in rects or ():
+        x0, x1, y0, y1 = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+        mx = min(float(margin), max(0.0, (x1 - x0) * 0.25))
+        my = min(float(margin), max(0.0, (y1 - y0) * 0.25))
+        cx = min(max(hx, x0 + mx), x1 - mx)
+        cy = min(max(hy, y0 + my), y1 - my)
+        d = math.hypot(cx - hx, cy - hy)
+        if d < best_dist:
+            best_dist = d
+            best = [cx, cy, hz]
+    return best
+
+def return_inside_bounds(
+    *,
+    here,
+    rects,
+    inside_fn,
+    surface_fn,
+    assess_path_fn,
+    move_fn,
+    drain_fn,
+    get_pos,
+    goal=None,
+    escape=None,
+    extra_candidates=None,
+):
+    """When outside `bounds`, Detour-navigate back to the nearest safe in-bounds point keeping escape bound."""
+    start_pos = list(here[:3])
+    if inside_fn(start_pos):
+        return True, {'status': 'already_inside', 'actual': start_pos}
+    cands = []
+    for margin in (2.0, 5.0, 0.5):
+        pt = nearest_point_in_bounds(start_pos, rects, margin=margin)
+        if pt is not None and all(math.dist(pt, c) > 0.5 for c in cands):
+            cands.append(pt)
+    if escape and escape.get('points'):
+        in_esc = [xyz(p) for p in escape['points'] if inside_fn(xyz(p))]
+        if in_esc:
+            near_esc = min(in_esc, key=lambda p: math.dist(start_pos, p))
+            if all(math.dist(near_esc, c) > 0.5 for c in cands):
+                cands.append(near_esc)
+    for pt in extra_candidates or ():
+        p3 = list(pt[:3])
+        if inside_fn(p3) and all(math.dist(p3, c) > 0.5 for c in cands):
+            cands.append(p3)
+    if goal is not None:
+        g3 = list(goal[:3])
+        if inside_fn(g3) and all(math.dist(g3, c) > 0.5 for c in cands):
+            cands.append(g3)
+    attempts = []
+    fallback_pass = None
+    for dest in cands:
+        try:
+            ps = surface_fn(start_pos, dest)
+        except Exception as exc:
+            attempts.append({'target': dest, 'status': 'nav_rejected', 'reason': repr(exc)})
+            continue
+        if not ps or not inside_fn(xyz(ps[-1])):
+            attempts.append({'target': dest, 'status': 'endpoint_outside'})
+            continue
+        st = drain_fn()
+        if assess_path_fn(st, start_pos, ps, None, allow_pass_fightable=False):
+            moved = move_fn(ps, 'return_to_bounds', allow_pass_fightable=False)
+            actual = list(get_pos()[:3])
+            if inside_fn(actual):
+                return True, {'status': 'returned_to_bounds', 'origin': start_pos, 'target': dest, 'actual': actual, 'pass_through': False, 'attempts': attempts}
+            attempts.append({'target': dest, 'status': 'move_stopped', 'moved': moved, 'actual': actual})
+            if math.dist(actual, start_pos) > 0.15:
+                return False, {'status': 'partial_return_to_bounds', 'origin': start_pos, 'target': dest, 'actual': actual, 'attempts': attempts}
+        elif fallback_pass is None and assess_path_fn(st, start_pos, ps, None, allow_pass_fightable=True):
+            fallback_pass = (dest, ps)
+            attempts.append({'target': dest, 'status': 'deferred_fightable_pass_through'})
+        else:
+            attempts.append({'target': dest, 'status': 'high_danger_blocked'})
+    if fallback_pass is not None:
+        dest, ps = fallback_pass
+        st = drain_fn()
+        if assess_path_fn(st, start_pos, ps, None, allow_pass_fightable=True):
+            moved = move_fn(ps, 'return_to_bounds', allow_pass_fightable=True)
+            actual = list(get_pos()[:3])
+            if inside_fn(actual):
+                return True, {'status': 'returned_to_bounds', 'origin': start_pos, 'target': dest, 'actual': actual, 'pass_through': True, 'attempts': attempts}
+            return False, {'status': 'move_stopped_pass_through', 'origin': start_pos, 'target': dest, 'actual': actual, 'moved': moved, 'attempts': attempts}
+    return False, {'status': 'no_safe_return_path', 'origin': start_pos, 'attempts': attempts}
+
+def evaluate_patrol_hold_safety(state, actual, escape, *, assess_path_fn, scan_fn, healthy_search_fn, clear_blockers_fn=None, last_blockers=None):
+    """Evaluate patrol_hold tick: never trigger unsafe hold for non-combat fightable ordinary blockers."""
+    if not healthy_search_fn(state) or not escape or math.dist(escape['origin'], actual) > .15:
+        return 'unsafe_hold', False, None
+    pt = points([actual])
+    if not assess_path_fn(state, actual, pt, None, allow_pass_fightable=False):
+        if clear_blockers_fn is not None:
+            unlocked = clear_blockers_fn(last_blockers)
+            if unlocked and scan_fn(state, actual):
+                return 'eligible_target', True, {'unlocked': unlocked}
+        if scan_fn(state, actual):
+            return 'eligible_target', True, None
+        # Only high-danger mobs (elite or > self_lv + max_defend_level_delta) make a non-combat hold unsafe.
+        if assess_path_fn(state, actual, pt, None, allow_pass_fightable=True):
+            return 'fightable_blocker_pass_through', True, None
+        return 'unsafe_hold', False, None
+    if scan_fn(state, actual):
+        return 'eligible_target', True, None
+    return 'continue', True, None
+
+def is_field_leash_safe(state, here, *, self_guid, hostile, now_ms, max_level_delta=None, max_defend_delta=None):
+    """Authoritative out-of-combat + immediate threat check for stopping retreat in the field."""
+    me = (state or {}).get('self') or {}
+    poll = (state or {}).get('transport_poll') or {}
+    if not poll.get('caught_up') or (state or {}).get('errors'):
+        return False, 'transport_or_errors'
+    if me.get('ghost') or (me.get('health') or 0) <= 0:
+        return False, 'dead_or_ghost'
+    if not level_in_stage(me.get('level', 0)):
+        return False, 'level_out_of_stage'
+    if me.get('in_combat') is not False:
+        return False, 'still_in_combat'
+    if active_attackers(state, self_guid):
+        return False, 'active_attackers'
+    if directed_attacker_ids(state, self_guid):
+        return False, 'directed_attackers'
+    hunt_d = max_target_level_delta() if max_level_delta is None else int(max_level_delta)
+    def_d = max_defend_level_delta() if max_defend_delta is None else int(max_defend_delta)
+    risks = assess(
+        state, here[:3], [dict(zip(('x', 'y', 'z'), here[:3]))], None, hostile, now_ms, set(),
+        max_level_delta=hunt_d, max_defend_level_delta=def_d, allow_pass_fightable=False,
+    )
+    if any(r.get('blocked') for r in risks):
+        return False, 'immediate_hostile_threat'
+    return True, 'leashed_and_safe'
+
+def execute_field_leash_retreat_and_resume(
+    *,
+    reason,
+    kills_so_far,
+    anchor,
+    self_guid,
+    hostile,
+    deadline,
+    stop_requested,
+    get_pos,
+    set_pos,
+    get_escape,
+    set_escape,
+    drain_fn,
+    rpc_fn,
+    stream_now_fn,
+    wait_recovery_fn,
+    return_to_bounds_fn,
+    inside_fn,
+    hamstring_before_fn=None,
+    hamstring_mid_fn=None,
+    needs_hamstring_chunk_fn=None,
+    fallback_anchor_resume_fn=None,
+    record_move_fn=None,
+    max_level_delta=None,
+    max_defend_delta=None,
+    target_hp_ratio=0.75,
+    leash_confirm_seconds=1.0,
+    leash_confirm_polls=2,
+    min_post_recovery_seconds=60.0,
+    max_re_retreats=3,
+    clock=time.monotonic,
+    wall_clock=time.time,
+    sleep=time.sleep,
+):
+    """Chunked retreat along escape['points']; stop in place as soon as authoritative leash+safety is confirmed."""
+    t0 = clock()
+    rec = {
+        'epoch': wall_clock(),
+        'mode': 'field_leash',
+        'reason': reason,
+        'kills_so_far': int(kills_so_far),
+        'origin': list(get_pos()[:3]),
+        'status': 'started',
+        'chunks_retreated': 0,
+        'distance_retreated': 0.0,
+        'leashed_in_field': False,
+        'leash_position': None,
+        'reached_anchor': False,
+        're_retreats': 0,
+        'retreat_seconds': 0.0,
+        'recovery_seconds': 0.0,
+        'return_to_bounds_seconds': 0.0,
+        'total_seconds': 0.0,
+    }
+    def finish(status, **extra):
+        rec['status'] = status
+        rec['total_seconds'] = round(max(0.0, clock() - t0), 2)
+        rec.update(extra)
+        return status in ('resumed_in_field', 'resumed_incoming_engage', 'resumed'), rec
+
+    def _fallback_to_anchor(why):
+        if fallback_anchor_resume_fn is None:
+            return finish(why)
+        resumed, anchor_rec = fallback_anchor_resume_fn()
+        rec['fallback_to_anchor'] = True
+        rec['fallback_reason'] = why
+        rec['anchor_resume'] = anchor_rec
+        if resumed:
+            return finish('resumed', actual=anchor_rec.get('actual', list(get_pos()[:3])))
+        return finish(anchor_rec.get('status') or why)
+
+    cur_state = drain_fn()
+    me = (cur_state or {}).get('self') or {}
+    if (me.get('health') or 0) <= 0 or me.get('ghost'):
+        raise RuntimeError('corpse recovery required')
+    if hamstring_before_fn is not None and should_cast_pre_retreat_hamstring(
+        get_pos()[:3], anchor[:3], in_combat=me.get('in_combat') is True
+    ):
+        hamstring_before_fn(cur_state)
+        cur_state = drain_fn()
+    rpc_fn('bridge.stop_attack', {})
+
+    require_step = (reason == 'unsafe hold')
+    for _attempt in range(max(0, int(max_re_retreats)) + 1):
+        t_ret = clock()
+        attempt_start_chunks = rec['chunks_retreated']
+        escape = get_escape()
+        max_steps = max(len((escape or {}).get('points') or ()) + 20, 200)
+        for _ in range(max_steps):
+            if stop_requested.get('reason'):
+                rec['retreat_seconds'] = round(rec['retreat_seconds'] + max(0.0, clock() - t_ret), 2)
+                return finish('aborted_stop_requested', stop_reason=stop_requested['reason'])
+            here = list(get_pos()[:3])
+            if math.dist(here, anchor[:3]) <= 0.2:
+                rec['reached_anchor'] = True
+                break
+            if not (require_step and rec['chunks_retreated'] == attempt_start_chunks):
+                ok_now, _why = is_field_leash_safe(
+                    cur_state, here, self_guid=self_guid, hostile=hostile, now_ms=stream_now_fn(),
+                    max_level_delta=max_level_delta, max_defend_delta=max_defend_delta,
+                )
+                if ok_now:
+                    c_start = clock()
+                    c_polls = 1
+                    step_wait = max(0.25, float(leash_confirm_seconds) / max(1, int(leash_confirm_polls)))
+                    while c_polls < int(leash_confirm_polls) or (clock() - c_start) < float(leash_confirm_seconds):
+                        if stop_requested.get('reason'):
+                            rec['retreat_seconds'] = round(rec['retreat_seconds'] + max(0.0, clock() - t_ret), 2)
+                            return finish('aborted_stop_requested', stop_reason=stop_requested['reason'])
+                        rem = float(leash_confirm_seconds) - (clock() - c_start)
+                        sleep(min(step_wait, max(0.05, rem)))
+                        cur_state = drain_fn()
+                        me_c = (cur_state or {}).get('self') or {}
+                        if (me_c.get('health') or 0) <= 0 or me_c.get('ghost'):
+                            raise RuntimeError('corpse recovery required')
+                        ok_again, _why2 = is_field_leash_safe(
+                            cur_state, here, self_guid=self_guid, hostile=hostile, now_ms=stream_now_fn(),
+                            max_level_delta=max_level_delta, max_defend_delta=max_defend_delta,
+                        )
+                        if not ok_again:
+                            ok_now = False
+                            break
+                        c_polls += 1
+                    if ok_now:
+                        rec['leashed_in_field'] = True
+                        rec['leash_position'] = list(here)
+                        break
+            escape = get_escape()
+            if not escape:
+                rec['reached_anchor'] = math.dist(here, anchor[:3]) <= 0.25
+                break
+            if (needs_hamstring_chunk_fn is not None
+                    and ((cur_state or {}).get('self') or {}).get('in_combat') is True
+                    and needs_hamstring_chunk_fn(cur_state, here)):
+                seg_cap, tot_cap = 12, RETREAT_HAMSTRING_CHUNK_YARDS
+            else:
+                seg_cap, tot_cap = 12, RETREAT_FAST_CHUNK_YARDS
+            chunks = return_chunks(escape['points'], here, escape['safe_anchor'], max_segment=seg_cap, max_total=tot_cap)
+            if not chunks:
+                rec['reached_anchor'] = math.dist(here, anchor[:3]) <= 0.25
+                break
+            chunk = chunks[0]
+            assert _chunk_ok(chunk, here)
+            reply = rpc_fn('bridge.follow_path', {'points': chunk, 'run': True})
+            land = (reply.get('result') or {}).get('submittedPosition')
+            if not land:
+                raise RuntimeError('field leash recovery command not accepted')
+            actual = list(land[:3])
+            set_pos(land)
+            if math.dist(actual, xyz(chunk[-1])) > 0.1:
+                raise RuntimeError('partial field leash recovery endpoint; retain owner')
+            suffix = [p for tail in chunks[1:] for p in tail]
+            new_escape = dict(escape, origin=actual, points=points([actual]) + suffix)
+            set_escape(new_escape)
+            rec['chunks_retreated'] += 1
+            rec['distance_retreated'] = round(rec['distance_retreated'] + math.dist(here, actual), 2)
+            if record_move_fn is not None:
+                record_move_fn('field_leash_retreat', here, chunk, actual)
+            cur_state = drain_fn()
+            me_s = (cur_state or {}).get('self') or {}
+            if (me_s.get('health') or 0) <= 0 or me_s.get('ghost'):
+                raise RuntimeError('corpse recovery required')
+            if (hamstring_mid_fn is not None and me_s.get('in_combat') is True
+                    and math.dist(actual, escape['safe_anchor']) > 0.2):
+                hamstring_mid_fn(cur_state, here, actual)
+                cur_state = drain_fn()
+            if not suffix:
+                rec['reached_anchor'] = math.dist(actual, anchor[:3]) <= 0.25
+                break
+        rec['retreat_seconds'] = round(rec['retreat_seconds'] + max(0.0, clock() - t_ret), 2)
+
+        if rec['reached_anchor'] or not rec['leashed_in_field']:
+            return _fallback_to_anchor('reached_anchor_without_field_leash')
+
+        # Leashed and safe in the field! Heal in place to search_hp_ratio().
+        t_rec = clock()
+        rec_status, rec_detail = wait_recovery_fn(
+            min(deadline, clock() + 45.0),
+            target_ratio=target_hp_ratio,
+            allow_incoming=True,
+            allow_outside_bounds=True,
+        )
+        rec['recovery_seconds'] = round(rec['recovery_seconds'] + max(0.0, clock() - t_rec), 2)
+        if rec_status == 'stop_requested':
+            return finish('aborted_stop_requested', stop_reason=stop_requested.get('reason'))
+        if rec_status == 'incoming_engage':
+            return finish('resumed_incoming_engage', actual=list(get_pos()[:3]), recovery_detail=rec_detail)
+        if rec_status == 'incoming_retreat':
+            rec['re_retreats'] += 1
+            rec['leashed_in_field'] = False
+            require_step = True
+            cur_state = drain_fn()
+            rpc_fn('bridge.stop_attack', {})
+            continue
+        if rec_status != 'ready':
+            return _fallback_to_anchor(f'field_recovery_{rec_status}')
+        if deadline - clock() < float(min_post_recovery_seconds):
+            return finish('aborted_deadline')
+
+        here_after = list(get_pos()[:3])
+        if not inside_fn(here_after):
+            t_retb = clock()
+            ok_bounds, bounds_rec = return_to_bounds_fn()
+            rec['return_to_bounds_seconds'] = round(rec['return_to_bounds_seconds'] + max(0.0, clock() - t_retb), 2)
+            rec['return_to_bounds'] = bounds_rec
+            if not ok_bounds:
+                st_b = drain_fn()
+                me_b = (st_b or {}).get('self') or {}
+                if me_b.get('in_combat') is not False or directed_attacker_ids(st_b, self_guid):
+                    rec['re_retreats'] += 1
+                    rec['leashed_in_field'] = False
+                    require_step = False
+                    cur_state = st_b
+                    rpc_fn('bridge.stop_attack', {})
+                    continue
+                return _fallback_to_anchor('aborted_return_to_bounds')
+        return finish('resumed_in_field', actual=list(get_pos()[:3]))
+    return _fallback_to_anchor('max_re_retreats_exceeded')
 
 def execute_anchor_retreat_and_resume(
     *,
@@ -1793,25 +2237,31 @@ def execute_anchor_retreat_and_resume(
     rebind_escape_to_back_fn(here)
     return finish('resumed',actual=here)
 
-def single_attacker_engage_min_ratio(player_lv, attacker_lv):
+def single_attacker_engage_min_ratio(player_lv, attacker_lv, spec=None):
     """Minimum self HP ratio to stand and fight a single ordinary incoming attacker when self_hp <= enemy_hp."""
-    delta=int(attacker_lv)-int(player_lv)
-    if delta<=-2:
+    cfg = P if spec is None else spec
+    delta = int(attacker_lv) - int(player_lv)
+    max_def = max_defend_level_delta(cfg)
+    if delta > max_def:
+        return None
+    ratios = single_attacker_engage_ratios(cfg)
+    if delta <= -2:
+        for key in (str(delta), '<=-2', '-2'):
+            if key in ratios:
+                return ratios[key]
         return 0.45
-    if delta==-1:
-        return 0.50
-    if delta==0:
-        return 0.55
-    if delta==1:
-        return 0.60
-    return None
+    for key in (str(delta), f'+{delta}' if delta > 0 else str(delta)):
+        if key in ratios:
+            return ratios[key]
+    return min(0.85, 0.55 + 0.05 * max(0, delta))
 
-def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms):
+def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms, *, allow_outside_bounds=False):
     self_guid=current_char_guid()
     me=state['self']; ids=directed_attacker_ids(state,self_guid)
     poll=state.get('transport_poll') or {}
+    here_ok = True if allow_outside_bounds else inside(here)
     if (not level_in_stage(me.get('level',0)) or me.get('ghost') or me.get('health',0)<=health_floor
-        or state.get('errors') or not poll.get('caught_up') or not inside(here)
+        or state.get('errors') or not poll.get('caught_up') or not here_ok
         or not escape or math.dist(escape['origin'],here[:3])>.15):
         return 'retreat',{'reason':'unsafe_recovery_state','self_hp':me.get('health'),'health_floor':health_floor}
     if not ids:
@@ -1839,10 +2289,13 @@ def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, 
         if min_ratio is not None and self_hp>=min_ratio*max_hp:
             reason='healthy_single_lower_level_attacker' if atk_lv<=player_lv-2 else 'healthy_single_near_level_attacker'
             return 'engage',{**detail,'reason':reason,'min_ratio':min_ratio}
-    elif len(attackers)==2:
+    elif 2<=len(attackers)<=max_simultaneous_attackers():
         max_atk_lv=max(int(u.get('level',player_lv)) for u in attackers)
-        if max_atk_lv<=player_lv+1 and self_hp>=0.65*max_hp:
-            return 'engage',{**detail,'reason':'healthy_two_ordinary_attackers','min_ratio':0.65}
+        any_elite=any(int(u.get('rank') or 0)>0 for u in attackers)
+        multi_ratio=multi_attacker_engage_min_ratio()
+        if not any_elite and max_atk_lv<=player_lv+max_defend_level_delta() and self_hp>=multi_ratio*max_hp:
+            reason='healthy_two_ordinary_attackers' if len(attackers)==2 else 'healthy_multi_ordinary_attackers'
+            return 'engage',{**detail,'reason':reason,'min_ratio':multi_ratio}
     return 'retreat',{**detail,'reason':'self_hp_not_above_enemy'}
 
 
@@ -1850,15 +2303,21 @@ def incoming_contact_status(state, here, target, attackers, escape, hostile, now
     self_guid=current_char_guid()
     me=state['self']
     if (not state.get('transport_poll',{}).get('caught_up') or state.get('errors')
-        or me.get('in_combat') is not True or me.get('ghost') or not level_in_stage(me.get('level',0))
-        or me['health']<.7*me['max_health']):return 'unsafe incoming state',None
+        or me.get('in_combat') is not True or me.get('ghost') or not level_in_stage(me.get('level',0))):
+        return 'unsafe incoming state',None
     if not target or attackers!={target['guid']}:return 'incoming attacker mismatch',None
     ref,source=estimated_position(target,now)
-    if not allowed(target,ref,here,player_level=me.get('level')):return 'incoming target ineligible',None
+    if not allowed(target,ref,here,defending=True,player_level=me.get('level'),allow_outside_here=True):
+        return 'incoming target ineligible',None
+    min_ratio=single_attacker_engage_min_ratio(me.get('level',0),target.get('level',me.get('level',0)))
+    if min_ratio is None:
+        return 'unsafe incoming state',None
+    if me['health']<=combat_floor() or me['health']<min_ratio*me['max_health']:
+        return 'unsafe incoming state',None
     if not escape or math.dist(escape['origin'],here)>.15:return 'incoming escape origin mismatch',None
     distance=math.dist(here,ref)
-    risks=reviewed_exit_risks(state,here,escape['points'],target,hostile,now,attackers,anchor)
-    if risks:return 'incoming escape live risk',{'distance':distance,'blockers':risks}
+    # Already engaged by a fightable attacker during approach: fight directly instead of
+    # rejecting over unrelated distant mobs along the retreat path.
     if distance<=5:return 'contact',{'distance':distance}
     motion=target.get('server_motion') or {}
     if (motion.get('facing_guid')==self_guid and source=='linear receive-time estimate'
@@ -1967,8 +2426,20 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             'cursor': cursor,
             'now_ms': stream_now_ms,
         }), None
+    me = state['self']
+    self_guid = current_char_guid()
+    self_lv = int(me.get('level') or 0)
+    defend_delta = max_defend_level_delta()
+    max_att = max_simultaneous_attackers()
     pos, pos_source = estimated_position(living_target, stream_now_ms)
-    if not inside(pos):
+    tgt_rank = int(living_target.get('rank') or 0)
+    tgt_lv = living_target.get('level')
+    legal_combat_target = (
+        tgt_rank == 0
+        and isinstance(tgt_lv, (int, float))
+        and 1 <= tgt_lv <= self_lv + defend_delta
+    )
+    if not inside(pos) and not legal_combat_target:
         return ('refresh_target_outside_bounds', {
             'stage': 'refresh',
             'guid': target_guid,
@@ -1978,11 +2449,8 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             'position_source': pos_source,
             'bounds': P['bounds'],
         }), None
-    me = state['self']
-    self_guid = current_char_guid()
     eff_floor, multi_attackers = effective_combat_floor(state, health_floor, self_guid=self_guid)
     if multi_attackers:
-        self_lv = int(me.get('level') or 0)
         att_ids = directed_attacker_ids(state, self_guid)
         units_by_guid = {o['guid']: o for o in state.get('visible_objects', [])}
         att_objs = [units_by_guid.get(g) or {} for g in att_ids]
@@ -1990,9 +2458,10 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
         any_elite = any(int(u.get('rank') or 0) > 0 for u in att_objs)
         t_hp = living_target.get('health') or 0
         t_max = living_target.get('max_health') or 0
-        # Stand and fight 2 ordinary fightable mobs (lv <= self+1, rank 0) down to eff_floor;
-        # only early-abort on 3+ attackers, elites, or over-leveled (+2) adds when primary isn't in execute range.
-        overwhelming = len(att_ids) >= 3 or any_elite or max_att_lv >= self_lv + MULTI_ATTACKER_LEVEL_DELTA
+        # Stand and fight up to `max_simultaneous_attackers` ordinary fightable mobs
+        # (lv <= self+max_defend_level_delta, rank 0) down to eff_floor; only early-abort
+        # when exceeding max_attackers, encountering elites, or exceeding defend level delta.
+        overwhelming = len(att_ids) > max_att or any_elite or max_att_lv > self_lv + defend_delta
         if overwhelming and t_max > 0 and t_hp > t_max * MULTI_ATTACKER_ABORT_TARGET_RATIO:
             return ('refresh_multi_attacker_retreat', {
                 'stage': 'refresh',
@@ -2012,7 +2481,7 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
         override, commit_detail = should_override_low_hp_stop(
             state, living_target, proof_state, eff_floor,
             execute_hp=execute_hp, execute_ratio=execute_ratio,
-            self_guid=self_guid,
+            self_guid=self_guid, max_attackers=max_att,
         )
         if override:
             committed = commit_detail
@@ -2034,7 +2503,7 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             override, commit_detail = commit_to_kill_allowed(
                 state, living_target, eff_floor,
                 execute_hp=execute_hp, execute_ratio=execute_ratio,
-                self_guid=self_guid,
+                self_guid=self_guid, max_attackers=max_att,
             )
             if override:
                 committed = commit_detail
@@ -2184,7 +2653,12 @@ def evaluate_dispatch_guard(
             'target_target_guid': v.get('target_guid'),
             'attackers': sorted(attackers),
         }), None
-    if not allowed(v, pos_now, origin_xyz, defending=handoff in ('bounded_add_trial', 'selected_attacker_at_accepted_landing'), player_level=me.get('level')):
+    if not allowed(
+        v, pos_now, origin_xyz,
+        defending=handoff in ('bounded_add_trial', 'selected_attacker_at_accepted_landing'),
+        player_level=me.get('level'),
+        allow_outside_here=handoff in ('bounded_add_trial', 'selected_attacker_at_accepted_landing'),
+    ):
         return ('dispatch_target_not_allowed', {
             **pos_meta,
             'entry': v.get('entry'),
@@ -2330,21 +2804,28 @@ def main():
     hostile=hostile_entries_from_rows(world_rows)
     session.NAV=nav_bin;session.ensure_bridge_module=lambda:None
     session.folder=bridge
-    b=session.PureNetworkBackend(RUN,self_guid=self_guid);report=R/f'trial_{RUN}.json'
+    b=session.PureNetworkBackend(RUN,self_guid=self_guid,checkpoint_interval_seconds=float(P.get('checkpoint_interval_seconds',5.0)));report=R/f'trial_{RUN}.json'
     combat_rot=WarriorCombat(b,self_guid=self_guid) if P.get('warrior_combat') else None
     static_spawns=(P.get('area_inventory') or {}).get('spawns') or [r for r in world_rows if 'x' in r and r['entry'] in P.get('entries',(3248,4127)) and r.get('rank',0)==0 and inside([r['x'],r['y']])]
-    d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'visible_patrol_hint':bool(P.get('visible_patrol_hint',True)),'patrol_heading_inertia':bool(P.get('patrol_heading_inertia',True)),'transient_range_short_cooldown':bool(P.get('transient_range_short_cooldown',True)),'in_session_resume':in_session_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
+    d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'visible_patrol_hint':bool(P.get('visible_patrol_hint',True)),'patrol_heading_inertia':bool(P.get('patrol_heading_inertia',True)),'transient_range_short_cooldown':bool(P.get('transient_range_short_cooldown',True)),'in_session_resume':in_session_resume_enabled(P),'field_leash_resume':field_leash_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'max_target_level_delta':max_target_level_delta(P),'max_defend_level_delta':max_defend_level_delta(P),'max_simultaneous_attackers':max_simultaneous_attackers(P),'multi_attacker_floor_ratio':multi_attacker_floor_ratio(P),'multi_attacker_engage_min_ratio':multi_attacker_engage_min_ratio(P),'single_attacker_engage_ratios':single_attacker_engage_ratios(P),'pre_pull_hp_ratio':target_engage_min_ratio(P.get('start_level',18),P.get('start_level',18),P),'checkpoint_interval_seconds':float(P.get('checkpoint_interval_seconds',5.0)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
     auto_loot_enabled=bool(P.get('auto_loot'))
     loot_bags_full=False
     loot_stats={'enabled':auto_loot_enabled,'attempts':0,'looted_corpses':0,'empty_corpses':0,'items_taken':0,'by_entry':{},'bags_full':False,'interrupted':0}
     b._nav=ObservedNav(b,session.NAV,session.MMAPS,d['nav'].append,wall_budget=4,max_queries=3 if use_resident_nav else 2,query_timeout=2.0 if use_resident_nav else 1.6,min_health_ratio=search_hp_ratio(),persistent=use_resident_nav,map_id=int(P.get('map',1)))
     add_trial=P.get('bounded_add_trial',False)
     def encounter(state,guid):
-        return bounded_encounter(state,self_guid,guid) if add_trial else not (directed_attacker_ids(state,self_guid)-{guid})
+        return (
+            bounded_encounter(
+                state,self_guid,guid,
+                max_level_delta=max_defend_level_delta(),
+                max_attackers=max_simultaneous_attackers(),
+            )
+            if add_trial else not (directed_attacker_ids(state,self_guid)-{guid})
+        )
     def incoming_check(state,guid):
         return guid in directed_attacker_ids(state,self_guid) and encounter(state,guid)
     def neighbor_blockers(state,target,here,now,attackers,caught_up):
-        records=evaluate(state,target,here,now,rows,attackers,caught_up)
+        records=evaluate(state,target,here,now,rows,attackers,caught_up,max_defend_level_delta=max_defend_level_delta())
         for risk in records:
             if not risk['blocked']:continue
             if add_trial and caught_up:
@@ -2359,11 +2840,15 @@ def main():
         nonlocal escape
         escape=bind_reverse(escape,accepted_prefix(chunk,escape['origin'],[reply]),actual)
         b._escape_route=b.travel_return_route=escape
-    def assess_path(state,here,ps,target=None):
+    def assess_path(state,here,ps,target=None,*,allow_pass_fightable=False):
         aa={x['guid'] for x in active_attackers(state,self_guid)}
         # Target exception is usable only in a validated contact approach.
         lb=P.get('level_band',(16,18))
-        opts={'max_level_delta':int(P.get('max_target_level_delta',1))}
+        opts={
+            'max_level_delta':max_target_level_delta(),
+            'max_defend_level_delta':max_defend_level_delta(),
+            'allow_pass_fightable':bool(allow_pass_fightable),
+        }
         if target and P.get('reviewed_contact'):
             opts.update({'selected_min':lb[0] if P.get('database_targets') else 16,'selected_max':lb[1]})
         risks=[x for x in assess(state,here,ps,target,hostile,b.stream_now(),aa,**opts) if x['blocked']]
@@ -2371,7 +2856,7 @@ def main():
         return not risks
     pending_search=None
     last_search_heading=None
-    def move(ps,phase,target=None,edge_id=None,on_search_step=None,hint_target=None):
+    def move(ps,phase,target=None,edge_id=None,on_search_step=None,hint_target=None,allow_pass_fightable=False):
         nonlocal pending_search,escape,last_search_heading
         here=list(b.submitted_position[:3]);is_field=phase in ('search','approach')
         d.pop('movement_stop',None)
@@ -2417,7 +2902,7 @@ def main():
                         if min(math.hypot(p['x']-hint_ref[0],p['y']-hint_ref[1]) for p in chunk)<VISIBLE_PATROL_HINT_HOSTILE_MIN_SAFE:
                             return stopped('hint_chunk_near_hostile')
                         hint_assess=hint_live
-            if not _chunk_ok(chunk,here) or not assess_path(state,here,chunk,live if target else hint_assess):
+            if not _chunk_ok(chunk,here) or not assess_path(state,here,chunk,live if target else hint_assess,allow_pass_fightable=allow_pass_fightable):
                 d['movement_stop']={'phase':phase,'origin':here,'destination':xyz(chunk[-1]),'reason':'bridge or live path risk gate','cursor':b.cursor};return False
             prepared=[]
             if phase=='approach' and P.get('check_approach_chunk_exit') and not P.get('engage_on_contact_trial'):
@@ -2630,7 +3115,7 @@ def main():
                         idx_near=min(range(len(back_tail)),key=lambda i:math.dist(act_now,back_tail[i][:3]))
                         escape=dict(escape,origin=act_now,points=points([act_now]+back_tail[idx_near+1:]))
                         b._escape_route=b.travel_return_route=escape
-    def wait_recovery(limit, *, target_ratio=1.0, allow_incoming=False, allow_stop_level=False, anchor_combat_wait_seconds=0.0):
+    def wait_recovery(limit, *, target_ratio=1.0, allow_incoming=False, allow_stop_level=False, anchor_combat_wait_seconds=0.0, allow_outside_bounds=False):
         pending_since=None
         anchor_combat_since=None
         while time.monotonic()<limit:
@@ -2648,7 +3133,7 @@ def main():
                         if time.monotonic()-anchor_combat_since<anchor_combat_wait_seconds:
                             time.sleep(.25);continue
                     return 'unsafe',{'health':m.get('health'),'in_combat':m.get('in_combat'),'attackers':sorted(directed_attacker_ids(s,self_guid))}
-                decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now())
+                decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds)
                 if decision=='pending':
                     if pending_since is None:pending_since=time.monotonic()
                     if time.monotonic()-pending_since>=0.6:
@@ -2775,6 +3260,7 @@ def main():
                     b._nav.reset()
                     grounded=surface(b,here,ref)
                     seen_steps=set()
+                    step_state=b.drain()
                     standoff=1.5 if P.get('engage_on_contact_trial') else 2.5
                     step_limits=(25,18,12,8,4) if P.get('engage_on_contact_trial') else (12,8,4)
                     for limit in step_limits:
@@ -2784,7 +3270,7 @@ def main():
                         dest=xyz(ps[-1])
                         if tuple(dest) in seen_steps:continue
                         seen_steps.add(tuple(dest))
-                        if field_path(here,ps) and clear(here,ps):
+                        if field_path(here,ps) and assess_path(step_state,here,ps,live):
                             plan={'approach':ps,'escape':escape,'keep_bound_escape':True}
                             detail['short_step']=dest
                             break
@@ -2831,9 +3317,9 @@ def main():
                         status,evidence=incoming_contact_status(s,here,v,aa,escape,hostile,now,anchor)
                         detail.update(landing=here,cursor=b.cursor,attackers=sorted(aa),incoming=evidence,wait_seconds=time.monotonic()-started)
                         if status=='contact':
-                            b.target=v;gate=b._contact_gate(seconds=0);contact=gate.get('contact') or {}
+                            b.target=v;gate=b._contact_gate(seconds=0,min_health_ratio=0.0);contact=gate.get('contact') or {}
                             if (not gate.get('ready') or contact.get('target_guid')!=guid or not contact.get('fresh')
-                                or contact.get('distance',math.inf)>5 or not inside(contact.get('target_position',here))
+                                or contact.get('distance',math.inf)>5
                                 or not 0<=b.stream_now()-contact.get('monotonic_ms',-math.inf)<=500):
                                 return end('incoming_fresh_contact_rejected',gate=gate)
                             s=b.state;v=next((x for x in s['visible_objects'] if x['guid']==guid),None)
@@ -3046,7 +3532,7 @@ def main():
         rotation_edges=set()
         alternate=False
         def scan(s,pos):return scan_candidates(s,pos,b.stream_now(),excluded,retry_at,time.monotonic())
-        def refresh_escape_shortcut(st, actual, *, force=False):
+        def refresh_escape_shortcut(st, actual, *, force=False, wall_budget=None):
             nonlocal escape, last_nav_compact_move
             if not (escape and healthy_search(st) and math.dist(actual, anchor) > 15.0):
                 return False
@@ -3054,10 +3540,11 @@ def main():
             if not force:
                 if not geom['needs_straightening']:
                     return False
-                min_gap = 1 if geom['crooked'] else 4
+                min_gap = max(8, int(P.get('escape_compact_min_gap', 8)))
                 if len(d['moves']) - last_nav_compact_move < min_gap:
                     return False
             last_nav_compact_move = len(d['moves'])
+            budget = min(0.35, float(P.get('escape_compact_wall_budget', 0.35))) if wall_budget is None else float(wall_budget)
             rebound, info = straighten_escape(
                 escape=escape,
                 actual=actual,
@@ -3071,9 +3558,9 @@ def main():
                 now=b.stream_now(),
                 backend=b,
                 emergency=False,
-                max_targets=4,
-                wall_budget=1.2,
-                query_timeout=0.6,
+                max_targets=3,
+                wall_budget=budget,
+                query_timeout=min(0.25, budget),
             )
             if info:
                 escape = rebound
@@ -3085,10 +3572,7 @@ def main():
             if spawn_patrol is not None:
                 spawn_patrol.mark_nearby_visited(actual,time.monotonic())
             if escape and healthy_search(st):
-                if not assess_path(st, actual, escape['points']):
-                    refresh_escape_shortcut(st, actual, force=True)
-                else:
-                    refresh_escape_shortcut(st, actual, force=False)
+                refresh_escape_shortcut(st, actual, force=False)
         def maybe_expand_bounds(here):
             if bexp is None:
                 return None
@@ -3139,12 +3623,13 @@ def main():
                         hint_blocked_until[hint_leg['unit']['guid']]=time.monotonic()+VISIBLE_PATROL_HINT_BLOCK_TTL
                     elif moved or math.dist(actual,here)>.15:
                         return moved or True
+            pass_through_candidate=None
             for _ in range(6):
                 now_mono=time.monotonic()
                 heading_use=last_search_heading if P.get('patrol_heading_inertia',True) else None
                 dest=spawn_patrol.next_destination(here,now_mono,heading=heading_use)
                 if dest is None:
-                    return False
+                    break
                 target_pt=dest['point']
                 if projection_failures.contains(here,target_pt):
                     spawn_patrol.mark_blocked(dest['key'],now_mono,ttl=25.0)
@@ -3195,6 +3680,12 @@ def main():
                     if unlocked and scan(st,here):
                         d.setdefault('blocker_unlocks',[]).append({'stage':'patrol_preflight','edge':dest['key'],'cleared':unlocked,'cursor':b.cursor,'epoch':time.time()})
                         return 'select'
+                    if scan(st,here):
+                        return 'select'
+                    if (pass_through_candidate is None and ps and first_chunk and field_path(here,ps)
+                            and blockers_all_fightable(blockers,st['self'].get('level',0))
+                            and assess_path(st,here,first_chunk,allow_pass_fightable=True)):
+                        pass_through_candidate=(dest,target_pt,ps,blockers)
                     spawn_patrol.mark_blocked(dest['key'],time.monotonic(),ttl=15.0)
                     d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'status':'preflight blocked','blockers':blockers,'cursor':b.cursor})
                     continue
@@ -3207,14 +3698,32 @@ def main():
                     spawn_patrol.mark_blocked(dest['key'],time.monotonic(),ttl=15.0)
                     continue
                 return moved or math.dist(actual,here)>.15
+            if pass_through_candidate is not None:
+                dest,target_pt,ps,blockers=pass_through_candidate
+                st=b.drain()
+                if not healthy_search(st):
+                    return False
+                if scan(st,here):
+                    return 'select'
+                s_seg,s_tot=move_chunk_caps('search',P)
+                first_chunk=next(iter(_chunks(ps,here,max_segment=s_seg,max_total=s_tot)),None)
+                if first_chunk and field_path(here,ps) and assess_path(st,here,first_chunk,allow_pass_fightable=True):
+                    moved=move(ps,'search',edge_id=dest['key'],on_search_step=on_dynamic_search_step,allow_pass_fightable=True)
+                    actual=list(b.submitted_position[:3])
+                    spawn_patrol.mark_nearby_visited(actual,time.monotonic())
+                    d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'actual':actual,'pass_through_fightable':True,'ignored_blockers':blockers,'status':moved if isinstance(moved,str) else 'arrived' if moved else 'stopped during move','cursor':b.cursor})
+                    d['spawn_patrol']=spawn_patrol.to_dict()
+                    if moved or math.dist(actual,here)>.15:
+                        return moved or True
             return False
         def reconcile_incoming(state,here,*,require_hp_advantage=False):
             until=min(deadline,time.monotonic()+(4.5 if require_hp_advantage else 2))
             pending_since=None
+            allow_outside=not inside(here)
             while True:
                 me=state['self']; ids=directed_attacker_ids(state,self_guid)
                 if require_hp_advantage:
-                    decision,detail=evaluate_recovery_incoming(state,here,escape,combat_floor(),encounter,b.stream_now())
+                    decision,detail=evaluate_recovery_incoming(state,here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside)
                     if decision=='retreat':
                         d.setdefault('recovery_incoming_decisions',[]).append({'decision':'retreat','stage':'reconcile','cursor':b.cursor,'epoch':time.time(),**detail})
                         return None
@@ -3234,25 +3743,50 @@ def main():
                     candidates=[]
                     for unit in active_attackers(state,self_guid):
                         ref=estimated_position(unit,b.stream_now())[0]
-                        if allowed(unit,ref,here,defending=True,player_level=me.get('level')) and math.dist(here,ref)<=5:
+                        if allowed(unit,ref,here,defending=True,player_level=me.get('level'),allow_outside_here=allow_outside) and math.dist(here,ref)<=5:
                             candidates.append((unit['health'],unit['guid'],unit))
                     if candidates:
                         unit=min(candidates)[2]; b.target=unit
                         gate=b._contact_gate(seconds=0,attacker_check=incoming_check,min_health_ratio=0.0 if require_hp_advantage else 0.7)
                         contact=gate.get('contact') or {}
                         if gate.get('ready') and contact.get('fresh') and contact.get('target_guid')==unit['guid']:
-                            if allowed(unit,contact['target_position'],here,defending=True,player_level=me.get('level')) and contact['distance']<=5:
+                            if allowed(unit,contact['target_position'],here,defending=True,player_level=me.get('level'),allow_outside_here=allow_outside) and contact['distance']<=5:
                                 return unit,dict(branch='ready',contact=contact,handoff='bounded_add_trial')
                 if time.monotonic()>=until:return None
                 time.sleep(.08);state=b.drain()
+        def return_to_bounds_if_needed():
+            cur_here=list(b.submitted_position[:3])
+            if inside(cur_here):
+                return True,{'status':'already_inside','actual':cur_here}
+            extra_cands=[]
+            if spawn_patrol is not None:
+                extra_cands=[s['nav_pos'] for s in spawn_patrol._active_spots()]
+            def _ret_surface(a,pt):
+                b._nav.reset();return surface(b,a,pt)
+            ok_b,b_rec=return_inside_bounds(
+                here=cur_here,
+                rects=active_bounds_rects() or [P['bounds']],
+                inside_fn=inside,
+                surface_fn=_ret_surface,
+                assess_path_fn=assess_path,
+                move_fn=move,
+                drain_fn=b.drain,
+                get_pos=lambda:b.submitted_position,
+                goal=route.get('goal'),
+                escape=escape,
+                extra_candidates=extra_cands,
+            )
+            d.setdefault('bounds_returns',[]).append({**b_rec,'cursor':b.cursor,'epoch':time.time()})
+            return ok_b,b_rec
         def maybe_resume_via_anchor(stop_reason):
             nonlocal escape,last_progress,last_resume_kills,session_resumes,pending_search,recovery_incoming_handoff
             cur_pos=list(b.submitted_position[:3])
             has_valid_escape=bool(escape and math.dist(cur_pos,escape['origin'])<=.15 and math.dist(escape['safe_anchor'],anchor)<=.15)
             has_corridor=bool(route.get('out') and route.get('back') and math.dist(route['out'][0],anchor)<=.15 and math.dist(route['back'][-1],anchor)<=.15)
             cur_me=(b.state or {}).get('self') or {}
+            use_field_leash=field_leash_resume_enabled(P) and not P.get('return_only')
             ok,_why=can_resume_in_session(
-                enabled=resume_enabled,
+                enabled=resume_enabled or use_field_leash,
                 field_stop=stop_reason,
                 stop_requested_reason=stop_requested['reason'],
                 kills=kills,
@@ -3265,6 +3799,7 @@ def main():
                 self_state=cur_me,
                 has_valid_escape=has_valid_escape,
                 has_corridor=has_corridor,
+                allow_zero_kill_first_resume=use_field_leash,
             )
             if not ok:
                 return False
@@ -3283,30 +3818,97 @@ def main():
                         combat_rot.update(b.drain())
                     d['warrior_combat']=combat_rot.summary()
                 return move(ps,'migration')
+            def _run_anchor_resume():
+                return execute_anchor_retreat_and_resume(
+                    reason=stop_reason,
+                    kills_so_far=kills,
+                    anchor=anchor,
+                    goal=route['goal'],
+                    out_points=points(route['out']),
+                    back_points=points(route['back']),
+                    deadline=deadline,
+                    stop_requested=stop_requested,
+                    get_pos=lambda:b.submitted_position,
+                    drain_fn=b.drain,
+                    retreat_fn=retreat,
+                    readiness_fn=readiness,
+                    assess_path_fn=assess_path,
+                    reset_escape_to_anchor_fn=_reset_anchor_escape,
+                    move_out_fn=_move_out_migration,
+                    rebind_escape_to_back_fn=_rebind_back_escape,
+                    inside_fn=inside,
+                    active_attackers_fn=lambda st:active_attackers(st,self_guid),
+                )
             cursor_before=b.cursor
-            resumed,rec=execute_anchor_retreat_and_resume(
-                reason=stop_reason,
-                kills_so_far=kills,
-                anchor=anchor,
-                goal=route['goal'],
-                out_points=points(route['out']),
-                back_points=points(route['back']),
-                deadline=deadline,
-                stop_requested=stop_requested,
-                get_pos=lambda:b.submitted_position,
-                drain_fn=b.drain,
-                retreat_fn=retreat,
-                readiness_fn=readiness,
-                assess_path_fn=assess_path,
-                reset_escape_to_anchor_fn=_reset_anchor_escape,
-                move_out_fn=_move_out_migration,
-                rebind_escape_to_back_fn=_rebind_back_escape,
-                inside_fn=inside,
-                active_attackers_fn=lambda st:active_attackers(st,self_guid),
-            )
-            rec['cursor_before']=cursor_before
-            rec['cursor_after']=b.cursor
-            d.setdefault('session_resumes',[]).append(rec)
+            if use_field_leash:
+                def _face_for_ham(angle):
+                    b.rpc('bridge.face',{'angle':float(angle)})
+                def _ham_before(st_h):
+                    if combat_rot is None:return
+                    combat_rot.update(st_h)
+                    ham=combat_rot.cast_retreat_hamstring(st_h,b.submitted_position[:3],estimated_position,b.stream_now(),face_fn=_face_for_ham)
+                    if ham is not None:
+                        d.setdefault('retreat_hamstrings',[]).append({**ham,'stage':'field_leash_pre','cursor':b.cursor})
+                        time.sleep(.08)
+                def _ham_mid(st_h,prev_here,act_here):
+                    if combat_rot is None:return
+                    combat_rot.update(st_h)
+                    if not combat_rot.needs_hamstring_chunk(st_h,act_here,estimated_position,b.stream_now()):return
+                    back_angle=math.atan2(prev_here[1]-act_here[1],prev_here[0]-act_here[0])%(2*math.pi)
+                    ham=combat_rot.cast_retreat_hamstring(st_h,act_here,estimated_position,b.stream_now(),face_fn=_face_for_ham,fallback_face_angle=back_angle)
+                    if ham is not None:
+                        d.setdefault('retreat_hamstrings',[]).append({**ham,'stage':'field_leash_mid','cursor':b.cursor})
+                        time.sleep(.08)
+                def _needs_ham(st_h,cur_h):
+                    if combat_rot is None:return False
+                    combat_rot.update(st_h)
+                    return combat_rot.needs_hamstring_chunk(st_h,cur_h,estimated_position,b.stream_now())
+                def _set_pos_fl(land):
+                    pos3=list(land[:3])
+                    b.submitted_position=pos3
+                    b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
+                def _set_esc_fl(new_esc):
+                    nonlocal escape
+                    escape=new_esc
+                    b._escape_route=b.travel_return_route=escape
+                def _rec_move_fl(phase_name,origin_pt,ch,act):
+                    d['moves'].append({'phase':phase_name,'origin':origin_pt,'points':ch,'actual':act,'run':True,'cursor':b.cursor,'epoch':time.time()})
+                resumed,rec=execute_field_leash_retreat_and_resume(
+                    reason=stop_reason,
+                    kills_so_far=kills,
+                    anchor=anchor,
+                    self_guid=self_guid,
+                    hostile=hostile,
+                    deadline=deadline,
+                    stop_requested=stop_requested,
+                    get_pos=lambda:b.submitted_position,
+                    set_pos=_set_pos_fl,
+                    get_escape=lambda:escape,
+                    set_escape=_set_esc_fl,
+                    drain_fn=b.drain,
+                    rpc_fn=b.rpc,
+                    stream_now_fn=b.stream_now,
+                    wait_recovery_fn=wait_recovery,
+                    return_to_bounds_fn=return_to_bounds_if_needed,
+                    inside_fn=inside,
+                    hamstring_before_fn=_ham_before if combat_rot is not None else None,
+                    hamstring_mid_fn=_ham_mid if combat_rot is not None else None,
+                    needs_hamstring_chunk_fn=_needs_ham if combat_rot is not None else None,
+                    fallback_anchor_resume_fn=_run_anchor_resume,
+                    record_move_fn=_rec_move_fl,
+                    max_level_delta=max_target_level_delta(),
+                    max_defend_delta=max_defend_level_delta(),
+                    target_hp_ratio=search_hp_ratio(),
+                )
+                rec['cursor_before']=cursor_before
+                rec['cursor_after']=b.cursor
+                d.setdefault('field_leash_resumes',[]).append(rec)
+                d.setdefault('session_resumes',[]).append(rec)
+            else:
+                resumed,rec=_run_anchor_resume()
+                rec['cursor_before']=cursor_before
+                rec['cursor_after']=b.cursor
+                d.setdefault('session_resumes',[]).append(rec)
             if not resumed:
                 if rec.get('status')=='aborted_stop_level':
                     d['field_stop']='stop_level_reached'
@@ -3320,7 +3922,7 @@ def main():
             last_progress+=float(rec.get('total_seconds',0.0))
             retry_at.clear();retry_reasons.clear();failure_streaks.clear()
             attempted.clear();attempted_connectors.clear();completed_edges.clear()
-            pending_search=None;recovery_incoming_handoff=False;b.target=None
+            pending_search=None;recovery_incoming_handoff=(rec.get('status')=='resumed_incoming_engage');b.target=None
             if spawn_patrol is not None:
                 spawn_patrol.blocked_until.clear()
             if bexp is not None:
@@ -3336,7 +3938,7 @@ def main():
             state=b.drain();me=state['self'];here=list(b.submitted_position[:3]);view=[]
             incoming=None
             if not healthy_search(state):
-                req_hp_adv=recovery_incoming_handoff or (P.get('engage_on_contact_trial') and me['health']<me['max_health'] and len(directed_attacker_ids(state,self_guid))<=2)
+                req_hp_adv=recovery_incoming_handoff or (P.get('engage_on_contact_trial') and me['health']<me['max_health'] and len(directed_attacker_ids(state,self_guid))<=max_simultaneous_attackers())
                 recovery_incoming_handoff=False
                 if (add_trial or P.get('engage_on_contact_trial')) and (me['in_combat'] is not False or directed_attacker_ids(state,self_guid)):
                     incoming=reconcile_incoming(state,here,require_hp_advantage=req_hp_adv)
@@ -3346,6 +3948,12 @@ def main():
                     break
             else:
                 recovery_incoming_handoff=False
+                if not inside(here):
+                    ok_ret_b,_=return_to_bounds_if_needed()
+                    if ok_ret_b:
+                        state=b.drain();me=state['self'];here=list(b.submitted_position[:3])
+                    else:
+                        continue
             if incoming:
                 unit,contact_result=incoming
                 ref=contact_result['contact']['target_position']
@@ -3444,17 +4052,20 @@ def main():
                             if stop_requested['reason']:
                                 wake=stop_requested['reason'];break
                             s=b.drain()
-                            if not healthy_search(s) or not escape or math.dist(escape['origin'],actual)>.15:
+                            hold_action,hold_safe,hold_meta=evaluate_patrol_hold_safety(
+                                s,actual,escape,
+                                assess_path_fn=assess_path,scan_fn=scan,healthy_search_fn=healthy_search,
+                                clear_blockers_fn=lambda blks:clear_transient_blocker_blacklists(blks,retry_at,retry_reasons),
+                                last_blockers=d.get('last_path_blockers'),
+                            )
+                            if hold_action=='unsafe_hold':
                                 wake='unsafe hold';safe=False;break
-                            if not assess_path(s,actual,points([actual])):
-                                unlocked=clear_transient_blocker_blacklists(d.get('last_path_blockers'),retry_at,retry_reasons)
-                                if unlocked and scan(s,actual):
-                                    d.setdefault('blocker_unlocks',[]).append({'stage':'patrol_hold','cleared':unlocked,'cursor':b.cursor,'epoch':time.time()})
-                                    wake='eligible target';break
-                                if scan(s,actual):
-                                    wake='eligible target';break
-                                wake='unsafe hold';safe=False;break
-                            if scan(s,actual):wake='eligible target';break
+                            if hold_action=='eligible_target':
+                                if hold_meta and hold_meta.get('unlocked'):
+                                    d.setdefault('blocker_unlocks',[]).append({'stage':'patrol_hold','cleared':hold_meta['unlocked'],'cursor':b.cursor,'epoch':time.time()})
+                                wake='eligible target';break
+                            if hold_action=='fightable_blocker_pass_through':
+                                wake='fightable_blocker_pass_through';safe=True;break
                             time.sleep(min(2,max(0,until-time.monotonic())))
                         d.pop('patrol_wait_active',None)
                         d['waits'].append({'purpose':'bounded patrol recheck','seconds':time.monotonic()-start,'reason':wake,'origin':actual});save()
@@ -3473,7 +4084,7 @@ def main():
                     d['field_stop']='no executable unused reviewed patrol edge at accepted position';break
                 continue
             gap,o,pos,source=picked;b.target=o
-            assert allowed(o,pos,here,defending=bool(incoming),player_level=me.get('level'))
+            assert allowed(o,pos,here,defending=bool(incoming),player_level=me.get('level'),allow_outside_here=bool(incoming))
             if not incoming:
                 need_ratio=target_engage_min_ratio(me['level'],o['level'])
                 if me['health']<me['max_health']*need_ratio:
@@ -3491,22 +4102,7 @@ def main():
                         break
                     b.target=None;continue
             d['locks'].append({'guid':o['guid'],'level':o['level'],'entry':o['entry'],'origin':here,'target':pos,'distance3d':gap,'source':source,'cursor':b.cursor})
-            if spawn_patrol is not None and not incoming:
-                gpos=None
-                if use_resident_nav:
-                    try:
-                        b._nav.reset();gpos=b._nav.ground(pos[0],pos[1],pos[2])
-                    except (PlanningYield,RuntimeError):
-                        gpos=None
-                spawn_patrol.record_encounter(pos,ground_pos=gpos,now=time.monotonic(),killed=False,guid=o['guid'],entry=o['entry'],level=o['level'])
-                d['spawn_patrol']=spawn_patrol.to_dict()
             if not P.get('progression'):excluded.add(o['guid'])
-            if not incoming:
-                if escape and healthy_search(state):
-                    if (not assess_path(state, here, escape['points'])
-                            or escape_geometry_metrics(escape['points'], here, anchor)['needs_straightening']):
-                        refresh_escape_shortcut(state, here, force=True)
-                save()
             result=incoming[1] if incoming else bounded_contact(lambda i:attempt_contact(o['guid'],i),d['contact_attempts'],P.get('reapproaches',0))
             if result['branch']!='ready':
                 d['last_contact_stop']=result['branch'];save()
@@ -3639,7 +4235,7 @@ def main():
                     d.setdefault('loot_events',[]).append(lres)
                 d['loot_summary']=dict(loot_stats)
             start=time.time()
-            rec_status,rec_detail=wait_recovery(min(deadline,time.monotonic()+45),target_ratio=search_hp_ratio(),allow_incoming=bool(P.get('engage_on_contact_trial') or add_trial))
+            rec_status,rec_detail=wait_recovery(min(deadline,time.monotonic()+45),target_ratio=search_hp_ratio(),allow_incoming=bool(P.get('engage_on_contact_trial') or add_trial),allow_outside_bounds=not inside(b.submitted_position[:3]))
             d['waits'].append({'purpose':'same-position postkill recovery','seconds':time.time()-start,'full_health':rec_status=='ready','status':rec_status,'detail':rec_detail});save()
             if rec_status=='incoming_engage':
                 recovery_incoming_handoff=True
@@ -3652,6 +4248,8 @@ def main():
                 elif rec_status=='stop_requested':d['field_stop']=stop_requested['reason']
                 break
             if kills>=P['max_kills'] or time.monotonic()>=deadline:break
+            if not inside(b.submitted_position[:3]):
+                return_to_bounds_if_needed()
             if escape:
                 st_post=b.drain()
                 here_post=list(b.submitted_position[:3])

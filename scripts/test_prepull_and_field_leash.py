@@ -1,0 +1,662 @@
+"""Unit tests for pre-pull hesitation fixes, configurable counterattack, and field leash resume."""
+import json
+import math
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
+
+if not shutil.which('ip'):
+    raise unittest.SkipTest('worker/session tests require WSL environment')
+
+import agent_wow_rectangle_worker as worker
+import agent_wow_session as session
+from agent_wow_attackers import bounded_encounter
+from agent_wow_field_guard import assess
+from agent_wow_neighbor_policy import evaluate
+
+
+class PrePullAndCheckpointTests(unittest.TestCase):
+    def test_drain_checkpoint_throttled_and_flushed_on_error_and_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            b = object.__new__(session.PureNetworkBackend)
+            b.run_id = 'test_cp'
+            b.self_guid = '9'
+            b.session_id = 'sess1'
+            b.packets = []
+            b.cursor = 0
+            b.incremental = None
+            b.incremental_cursor = 0
+            b.state = None
+            b.session = None
+            b.position_context = session.PositionContext()
+            b.connection_evidence = session.ConnectionEvidence()
+            b.session_start_position = None
+            b.observed_position = None
+            b._sample_wall = 0.0
+            b.checkpoint_interval_seconds = 5.0
+            b._last_checkpoint_wall = None
+            b._checkpoint_cursor = -1
+            b.checkpoint_path = tmp_dir / 'cp.packets.json'
+            b.trace_path = tmp_dir / 'trace.packets.json'
+
+            writes = []
+            orig_write = Path.write_text
+
+            def tracking_write(path_self, data, *args, **kwargs):
+                if path_self == b.checkpoint_path:
+                    writes.append(len(json.loads(data)['packets']))
+                return orig_write(path_self, data, *args, **kwargs)
+
+            seq = [0]
+
+            def fake_rpc(method, params):
+                assert method == 'bridge.poll'
+                seq[0] += 1
+                return {
+                    'result': {
+                        'sessionId': 'sess1',
+                        'lastSequence': seq[0],
+                        'packets': [{
+                            'sequence': seq[0],
+                            'monotonicMs': seq[0] * 100,
+                            'opcode': 0x999,
+                            'payload': '',
+                        }],
+                    }
+                }
+
+            class FakeInc:
+                def apply(self, pkts):
+                    return {
+                        'session_id': 'sess1',
+                        'errors': [],
+                        'login': {'map': 0, 'position_xyzo': [0, 0, 0, 0]},
+                        'self': {'movement': {'position_xyzo': [0, 0, 0, 0]}},
+                        'visible_objects': [],
+                        'event_log': [],
+                    }
+
+            b.rpc = fake_rpc
+            b.incremental = FakeInc()
+            fake_now = [100.0]
+
+            with patch.object(Path, 'write_text', tracking_write), \
+                 patch('agent_wow_session.time.monotonic', side_effect=lambda: fake_now[0]), \
+                 patch('agent_wow_session.session_process_evidence', return_value={'alive': True}):
+                # First drain writes checkpoint immediately.
+                b.drain()
+                self.assertEqual(writes, [1])
+                # Rapid drains within 5.0s do NOT write checkpoint again.
+                fake_now[0] = 101.0
+                b.drain()
+                fake_now[0] = 104.5
+                b.drain()
+                self.assertEqual(writes, [1])
+                # After interval elapses (>= 5.0s), checkpoint writes again.
+                fake_now[0] = 105.5
+                b.drain()
+                self.assertEqual(writes, [1, 4])
+                # Immediate drain within next window skipped, then error force-flushes.
+                fake_now[0] = 106.0
+                b.drain()
+                self.assertEqual(writes, [1, 4])
+
+                def fail_rpc(method, params):
+                    return {'error': {'message': 'boom'}}
+
+                b.rpc = fail_rpc
+                with self.assertRaises(RuntimeError):
+                    b.drain()
+                self.assertEqual(writes, [1, 4, 5])
+
+                # _write_trace also force-flushes checkpoint.
+                b.packets.append({'sequence': 6, 'monotonic_ms': 600, 'opcode': 0x999, 'payload_base64': ''})
+                b.cursor = 6
+                b._write_trace(capture_complete=True)
+                self.assertEqual(writes, [1, 4, 5, 6])
+                self.assertTrue(b.trace_path.is_file())
+
+    def test_target_engage_min_ratio_aligned_with_search_hp_and_configurable(self):
+        old_p = dict(worker.P)
+        try:
+            worker.P.clear()
+            worker.P.update(engage_on_contact_trial=True)
+            # Default search_hp_ratio is 0.75; no sudden jump to 0.90 for near/higher level mobs.
+            self.assertEqual(worker.search_hp_ratio(), 0.75)
+            self.assertEqual(worker.target_engage_min_ratio(33, 33), 0.75)
+            self.assertEqual(worker.target_engage_min_ratio(33, 35), 0.75)
+            self.assertEqual(worker.target_engage_min_ratio(33, 30), 0.75)
+            # Explicit search_hp_ratio propagates cleanly.
+            worker.P['search_hp_ratio'] = 0.80
+            self.assertEqual(worker.target_engage_min_ratio(33, 35), 0.80)
+            # Explicit pre_pull_hp_ratio overrides search_hp_ratio.
+            worker.P['pre_pull_hp_ratio'] = 0.85
+            self.assertEqual(worker.target_engage_min_ratio(33, 35), 0.85)
+        finally:
+            worker.P.clear()
+            worker.P.update(old_p)
+
+    def test_incoming_contact_status_fights_directly_ignoring_distant_exit_risks(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_inc_direct', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        here = [-12010.0, 100.0, 15.0]
+        anchor = [-12357.88281, 155.56027, 4.30149]
+        # Escape path passes near a distant unrelated mob 55yd away.
+        escape = {
+            'origin': list(here),
+            'points': [
+                {'x': -12010.0, 'y': 100.0, 'z': 15.0},
+                {'x': -12065.0, 'y': 100.0, 'z': 15.0},
+                {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]},
+            ],
+            'safe_anchor': anchor,
+        }
+        attacker = {
+            'guid': 'mob_atk', 'type_id': 3, 'entry': 99999, 'rank': 0, 'level': 35,
+            'health': 1000, 'max_health': 1000,
+            'movement': {'position_xyzo': [-12012.5, 100.0, 15.0, 0.0]},
+        }
+        distant_bystander = {
+            'guid': 'mob_far', 'type_id': 3, 'entry': 1108, 'rank': 0, 'level': 34,
+            'health': 900, 'max_health': 900,
+            'movement': {'position_xyzo': [-12065.0, 102.0, 15.0, 0.0]},
+        }
+        state = {
+            'self': {'guid': '9', 'level': 33, 'health': 1100, 'max_health': 1600, 'ghost': False, 'in_combat': True},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [attacker, distant_bystander],
+            'event_log': [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'mob_atk', 'target_guid': '9'}}],
+        }
+        # 1100/1600 = 68.75% >= 65% (+2 ratio), non-whitelist +2 attacker at 2.5yd, distant mob 55yd away on exit path -> 'contact'!
+        status, ev = worker.incoming_contact_status(state, here, attacker, {'mob_atk'}, escape, {1108, 99999}, 1000.0, anchor)
+        self.assertEqual(status, 'contact')
+        self.assertAlmostEqual(ev['distance'], 2.5, places=2)
+
+        # Elite or +3 mob is still rejected.
+        elite = dict(attacker, rank=1)
+        status_e, _ = worker.incoming_contact_status(state, here, elite, {'mob_atk'}, escape, {1108, 99999}, 1000.0, anchor)
+        self.assertEqual(status_e, 'incoming target ineligible')
+        plus3 = dict(attacker, level=36)
+        status_p3, _ = worker.incoming_contact_status(state, here, plus3, {'mob_atk'}, escape, {1108, 99999}, 1000.0, anchor)
+        self.assertEqual(status_p3, 'incoming target ineligible')
+
+
+class ConfigurableCounterattackAndPatrolTests(unittest.TestCase):
+    def _mk_state(self, self_lv, self_hp, max_hp, mobs, *, in_combat=True):
+        vis = []
+        evs = []
+        for i, m in enumerate(mobs, 1):
+            vis.append({
+                'guid': m['guid'], 'type_id': 3, 'entry': m.get('entry', 99999),
+                'rank': m.get('rank', 0), 'level': m['level'],
+                'health': m.get('health', 900), 'max_health': m.get('max_health', 900),
+                'health_transmitted': True,
+                'movement': {'position_xyzo': list(m.get('pos', [-12010.0, 100.0, 15.0])) + [0.0]},
+            })
+            if m.get('attacking', True):
+                evs.append({'sequence': i, 'kind': 'attack_start', 'attack': {'attacker_guid': m['guid'], 'target_guid': '9'}})
+        return {
+            'self': {'guid': '9', 'level': self_lv, 'health': self_hp, 'max_health': max_hp, 'ghost': False, 'in_combat': in_combat},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': vis,
+            'event_log': evs,
+        }
+
+    def test_configurable_max_defend_delta_and_max_attackers(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_cfg', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        here = [-12010.0, 100.0, 15.0]
+        escape = {'origin': list(here), 'points': [list(here)]}
+        proof = types.SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
+
+        # Default (max_defend_level_delta=2, max_simultaneous_attackers=2):
+        # 2 non-whitelist +2 ordinary mobs -> allowed in bounded_encounter, recovery_incoming, refresh_guard.
+        st_2_plus2 = self._mk_state(33, 1200, 1600, [
+            {'guid': 'm1', 'level': 35, 'entry': 88888, 'health': 1000, 'max_health': 1000},
+            {'guid': 'm2', 'level': 35, 'entry': 88889, 'health': 1000, 'max_health': 1000},
+        ])
+        self.assertTrue(bounded_encounter(st_2_plus2, '9', 'm1'))
+        dec, det = worker.evaluate_recovery_incoming(
+            st_2_plus2, here, escape, 340, lambda s, g: bounded_encounter(s, '9', g), 0
+        )
+        self.assertEqual(dec, 'engage')
+        self.assertEqual(det['reason'], 'healthy_two_ordinary_attackers')
+        stopped, _ = worker.evaluate_refresh_guard(
+            st_2_plus2, 'm1', proof, 0, 999.0, 10.0, 340, True, lambda s, g: bounded_encounter(s, '9', g), 10
+        )
+        self.assertIsNone(stopped)
+
+        # 3rd mob, elite, or +3 mob -> rejected!
+        st_3 = self._mk_state(33, 1500, 1600, [
+            {'guid': 'm1', 'level': 33}, {'guid': 'm2', 'level': 33}, {'guid': 'm3', 'level': 33},
+        ])
+        self.assertFalse(bounded_encounter(st_3, '9', 'm1'))
+        stopped_3, _ = worker.evaluate_refresh_guard(st_3, 'm1', proof, 0, 999.0, 10.0, 340, True, lambda s, g: bounded_encounter(s, '9', g), 10)
+        self.assertEqual(stopped_3[0], 'refresh_multi_attacker_retreat')
+
+        st_elite = self._mk_state(33, 1500, 1600, [
+            {'guid': 'm1', 'level': 33}, {'guid': 'm2', 'level': 33, 'rank': 1},
+        ])
+        self.assertFalse(bounded_encounter(st_elite, '9', 'm1'))
+        stopped_e, _ = worker.evaluate_refresh_guard(st_elite, 'm1', proof, 0, 999.0, 10.0, 340, True, lambda s, g: bounded_encounter(s, '9', g), 10)
+        self.assertEqual(stopped_e[0], 'refresh_multi_attacker_retreat')
+
+        st_plus3 = self._mk_state(33, 1500, 1600, [
+            {'guid': 'm1', 'level': 33}, {'guid': 'm2', 'level': 36},
+        ])
+        self.assertFalse(bounded_encounter(st_plus3, '9', 'm1'))
+        stopped_p3, _ = worker.evaluate_refresh_guard(st_plus3, 'm1', proof, 0, 999.0, 10.0, 340, True, lambda s, g: bounded_encounter(s, '9', g), 10)
+        self.assertEqual(stopped_p3[0], 'refresh_multi_attacker_retreat')
+
+        # Custom override: max_defend_level_delta=1, max_simultaneous_attackers=1 -> rejects +2 and 2nd attacker!
+        worker.P['max_defend_level_delta'] = 1
+        worker.P['max_simultaneous_attackers'] = 1
+        self.assertFalse(bounded_encounter(st_2_plus2, '9', 'm1', max_level_delta=1, max_attackers=1))
+        self.assertIsNone(worker.single_attacker_engage_min_ratio(33, 35))
+        dec_cfg, _ = worker.evaluate_recovery_incoming(
+            st_2_plus2, here, escape, 340,
+            lambda s, g: bounded_encounter(s, '9', g, max_level_delta=1, max_attackers=1), 0
+        )
+        self.assertEqual(dec_cfg, 'retreat')
+        stopped_cfg, _ = worker.evaluate_refresh_guard(
+            st_2_plus2, 'm1', proof, 0, 999.0, 10.0, 340, True,
+            lambda s, g: bounded_encounter(s, '9', g, max_level_delta=1, max_attackers=1), 10
+        )
+        self.assertEqual(stopped_cfg[0], 'refresh_multi_attacker_retreat')
+
+    def test_single_attacker_engage_ratios_covers_plus2_and_custom_map(self):
+        old_p = dict(worker.P)
+        try:
+            worker.P.clear()
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 30), 0.45)
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 31), 0.45)
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 32), 0.50)
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 33), 0.55)
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 34), 0.60)
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 35), 0.65)
+            self.assertIsNone(worker.single_attacker_engage_min_ratio(33, 36))
+            worker.P['single_attacker_engage_ratios'] = {'2': 0.72}
+            self.assertEqual(worker.single_attacker_engage_min_ratio(33, 35), 0.72)
+        finally:
+            worker.P.clear()
+            worker.P.update(old_p)
+
+    def test_non_whitelist_pass_through_and_no_false_unsafe_hold(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_pass', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        here = [-12010.0, 100.0, 15.0]
+        dest = {'x': -11990.0, 'y': 100.0, 'z': 15.0}
+        low_non_wl = {
+            'guid': 'low_mob', 'type_id': 3, 'entry': 77777, 'rank': 0, 'level': 30,
+            'health': 700, 'max_health': 700,
+            'movement': {'position_xyzo': [-12000.0, 103.0, 15.0, 0.0]},
+        }
+        danger_elite = {
+            'guid': 'elite_mob', 'type_id': 3, 'entry': 77778, 'rank': 1, 'level': 33,
+            'health': 3000, 'max_health': 3000,
+            'movement': {'position_xyzo': [-12000.0, 125.0, 15.0, 0.0]},
+        }
+        st_low = {
+            'self': {'guid': '9', 'level': 33, 'health': 1600, 'max_health': 1600, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [low_non_wl],
+            'event_log': [],
+        }
+        # Default assess blocks low_non_wl (within 18-3+3=18yd); allow_pass_fightable=True lets patrol walk right through!
+        r_strict = assess(st_low, here, [dest], None, {77777, 77778}, 0.0, set(), max_level_delta=2, max_defend_level_delta=2, allow_pass_fightable=False)
+        self.assertTrue(r_strict[0]['blocked'])
+        self.assertTrue(r_strict[0]['fightable'])
+        self.assertFalse(r_strict[0]['high_danger'])
+        r_pass = assess(st_low, here, [dest], None, {77777, 77778}, 0.0, set(), max_level_delta=2, max_defend_level_delta=2, allow_pass_fightable=True)
+        self.assertFalse(r_pass[0]['blocked'])
+
+        # Elite within 35yd stays blocked even with allow_pass_fightable=True!
+        st_elite = dict(st_low, visible_objects=[low_non_wl, danger_elite])
+        r_elite_pass = {r['guid']: r for r in assess(st_elite, here, [dest], None, {77777, 77778}, 0.0, set(), max_level_delta=2, max_defend_level_delta=2, allow_pass_fightable=True)}
+        self.assertFalse(r_elite_pass['low_mob']['blocked'])
+        self.assertTrue(r_elite_pass['elite_mob']['blocked'])
+        self.assertTrue(r_elite_pass['elite_mob']['high_danger'])
+
+        # Neighbor policy: non-whitelist +2 ordinary mob uses real 18+2+3=23yd aggro (not 30yd panic).
+        plus2_non_wl = {
+            'guid': 'p2_mob', 'type_id': 3, 'entry': 77779, 'rank': 0, 'level': 35,
+            'health': 1000, 'max_health': 1000,
+            'movement': {'position_xyzo': [-11985.0, 100.0, 15.0, 0.0]},  # 25yd away
+        }
+        recs = {r['neighbor']: r for r in evaluate(
+            {'self': {'level': 33}, 'visible_objects': [plus2_non_wl]},
+            {'guid': 'tgt', 'entry': 1108, 'position': [-12012.0, 100.0, 15.0]},
+            here, 0.0, {1108: {'faction': 14, 'rank': 0}, 77779: {'faction': 16, 'rank': 0}},
+            set(), True, max_defend_level_delta=2,
+        )}
+        self.assertFalse(recs['p2_mob']['blocked'])
+
+        # patrol_hold safety: low non-whitelist mob nearby -> NOT unsafe hold!
+        escape = {'origin': list(here), 'points': [dict(zip(('x', 'y', 'z'), here))]}
+        def assess_fn(s, h, ps, tgt=None, *, allow_pass_fightable=False):
+            return not any(r['blocked'] for r in assess(s, h, ps, tgt, {77777, 77778}, 0.0, set(), max_level_delta=2, max_defend_level_delta=2, allow_pass_fightable=allow_pass_fightable))
+        act_low, safe_low, _ = worker.evaluate_patrol_hold_safety(
+            st_low, here, escape, assess_path_fn=assess_fn, scan_fn=lambda s, h: [], healthy_search_fn=lambda s: True,
+        )
+        self.assertEqual((act_low, safe_low), ('fightable_blocker_pass_through', True))
+        # High-danger elite nearby -> triggers unsafe_hold!
+        act_el, safe_el, _ = worker.evaluate_patrol_hold_safety(
+            st_elite, here, escape, assess_path_fn=assess_fn, scan_fn=lambda s, h: [], healthy_search_fn=lambda s: True,
+        )
+        self.assertEqual((act_el, safe_el), ('unsafe_hold', False))
+
+
+class OutOfBoundsAndFieldLeashTests(unittest.TestCase):
+    def test_target_drifting_outside_bounds_does_not_abort_and_returns_to_bounds(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_oob', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        worker.P['_active_bounds_rects'] = [list(worker.P['bounds'])]
+        # Bounds X=[-12077, -11950], Y=[-105, 251]; mob drifts 0.85yd west of X=-12077 -> -12077.85!
+        oob_gorilla = {
+            'guid': 'g1', 'type_id': 3, 'entry': 1108, 'rank': 0, 'level': 33,
+            'health': 400, 'max_health': 900, 'health_transmitted': True,
+            'movement': {'position_xyzo': [-12077.85, 50.0, 15.0, 0.0]},
+        }
+        state = {
+            'self': {'guid': '9', 'level': 33, 'health': 1200, 'max_health': 1600, 'ghost': False, 'in_combat': True},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [oob_gorilla],
+            'event_log': [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'g1', 'target_guid': '9'}}],
+        }
+        proof = types.SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
+        stopped, _ = worker.evaluate_refresh_guard(
+            state, 'g1', proof, 0.0, 999.0, 10.0, 340, True, lambda s, g: True, 10,
+        )
+        self.assertIsNone(stopped)
+
+        # Elite outside bounds still aborts.
+        oob_elite = dict(oob_gorilla, rank=1)
+        state_el = dict(state, visible_objects=[oob_elite])
+        stopped_el, _ = worker.evaluate_refresh_guard(
+            state_el, 'g1', proof, 0.0, 999.0, 10.0, 340, True, lambda s, g: True, 10,
+        )
+        self.assertIsNotNone(stopped_el)
+        self.assertEqual(stopped_el[0], 'refresh_target_outside_bounds')
+
+        # Post-combat return_inside_bounds walks back inside bounds without retreating to camp.
+        pos = [[-12080.0, 50.0, 15.0]]
+        moves = []
+
+        def surface_fn(a, b):
+            return [{'x': a[0], 'y': a[1], 'z': a[2]}, {'x': b[0], 'y': b[1], 'z': b[2]}]
+
+        def move_fn(ps, phase, allow_pass_fightable=False):
+            moves.append((phase, allow_pass_fightable, ps[-1]))
+            pos[0] = [ps[-1]['x'], ps[-1]['y'], ps[-1]['z']]
+            return True
+
+        ok, rec = worker.return_inside_bounds(
+            here=pos[0],
+            rects=[worker.P['bounds']],
+            inside_fn=worker.inside,
+            surface_fn=surface_fn,
+            assess_path_fn=lambda s, h, ps, t=None, allow_pass_fightable=False: True,
+            move_fn=move_fn,
+            drain_fn=lambda: state,
+            get_pos=lambda: pos[0],
+        )
+        self.assertTrue(ok)
+        self.assertEqual(rec['status'], 'returned_to_bounds')
+        self.assertTrue(worker.inside(pos[0]))
+        self.assertEqual(moves[0][0], 'return_to_bounds')
+
+    def test_field_leash_stops_in_place_heals_and_returns_without_running_to_anchor(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_leash', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        worker.P['_active_bounds_rects'] = [list(worker.P['bounds'])]
+        anchor = [-12357.88281, 155.56027, 4.30149]
+        start = [-12060.0, 100.0, 15.0]
+        # Build straight escape points from start (-12060) to anchor (-12357.88) in 10yd steps.
+        pts = []
+        steps = 30
+        for i in range(steps + 1):
+            frac = i / steps
+            pts.append({
+                'x': start[0] + (anchor[0] - start[0]) * frac,
+                'y': start[1] + (anchor[1] - start[1]) * frac,
+                'z': start[2] + (anchor[2] - start[2]) * frac,
+            })
+        pos = [list(start)]
+        escape_box = [{'origin': list(start), 'points': list(pts), 'safe_anchor': list(anchor)}]
+        now = [100.0]
+        anchor_fallback_called = [0]
+        returned_to_bounds = [0]
+
+        def drain_fn():
+            # Combat drops once we retreated >= 45yd from start!
+            dist_from_start = math.dist(pos[0], start)
+            in_combat = dist_from_start < 45.0
+            evs = [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'bad1', 'target_guid': '9'}}] if in_combat else []
+            return {
+                'self': {'guid': '9', 'level': 33, 'health': 500, 'max_health': 1600, 'ghost': False, 'in_combat': in_combat},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+                'event_log': evs,
+            }
+
+        def rpc_fn(method, params):
+            if method == 'bridge.follow_path':
+                end_p = params['points'][-1]
+                return {'result': {'submittedPosition': [end_p['x'], end_p['y'], end_p['z'], 0.0]}}
+            return {'result': {}}
+
+        def wait_rec_fn(limit, *, target_ratio=0.75, allow_incoming=True, allow_outside_bounds=True):
+            now[0] += 6.0
+            return 'ready', {'health': 1250, 'max_health': 1600}
+
+        def ret_bounds_fn():
+            returned_to_bounds[0] += 1
+            pos[0] = [-12075.0, 100.0, 15.0]
+            return True, {'status': 'returned_to_bounds', 'actual': list(pos[0])}
+
+        resumed, rec = worker.execute_field_leash_retreat_and_resume(
+            reason='combat_recovery_retreat',
+            kills_so_far=5,
+            anchor=anchor,
+            self_guid='9',
+            hostile={1108},
+            deadline=900.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos[0],
+            set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            get_escape=lambda: escape_box[0],
+            set_escape=lambda esc: escape_box.__setitem__(0, esc),
+            drain_fn=drain_fn,
+            rpc_fn=rpc_fn,
+            stream_now_fn=lambda: now[0] * 1000.0,
+            wait_recovery_fn=wait_rec_fn,
+            return_to_bounds_fn=ret_bounds_fn,
+            inside_fn=worker.inside,
+            fallback_anchor_resume_fn=lambda: (anchor_fallback_called.__setitem__(0, anchor_fallback_called[0] + 1) or True, {'status': 'resumed'}),
+            clock=lambda: now[0],
+            wall_clock=lambda: now[0],
+            sleep=lambda s: now.__setitem__(0, now[0] + s),
+        )
+        self.assertTrue(resumed)
+        self.assertEqual(rec['status'], 'resumed_in_field')
+        self.assertTrue(rec['leashed_in_field'])
+        self.assertFalse(rec['reached_anchor'])
+        self.assertEqual(anchor_fallback_called[0], 0)
+        self.assertGreater(math.dist(rec['leash_position'], anchor), 150.0)
+        self.assertEqual(returned_to_bounds[0], 1)
+        self.assertTrue(worker.inside(pos[0]))
+
+    def test_field_leash_falls_back_to_anchor_when_combat_persists(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_leash_fb', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        anchor = [-12357.88281, 155.56027, 4.30149]
+        start = [-12300.0, 155.56027, 4.30149]
+        pts = [
+            {'x': start[0] + (anchor[0] - start[0]) * (i / 6), 'y': start[1], 'z': start[2]}
+            for i in range(7)
+        ]
+        pos = [list(start)]
+        escape_box = [{'origin': list(start), 'points': list(pts), 'safe_anchor': list(anchor)}]
+        now = [100.0]
+        fallback_calls = [0]
+
+        def drain_always_combat():
+            return {
+                'self': {'guid': '9', 'level': 33, 'health': 800, 'max_health': 1600, 'ghost': False, 'in_combat': True},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+                'event_log': [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'bad1', 'target_guid': '9'}}],
+            }
+
+        def rpc_fn(method, params):
+            if method == 'bridge.follow_path':
+                end_p = params['points'][-1]
+                return {'result': {'submittedPosition': [end_p['x'], end_p['y'], end_p['z'], 0.0]}}
+            return {'result': {}}
+
+        def fallback_fn():
+            fallback_calls[0] += 1
+            return True, {'status': 'resumed', 'actual': list(anchor)}
+
+        resumed, rec = worker.execute_field_leash_retreat_and_resume(
+            reason='combat_recovery_retreat',
+            kills_so_far=5,
+            anchor=anchor,
+            self_guid='9',
+            hostile={1108},
+            deadline=900.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos[0],
+            set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            get_escape=lambda: escape_box[0],
+            set_escape=lambda esc: escape_box.__setitem__(0, esc),
+            drain_fn=drain_always_combat,
+            rpc_fn=rpc_fn,
+            stream_now_fn=lambda: now[0] * 1000.0,
+            wait_recovery_fn=lambda *a, **kw: ('ready', {}),
+            return_to_bounds_fn=lambda: (True, {}),
+            inside_fn=worker.inside,
+            fallback_anchor_resume_fn=fallback_fn,
+            clock=lambda: now[0],
+            wall_clock=lambda: now[0],
+            sleep=lambda s: now.__setitem__(0, now[0] + s),
+        )
+        self.assertTrue(resumed)
+        self.assertTrue(rec['reached_anchor'])
+        self.assertTrue(rec['fallback_to_anchor'])
+        self.assertEqual(fallback_calls[0], 1)
+
+    def test_field_leash_reaggro_fightable_and_danger_re_retreat(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_leash_re', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        worker.P['_active_bounds_rects'] = [list(worker.P['bounds'])]
+        anchor = [-12357.88281, 155.56027, 4.30149]
+        start = [-12060.0, 100.0, 15.0]
+        pts = [
+            {
+                'x': start[0] + (anchor[0] - start[0]) * (i / 30),
+                'y': start[1] + (anchor[1] - start[1]) * (i / 30),
+                'z': start[2] + (anchor[2] - start[2]) * (i / 30),
+            }
+            for i in range(31)
+        ]
+
+        # Case A: Fightable mob ambushes during field healing -> returns resumed_incoming_engage immediately.
+        pos = [list(start)]
+        esc_box = [{'origin': list(start), 'points': list(pts), 'safe_anchor': list(anchor)}]
+        now = [100.0]
+
+        def drain_a():
+            in_c = math.dist(pos[0], start) < 25.0
+            evs = [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'bad1', 'target_guid': '9'}}] if in_c else []
+            return {
+                'self': {'guid': '9', 'level': 33, 'health': 1100, 'max_health': 1600, 'ghost': False, 'in_combat': in_c},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+                'event_log': evs,
+            }
+
+        def rpc_fn(method, params):
+            if method == 'bridge.follow_path':
+                end_p = params['points'][-1]
+                return {'result': {'submittedPosition': [end_p['x'], end_p['y'], end_p['z'], 0.0]}}
+            return {'result': {}}
+
+        resumed_a, rec_a = worker.execute_field_leash_retreat_and_resume(
+            reason='combat_recovery_retreat', kills_so_far=3, anchor=anchor, self_guid='9', hostile={1108},
+            deadline=900.0, stop_requested={'reason': None},
+            get_pos=lambda: pos[0], set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            get_escape=lambda: esc_box[0], set_escape=lambda e: esc_box.__setitem__(0, e),
+            drain_fn=drain_a, rpc_fn=rpc_fn, stream_now_fn=lambda: now[0] * 1000.0,
+            wait_recovery_fn=lambda *a, **kw: ('incoming_engage', {'reason': 'healthy_single_near_level_attacker'}),
+            return_to_bounds_fn=lambda: (True, {}), inside_fn=worker.inside,
+            clock=lambda: now[0], wall_clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s),
+        )
+        self.assertTrue(resumed_a)
+        self.assertEqual(rec_a['status'], 'resumed_incoming_engage')
+
+        # Case B: High-danger mob ambushes during field healing -> continues retreating, re-leashes, heals, returns to bounds!
+        pos = [list(start)]
+        esc_box = [{'origin': list(start), 'points': list(pts), 'safe_anchor': list(anchor)}]
+        now = [100.0]
+        rec_calls = [0]
+
+        def wait_rec_b(*a, **kw):
+            rec_calls[0] += 1
+            if rec_calls[0] == 1:
+                return 'incoming_retreat', {'reason': 'attacker_ineligible'}
+            return 'ready', {'health': 1300, 'max_health': 1600}
+
+        resumed_b, rec_b = worker.execute_field_leash_retreat_and_resume(
+            reason='combat_recovery_retreat', kills_so_far=3, anchor=anchor, self_guid='9', hostile={1108},
+            deadline=900.0, stop_requested={'reason': None},
+            get_pos=lambda: pos[0], set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            get_escape=lambda: esc_box[0], set_escape=lambda e: esc_box.__setitem__(0, e),
+            drain_fn=drain_a, rpc_fn=rpc_fn, stream_now_fn=lambda: now[0] * 1000.0,
+            wait_recovery_fn=wait_rec_b,
+            return_to_bounds_fn=lambda: (pos.__setitem__(0, [-12075.0, 100.0, 15.0]) or True, {'status': 'returned_to_bounds'}),
+            inside_fn=worker.inside,
+            clock=lambda: now[0], wall_clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s),
+        )
+        self.assertTrue(resumed_b)
+        self.assertEqual(rec_b['status'], 'resumed_in_field')
+        self.assertEqual(rec_b['re_retreats'], 1)
+        self.assertGreaterEqual(rec_b['chunks_retreated'], 2)
+        self.assertFalse(rec_b['reached_anchor'])
+
+    def test_stv_stage_configs_contain_explicit_configurable_parameters(self):
+        for rel in ('data/stages/33_35_stv_gromgol_east.json', 'data/stages/33_37_stv_gromgol.json'):
+            cfg = json.loads((ROOT / rel).read_text(encoding='utf-8'))
+            self.assertEqual(cfg['max_target_level_delta'], 2, rel)
+            self.assertEqual(cfg['max_defend_level_delta'], 2, rel)
+            self.assertEqual(cfg['max_simultaneous_attackers'], 2, rel)
+            self.assertEqual(cfg['multi_attacker_floor_ratio'], 0.35, rel)
+            self.assertEqual(cfg['multi_attacker_engage_min_ratio'], 0.65, rel)
+            self.assertTrue(cfg['field_leash_resume'], rel)
+
+
+if __name__ == '__main__':
+    unittest.main()

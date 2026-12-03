@@ -111,21 +111,24 @@ def self_shapeshift_form(state, self_guid='9'):
 def commit_to_kill_allowed(state, target, health_floor, *,
                            execute_hp=DEFAULT_EXECUTE_HP,
                            execute_ratio=DEFAULT_EXECUTE_RATIO,
-                           self_guid='9'):
+                           self_guid='9',
+                           max_attackers=2):
     """Decide whether to finish the mob instead of retreating at low HP.
 
     High-priority survival rule: when our HP drops at or below ``health_floor``
     during an active single-target fight, DO NOT stop attacking and run away if EITHER:
       1. The target is in execute range (HP <= execute_hp or <= execute_ratio of max HP), OR
       2. The target's remaining HP is strictly less than our remaining HP.
-    Never override retreat when facing 2+ simultaneous attackers.
+    When facing 2..max_attackers simultaneous attackers, only finish if the primary target
+    is in strict execute range and self HP retains survivability margin.
     """
     me = (state or {}).get('self') or {}
     self_hp = me.get('health')
     if not isinstance(self_hp, (int, float)) or self_hp <= 0 or me.get('ghost'):
         return False, {'reason': 'self_dead_or_ghost', 'self_hp': self_hp}
     attackers = directed_attacker_ids(state, self_guid)
-    if len(attackers) >= 3:
+    limit = max(1, int(max_attackers))
+    if len(attackers) > limit:
         return False, {'reason': 'multi_attacker_no_commit', 'self_hp': int(self_hp), 'attackers': sorted(attackers)}
     if not target or not target.get('health_transmitted', True):
         return False, {'reason': 'target_health_unknown', 'self_hp': int(self_hp)}
@@ -137,7 +140,7 @@ def commit_to_kill_allowed(state, target, health_floor, *,
     max_hp = int(me.get('max_health') or self_hp or 1)
     target_hp = int(target_hp)
     target_max = int(target.get('max_health') or 0)
-    if len(attackers) == 2:
+    if len(attackers) >= 2:
         strict_exec = (target_hp <= execute_hp) or (
             target_max > 0 and target_hp <= target_max * min(0.20, execute_ratio)
         )
@@ -180,7 +183,8 @@ def commit_to_kill_allowed(state, target, health_floor, *,
 def should_override_low_hp_stop(state, target, proof_state, health_floor, *,
                                 execute_hp=DEFAULT_EXECUTE_HP,
                                 execute_ratio=DEFAULT_EXECUTE_RATIO,
-                                self_guid='9'):
+                                self_guid='9',
+                                max_attackers=2):
     """Gate low-HP commit-to-kill without ever suppressing non-HP safety stops."""
     reasons = getattr(proof_state, 'reasons', None)
     if getattr(proof_state, 'recovery_required', False):
@@ -192,7 +196,7 @@ def should_override_low_hp_stop(state, target, proof_state, health_floor, *,
     return commit_to_kill_allowed(
         state, target, health_floor,
         execute_hp=execute_hp, execute_ratio=execute_ratio,
-        self_guid=self_guid,
+        self_guid=self_guid, max_attackers=max_attackers,
     )
 
 

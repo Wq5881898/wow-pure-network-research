@@ -484,13 +484,26 @@ class WarriorCombatRotationTests(unittest.TestCase):
             )
             self.assertIsNone(stopped_2v1)
 
-            # 1b) 3 attackers OR over-leveled (+2) add -> early abort immediately!
-            st_over = mk_state(436, 322, 17, 22)
+            # 1b) Default max_defend_level_delta=2 stands against +2 ordinary add, early-aborts on +3 or elite;
+            # configuring max_defend_level_delta=1 early-aborts on +2 as well.
+            st_plus2 = mk_state(436, 322, 17, 22)
+            stopped_plus2, _ = worker.evaluate_refresh_guard(
+                st_plus2, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 10,
+            )
+            self.assertIsNone(stopped_plus2)
+            st_over = mk_state(436, 322, 17, 23)
             stopped_over, _ = worker.evaluate_refresh_guard(
                 st_over, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 10,
             )
             self.assertIsNotNone(stopped_over)
             self.assertEqual(stopped_over[0], 'refresh_multi_attacker_retreat')
+            worker.P['max_defend_level_delta'] = 1
+            stopped_over_cfg1, _ = worker.evaluate_refresh_guard(
+                st_plus2, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 10,
+            )
+            self.assertIsNotNone(stopped_over_cfg1)
+            self.assertEqual(stopped_over_cfg1[0], 'refresh_multi_attacker_retreat')
+            worker.P.pop('max_defend_level_delta', None)
 
             # 2) 2 ordinary mobs below 35% raised floor (150/459 <= 161) with primary healthy (200/386) -> retreat!
             st_floor_retreat = mk_state(150, 200, 17, 17)

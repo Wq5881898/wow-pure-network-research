@@ -245,8 +245,11 @@ def apply_runtime_options(spec, worker_P, args):
         worker_P['auto_town_service'] = True
     if getattr(args, 'no_in_session_resume', False):
         worker_P['in_session_resume'] = False
+        worker_P['field_leash_resume'] = False
     elif 'in_session_resume' in defaults:
         worker_P['in_session_resume'] = bool(defaults['in_session_resume'])
+    if 'field_leash_resume' in defaults and not getattr(args, 'no_in_session_resume', False):
+        worker_P['field_leash_resume'] = bool(defaults['field_leash_resume'])
     if getattr(args, 'max_session_resumes', None) is not None:
         worker_P['max_session_resumes'] = int(args.max_session_resumes)
     elif 'max_session_resumes' in defaults:

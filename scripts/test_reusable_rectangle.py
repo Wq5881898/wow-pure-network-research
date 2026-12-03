@@ -443,6 +443,8 @@ class ReusableRectangleTests(unittest.TestCase):
              'movement': {'position_xyzo': [-2520.0, -1850.0, 93.0, 0.0]}},
             {'guid': 'hawk_overlevel', 'type_id': 3, 'entry': 3424, 'level': 23, 'rank': 0, 'health': 600,
              'movement': {'position_xyzo': [-2525.0, -1850.0, 93.0, 0.0]}},
+            {'guid': 'hawk_plus3', 'type_id': 3, 'entry': 3424, 'level': 24, 'rank': 0, 'health': 660,
+             'movement': {'position_xyzo': [-2525.0, -1850.0, 93.0, 0.0]}},
         ]
         state = {'self': {'level': 21}, 'visible_objects': objs}
         recs = {r['neighbor']: r for r in evaluate(state, target, here, 0, rows, set(), True)}
@@ -450,10 +452,14 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertTrue(recs['courser_close']['blocked'])
         self.assertFalse(recs['liz_far']['blocked'])
         self.assertTrue(recs['liz_close']['blocked'])
-        # Unreviewed ordinary +1 mob uses real 18+1+3=22yd envelope (not blocked at 25yd, blocked at 20yd); +2 still blocked at 30yd
+        # Default max_defend_level_delta=2: +1/+2 unreviewed ordinary mobs use real aggro envelope (not blocked at 25yd),
+        # while +3 still hits conservative 30yd fallback; max_defend_level_delta=1 preserves +2 30yd fallback.
         self.assertFalse(recs['hawk_unreviewed']['blocked'])
         self.assertTrue(recs['hawk_unreviewed_close']['blocked'])
-        self.assertTrue(recs['hawk_overlevel']['blocked'])
+        self.assertFalse(recs['hawk_overlevel']['blocked'])
+        self.assertTrue(recs['hawk_plus3']['blocked'])
+        recs_d1 = {r['neighbor']: r for r in evaluate(state, target, here, 0, rows, set(), True, max_defend_level_delta=1)}
+        self.assertTrue(recs_d1['hawk_overlevel']['blocked'])
 
     def test_dispatch_guard_allows_bounded_add_self_defense_but_blocks_voluntary_blocked_exit(self):
         orig = (worker.RUN, worker.PLAN)
@@ -1705,18 +1711,22 @@ class ReusableRectangleTests(unittest.TestCase):
             self.assertFalse(worker.candidate_identity(mob29, defending=False, player_level=27))
             self.assertTrue(worker.candidate_identity(mob29, defending=True, player_level=27))
             worker.P['level_band'] = [24, 28]
-            # Field guard: +1 mob uses exact 18+1+3=22yd envelope (not blocked at 24yd, blocked at 21yd);
-            # +2 mob still enforces full 35yd buffer (blocked at 30yd);
-            # when selected as target with selected_max=28, approaching lv28 is allowed while lv29 stays blocked.
+            # Field guard: default max_defend_level_delta=2 uses real aggro envelope for +1/+2 (not 35yd panic),
+            # while +3 (lv30) or elite enforces 35yd danger buffer; explicit max_defend_level_delta=1 restores 35yd for +2.
+            mob30 = {'guid': 'm30', 'type_id': 3, 'entry': 3825, 'level': 30, 'rank': 0, 'health': 900,
+                     'movement': {'position_xyzo': [2030.0, -2260.0, 106.0, 0.0]}}
             st = {
                 'transport_poll': {'caught_up': True},
                 'self': {'guid': '9', 'level': 27},
-                'visible_objects': [wolf28, mob29],
+                'visible_objects': [wolf28, mob29, mob30],
             }
             here = [2000.0, -2260.0, 106.0]
             res = {r['guid']: r for r in worker.assess(st, here, [{'x': 2000.0, 'y': -2260.0, 'z': 106.0}], None, {3825}, 1000.0, set())}
             self.assertFalse(res['w28']['blocked'])
-            self.assertTrue(res['m29']['blocked'])
+            self.assertFalse(res['m29']['blocked'])
+            self.assertTrue(res['m30']['blocked'])
+            res_d1 = {r['guid']: r for r in worker.assess(st, here, [{'x': 2000.0, 'y': -2260.0, 'z': 106.0}], None, {3825}, 1000.0, set(), max_defend_level_delta=1)}
+            self.assertTrue(res_d1['m29']['blocked'])
             wolf28['movement']['position_xyzo'][0] = 2021.0
             res2 = {r['guid']: r for r in worker.assess(st, here, [{'x': 2000.0, 'y': -2260.0, 'z': 106.0}], None, {3825}, 1000.0, set())}
             self.assertTrue(res2['w28']['blocked'])

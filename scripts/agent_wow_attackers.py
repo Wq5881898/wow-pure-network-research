@@ -27,17 +27,21 @@ def active_attackers(state, player_guid):
             and o.get('health', 0) > 0]
 
 
-def bounded_encounter(state, player_guid, target_guid):
-    """Accept one target or a pair of ordinary fightable creatures (level <= self+1, rank 0)."""
+def bounded_encounter(state, player_guid, target_guid, *, max_level_delta=2, max_attackers=2):
+    """Accept up to `max_attackers` ordinary fightable creatures (level <= self+max_level_delta, rank 0)."""
     ids = directed_attacker_ids(state, player_guid) | ({target_guid} if target_guid else set())
     if len(ids) <= 1:
         return True
+    limit = max(1, int(max_attackers))
+    if len(ids) > limit:
+        return False
+    delta = int(max_level_delta)
     level = (state.get('self') or {}).get('level', 0)
     units = {o['guid']: o for o in state.get('visible_objects', [])}
-    return len(ids) == 2 and all(
+    return all(
         guid in units and units[guid].get('type_id') == 3
         and units[guid].get('health', 0) > 0 and units[guid].get('rank', 0) == 0
-        and 1 <= units[guid].get('level', 0) <= level + 1 for guid in ids)
+        and 1 <= units[guid].get('level', 0) <= level + delta for guid in ids)
 
 
 def bind_single_attacker(backend):
