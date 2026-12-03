@@ -2893,6 +2893,9 @@ def main():
         save();b.open();init_state=b.drain();d['initial']=player_progress(init_state);assert level_in_stage(d['initial']['level'])
         if combat_rot is not None:
             combat_rot.update(init_state)
+            if combat_rot.ensure_battle_stance(init_state) is not None:
+                time.sleep(.25)
+                combat_rot.update(b.drain())
             d['warrior_combat']=combat_rot.summary()
         here=list(b.submitted_position[:3]);assert math.dist(here,login_anchor)<=.15
         escape={'origin':here,'points':points([here]),'safe_anchor':login_anchor}
@@ -3270,6 +3273,13 @@ def main():
                 nonlocal escape
                 escape={'origin':list(goal_here[:3]),'points':points([goal_here]+route['back'][1:]),'safe_anchor':anchor}
                 b._escape_route=b.travel_return_route=escape
+            def _move_out_migration(ps):
+                if combat_rot is not None:
+                    if combat_rot.ensure_battle_stance(b.drain()) is not None:
+                        time.sleep(.25)
+                        combat_rot.update(b.drain())
+                    d['warrior_combat']=combat_rot.summary()
+                return move(ps,'migration')
             cursor_before=b.cursor
             resumed,rec=execute_anchor_retreat_and_resume(
                 reason=stop_reason,
@@ -3286,7 +3296,7 @@ def main():
                 readiness_fn=readiness,
                 assess_path_fn=assess_path,
                 reset_escape_to_anchor_fn=_reset_anchor_escape,
-                move_out_fn=lambda ps:move(ps,'migration'),
+                move_out_fn=_move_out_migration,
                 rebind_escape_to_back_fn=_rebind_back_escape,
                 inside_fn=inside,
                 active_attackers_fn=lambda st:active_attackers(st,self_guid),

@@ -16,9 +16,11 @@ import agent_wow_rectangle_worker as worker
 from agent_wow_combat_outcome import CombatOutcome
 from agent_wow_worldstate import IncrementalWorld
 from warrior_combat import (
+    BATTLE_STANCE,
     BLOOD_FURY,
     BLOODRAGE,
     EXECUTE,
+    FORM_BATTLE_STANCE,
     HAMSTRING,
     OVERPOWER,
     VICTORIOUS_AURA,
@@ -768,6 +770,43 @@ class WarriorCombatRotationTests(unittest.TestCase):
         st4['visible_objects'][0]['max_health'] = 500
         rot.tick_combat(st4, st4['visible_objects'][0], 2.5)
         self.assertEqual([p['spell'] for _, p in b.calls], [20658])
+
+    def test_ensure_battle_stance_reapplies_when_missing_and_skips_when_active(self):
+        clock = FakeClock(500.0)
+        b = FakeBackend()
+        rot = WarriorCombat(b, clock=clock, learned_spells={BATTLE_STANCE, 6548, 11549})
+
+        # 1) shapeshift is None (e.g. after server crash/restart) -> dispatches 2457
+        st_none = self._state(rage=0, self_hp=1800, tgt_hp=500, in_combat=False, events=[])
+        rec1 = rot.ensure_battle_stance(st_none)
+        self.assertIsNotNone(rec1)
+        self.assertEqual(rec1['spell'], BATTLE_STANCE)
+        self.assertEqual(rec1['target_guid'], '0')
+        self.assertEqual(rec1['reason'], 'ensure_battle_stance')
+        self.assertEqual([p['spell'] for _, p in b.calls], [BATTLE_STANCE])
+
+        # 2) Within 2.0s cooldown -> suppressed (no spam)
+        clock.advance(1.5)
+        b.calls.clear()
+        self.assertIsNone(rot.ensure_battle_stance(st_none))
+        self.assertEqual(b.calls, [])
+
+        # 3) After >=2.0s with shapeshift still 0 in tick_combat -> auto-reapplies 2457 and holds melee casts
+        clock.advance(0.6)
+        evs = [{'sequence': 1, 'guid': '9', 'fields': {'122': 0}}]
+        st_zero = self._state(rage=200, self_hp=1800, tgt_hp=500, in_combat=True, events=evs)
+        dispatched = rot.tick_combat(st_zero, st_zero['visible_objects'][0], 2.5)
+        self.assertEqual([r['spell'] for r in dispatched], [BATTLE_STANCE])
+        self.assertEqual([p['spell'] for _, p in b.calls], [BATTLE_STANCE])
+
+        # 4) Once server reports shapeshift == 17 (FORM_BATTLE_STANCE) -> never re-dispatches 2457
+        clock.advance(5.0)
+        b.calls.clear()
+        evs.append({'sequence': 2, 'guid': '9', 'fields': {'122': FORM_BATTLE_STANCE << 24}})
+        st_active = self._state(rage=200, self_hp=1800, tgt_hp=500, in_combat=False, events=evs)
+        self.assertIsNone(rot.ensure_battle_stance(st_active))
+        self.assertEqual(rot.shapeshift, FORM_BATTLE_STANCE)
+        self.assertEqual(b.calls, [])
 
 
 if __name__ == '__main__':

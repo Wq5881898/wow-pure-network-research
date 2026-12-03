@@ -14,6 +14,8 @@ from agent_wow_spell_cast_evidence import decode_spell
 from warrior_shout import aura_records
 
 # Spell IDs (WotLK 3.3.5a Spell.dbc verified against local server)
+BATTLE_STANCE = 2457
+FORM_BATTLE_STANCE = 17
 BATTLE_SHOUT_RANKS = (11549, 6192, 5242, 6673)
 HEROIC_STRIKE_RANKS = (11565, 11564, 1608, 285, 284, 78)
 REND_RANKS = (11572, 6548, 6547, 6546, 772)
@@ -459,7 +461,24 @@ class WarriorCombat:
 
     def _stance_ok(self):
         # Battle Stance (17) or Berserker Stance (19); allow None only before first field update
-        return self.shapeshift in (None, 17, 19)
+        return self.shapeshift in (None, FORM_BATTLE_STANCE, 19)
+
+    def ensure_battle_stance(self, state):
+        """Ensure Battle Stance (2457 / form 17) is active; re-apply if missing."""
+        self.update(state)
+        me = (state or {}).get('self') or {}
+        if me.get('ghost') or (me.get('health') is not None and (me.get('health') or 0) <= 0):
+            return None
+        if state and state.get('errors'):
+            return None
+        if self.shapeshift == FORM_BATTLE_STANCE:
+            return None
+        if self.learned_spells and BATTLE_STANCE not in self.learned_spells:
+            return None
+        now = self.clock()
+        if now - self.last_cast_by_spell.get(BATTLE_STANCE, -100) < 2.0:
+            return None
+        return self._dispatch(BATTLE_STANCE, '0', gcd=False, reason='ensure_battle_stance')
 
     def _effective_rage(self, me, now):
         if now >= self.pending_rage_until:
@@ -484,8 +503,14 @@ class WarriorCombat:
             return []
         if not math.isfinite(distance) or distance > 5.5:
             return []
+
+        dispatched = []
+        if self.shapeshift != FORM_BATTLE_STANCE:
+            rec = self.ensure_battle_stance(state)
+            if rec is not None:
+                dispatched.append(rec)
         if not self._stance_ok():
-            return []
+            return dispatched
 
         now = self.clock()
         rage = self._effective_rage(me, now)
@@ -493,7 +518,6 @@ class WarriorCombat:
         t_max = int(target.get('max_health') or 0)
         self_hp = int(me['health'])
         self_max = int(me.get('max_health') or 0)
-        dispatched = []
 
         # 1. Off-GCD: Blood Fury (0 rage, 2-min CD) & Bloodrage (0 rage, 1-min CD) on healthy pull
         if (self.use_blood_fury and BLOOD_FURY in self.learned_spells
@@ -718,7 +742,7 @@ class WarriorCombat:
         return {
             'learned_combat_spells': sorted(
                 s for s in self.learned_spells
-                if s in (*BATTLE_SHOUT_RANKS, *HEROIC_STRIKE_RANKS, *REND_RANKS,
+                if s in (BATTLE_STANCE, *BATTLE_SHOUT_RANKS, *HEROIC_STRIKE_RANKS, *REND_RANKS,
                          *EXECUTE_RANKS, *MORTAL_STRIKE_RANKS,
                          VICTORY_RUSH, OVERPOWER, BLOODRAGE, BLOOD_FURY,
                          HAMSTRING, *IMP_HS_TALENT_SPELLS)
