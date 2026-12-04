@@ -572,6 +572,54 @@ def choose_patrol_stepping_stones(here, target_pt, candidates, *, min_hop=25.0, 
             break
     return out
 
+
+def find_in_bounds_stepping_stone(
+    here, target_pt, stone_pool, *, surface_fn, field_path_fn,
+    projection_failures=None, min_hop=12.0, max_hop=105.0,
+):
+    """When a direct Detour path clips outside composite active_rects (e.g. L-shape corner),
+    route via an interior stepping stone whose surface path stays fully in bounds.
+    First tries monotonic stepping stones; falls back to concave-corner bridge stones
+    (preferring stones inside a rect containing `target_pt`)."""
+    candidates = list(choose_patrol_stepping_stones(here, target_pt, stone_pool, min_hop=min_hop, max_hop=max_hop))
+    rects = active_bounds_rects()
+    target_rects = [r for r in rects if _in_bounds_rect(target_pt, r)]
+    d_total = math.hypot(target_pt[0] - here[0], target_pt[1] - here[1])
+    corner_scored = []
+    for raw in stone_pool or ():
+        pt = xyz(raw)
+        if not inside(pt):
+            continue
+        d_hop = math.hypot(pt[0] - here[0], pt[1] - here[1])
+        if d_hop < min_hop or d_hop > max_hop:
+            continue
+        d_rem = math.hypot(target_pt[0] - pt[0], target_pt[1] - pt[1])
+        if d_rem > d_total + 30.0:
+            continue
+        shares_target_rect = any(_in_bounds_rect(pt, r) for r in target_rects)
+        corner_scored.append((0 if shares_target_rect else 1, d_rem + 0.35 * d_hop, d_hop, pt))
+    corner_scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    for _, _, _, pt in corner_scored:
+        if any(math.hypot(pt[0] - prev[0], pt[1] - prev[1]) < 10.0 for prev in candidates):
+            continue
+        candidates.append(pt)
+        if len(candidates) >= 8:
+            break
+    for stone in candidates:
+        if projection_failures is not None and projection_failures.contains(here, stone):
+            continue
+        try:
+            ps = surface_fn(here, stone)
+        except PlanningYield:
+            raise
+        except RuntimeError as exc:
+            if projection_failures is not None:
+                projection_failures.record(here, stone, exc)
+            continue
+        if ps and field_path_fn(here, ps):
+            return stone, ps
+    return None, None
+
 def count_visible_targets_in_rects(
     state, here, now, excluded, retry_at, clock, rects,
     *, exclude_rects=None, max_radius=VISIBLE_PATROL_HINT_MAX_RADIUS,
@@ -2415,7 +2463,43 @@ def fresh_contact_rejection_detail(gate, contact, guid, stream_now_ms, inside_fn
     }
 
 
-def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadline, mono_now, health_floor, progression, encounter_fn, cursor, *, on_commit=None, execute_hp=DEFAULT_EXECUTE_HP, execute_ratio=DEFAULT_EXECUTE_RATIO):
+REFRESH_DEADLINE_GRACE_SECONDS = 60.0
+
+
+def should_continue_in_combat_past_soft_stop(
+    state, *, self_guid, deadline, mono_now, stop_requested=None,
+    add_trial=False, engage_on_contact=False, encounter_fn=None,
+    health_floor=None, grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS,
+    wall_now=None,
+):
+    """Allow finishing an already-active winnable fight past soft deadline/stop_requested."""
+    if not (add_trial or engage_on_contact):
+        return False
+    if not state or state.get('errors') or not (state.get('transport_poll') or {}).get('caught_up'):
+        return False
+    me = state.get('self') or {}
+    if me.get('ghost') or not level_in_stage(me.get('level', 0)):
+        return False
+    floor = combat_floor() if health_floor is None else health_floor
+    if (me.get('health') or 0) <= floor:
+        return False
+    att_ids = directed_attacker_ids(state, self_guid)
+    if me.get('in_combat') is False and not att_ids:
+        return False
+    grace = max(0.0, float(grace_seconds))
+    if mono_now >= deadline + grace:
+        return False
+    if stop_requested and stop_requested.get('reason'):
+        stop_ep = stop_requested.get('epoch')
+        now_ep = time.time() if wall_now is None else float(wall_now)
+        if stop_ep is not None and (now_ep - float(stop_ep)) >= grace:
+            return False
+    if encounter_fn is not None and not encounter_fn(state, None):
+        return False
+    return True
+
+
+def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadline, mono_now, health_floor, progression, encounter_fn, cursor, *, on_commit=None, execute_hp=DEFAULT_EXECUTE_HP, execute_ratio=DEFAULT_EXECUTE_RATIO, deadline_grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS):
     if proof_state.terminal == 'dead':
         return None, next((v for v in state['visible_objects'] if v['guid'] == target_guid), None)
     living_target = next((v for v in state['visible_objects'] if v['guid'] == target_guid), None)
@@ -2519,13 +2603,29 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
                     'multi_attackers': multi_attackers,
                     'commit_check': commit_detail,
                 }), None
+    in_active_combat = (
+        me.get('in_combat') is True
+        or target_guid in directed_attacker_ids(state, self_guid)
+        or (living_target.get('in_combat') is True and living_target.get('target_guid') in (None, self_guid))
+        or (
+            isinstance(living_target.get('health'), (int, float))
+            and isinstance(living_target.get('max_health'), (int, float))
+            and living_target['max_health'] > 0
+            and living_target['health'] < living_target['max_health']
+        )
+    )
     if mono_now >= deadline:
-        return ('refresh_deadline_exceeded', {
-            'stage': 'refresh',
-            'guid': target_guid,
-            'cursor': cursor,
-            'remaining_seconds': round(deadline - mono_now, 3),
-        }), None
+        hard_deadline = deadline + max(0.0, float(deadline_grace_seconds))
+        if not (legal_combat_target and in_active_combat) or mono_now >= hard_deadline:
+            return ('refresh_deadline_exceeded', {
+                'stage': 'refresh',
+                'guid': target_guid,
+                'cursor': cursor,
+                'remaining_seconds': round(deadline - mono_now, 3),
+                'hard_remaining_seconds': round(hard_deadline - mono_now, 3),
+                'in_active_combat': in_active_combat,
+                'legal_combat_target': legal_combat_target,
+            }), None
     if not level_in_stage(me.get('level', 0)):
         return ('refresh_level_changed', {
             'stage': 'refresh',
@@ -2565,7 +2665,7 @@ def evaluate_dispatch_guard(
     state, target_guid, params_guid, origin, stream_now_fn, deadline, mono_now,
     contact, escape, anchor, hostile, add_trial, handoff,
     encounter_fn, incoming_check_fn, neighbor_blockers_fn, cursor,
-    contact_timing=None,
+    contact_timing=None, deadline_grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS,
 ):
     t_guard0 = time.perf_counter()
     me = state['self']
@@ -2591,9 +2691,21 @@ def evaluate_dispatch_guard(
         return ('dispatch_target_missing', base_meta), None
     if params_guid != target_guid:
         return ('dispatch_guid_mismatch', {**base_meta, 'params_guid': params_guid}), None
-    if mono_now >= deadline:
-        return ('dispatch_deadline_exceeded', {**base_meta, 'remaining_seconds': round(deadline - mono_now, 3)}), None
     self_guid = current_char_guid()
+    defending_in_combat = (
+        handoff in ('bounded_add_trial', 'selected_attacker_at_accepted_landing')
+        or me.get('in_combat') is True
+        or target_guid in directed_attacker_ids(state, self_guid)
+    )
+    if mono_now >= deadline:
+        hard_deadline = deadline + max(0.0, float(deadline_grace_seconds))
+        if not defending_in_combat or mono_now >= hard_deadline:
+            return ('dispatch_deadline_exceeded', {
+                **base_meta,
+                'remaining_seconds': round(deadline - mono_now, 3),
+                'hard_remaining_seconds': round(hard_deadline - mono_now, 3),
+                'defending_in_combat': defending_in_combat,
+            }), None
     if not level_in_stage(me.get('level', 0)):
         return ('dispatch_level_changed', {**base_meta, 'level': me.get('level')}), None
     if me['health'] <= combat_floor():
@@ -3624,7 +3736,10 @@ def main():
                     elif moved or math.dist(actual,here)>.15:
                         return moved or True
             pass_through_candidate=None
-            for _ in range(6):
+            non_bounds_attempts=0
+            for _ in range(16):
+                if non_bounds_attempts>=6:
+                    break
                 now_mono=time.monotonic()
                 heading_use=last_search_heading if P.get('patrol_heading_inertia',True) else None
                 dest=spawn_patrol.next_destination(here,now_mono,heading=heading_use)
@@ -3638,25 +3753,33 @@ def main():
                 if not healthy_search(st):
                     return False
                 step_via=False
+                stone_pool=None
+                def _get_stone_pool():
+                    nonlocal stone_pool
+                    if stone_pool is None:
+                        stone_pool=(
+                            [s['nav_pos'] for s in spawn_patrol._active_spots()]
+                            +[fp['pos'] for fp in spawn_patrol.frontiers if spawn_patrol.inside(fp['pos'])]
+                            +([route['goal']] if route.get('goal') else [])
+                            +list(P.get('out_via') or ())
+                            +list(P.get('patrol_stepping_stones') or ())
+                        )
+                    return stone_pool
+                def _patrol_surface(a,pt):
+                    b._nav.reset();return surface(b,a,pt)
                 try:
-                    b._nav.reset();ps=surface(b,here,target_pt)
+                    ps=_patrol_surface(here,target_pt)
                 except PlanningYield as exc:
                     d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'status':'planning_yield','reason':str(exc),'cursor':b.cursor})
                     return False
                 except RuntimeError as exc:
                     ps=None
                     if 'surface walk left planned corridor' in str(exc) and math.dist(here,target_pt)>=70.0:
-                        stone_pool=(
-                            [s['nav_pos'] for s in spawn_patrol._active_spots()]
-                            +[fp['pos'] for fp in spawn_patrol.frontiers if spawn_patrol.inside(fp['pos'])]
-                            +([route['goal']] if route.get('goal') else [])
-                            +list(P.get('out_via') or ())
-                        )
-                        for stone in choose_patrol_stepping_stones(here,target_pt,stone_pool):
+                        for stone in choose_patrol_stepping_stones(here,target_pt,_get_stone_pool()):
                             if projection_failures.contains(here,stone):
                                 continue
                             try:
-                                b._nav.reset();ps=surface(b,here,stone)
+                                ps=_patrol_surface(here,stone)
                                 target_pt=stone;step_via=True;break
                             except PlanningYield as yexc:
                                 d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'status':'planning_yield','reason':str(yexc),'cursor':b.cursor})
@@ -3664,17 +3787,37 @@ def main():
                             except RuntimeError as sexc:
                                 projection_failures.record(here,stone,sexc)
                     if ps is None:
+                        non_bounds_attempts+=1
                         projection_failures.record(here,target_pt,exc)
                         spawn_patrol.mark_blocked(dest['key'],now_mono,ttl=30.0)
                         d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'status':'nav_rejected','reason':str(exc),'cursor':b.cursor})
                         continue
                 ps=trim_path_to_radius(ps,target_pt,(10.0 if step_via else dest['arrival_radius']*0.85))
+                if ps and not field_path(here,ps) and not step_via:
+                    try:
+                        stone,stone_ps=find_in_bounds_stepping_stone(
+                            here,target_pt,_get_stone_pool(),
+                            surface_fn=_patrol_surface,field_path_fn=field_path,
+                            projection_failures=projection_failures,min_hop=15.0,
+                        )
+                    except PlanningYield as yexc:
+                        d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'status':'planning_yield','reason':str(yexc),'cursor':b.cursor})
+                        return False
+                    if stone is not None and stone_ps:
+                        target_pt=stone;step_via=True
+                        ps=trim_path_to_radius(stone_ps,target_pt,10.0)
                 st=b.drain()
                 if not healthy_search(st):
                     return False
                 s_seg,s_tot=move_chunk_caps('search',P)
                 first_chunk=next(iter(_chunks(ps,here,max_segment=s_seg,max_total=s_tot)),None)
-                if not ps or not first_chunk or not field_path(here,ps) or not assess_path(st,here,first_chunk):
+                if not ps or not first_chunk or not field_path(here,ps):
+                    spawn_patrol.mark_blocked(dest['key'],time.monotonic(),ttl=30.0)
+                    d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'status':'bounds_rejected','blockers':[],'cursor':b.cursor})
+                    continue
+                non_bounds_attempts+=1
+                d.pop('last_path_blockers',None)
+                if not assess_path(st,here,first_chunk):
                     blockers=d.get('last_path_blockers',[])
                     unlocked=clear_transient_blocker_blacklists(blockers,retry_at,retry_reasons)
                     if unlocked and scan(st,here):
@@ -3717,7 +3860,7 @@ def main():
                         return moved or True
             return False
         def reconcile_incoming(state,here,*,require_hp_advantage=False):
-            until=min(deadline,time.monotonic()+(4.5 if require_hp_advantage else 2))
+            until=min(deadline+REFRESH_DEADLINE_GRACE_SECONDS,time.monotonic()+(4.5 if require_hp_advantage else 2))
             pending_since=None
             allow_outside=not inside(here)
             while True:
@@ -3930,10 +4073,21 @@ def main():
                 bexp.note_kill(time.monotonic())
             save()
             return True
-        while time.monotonic()<deadline and kills<P['max_kills']:
-            if stop_requested['reason']:
-                d['field_stop']=stop_requested['reason'];break
-            if no_progress and time.monotonic()-last_progress>=no_progress:
+        while True:
+            now_loop=time.monotonic()
+            soft_stop=(now_loop>=deadline or kills>=P['max_kills'] or bool(stop_requested['reason']))
+            if soft_stop:
+                st_soft=b.drain()
+                if not should_continue_in_combat_past_soft_stop(
+                    st_soft,self_guid=self_guid,deadline=deadline,mono_now=now_loop,
+                    stop_requested=stop_requested,add_trial=add_trial,
+                    engage_on_contact=bool(P.get('engage_on_contact_trial')),
+                    encounter_fn=encounter,
+                ):
+                    if stop_requested['reason']:
+                        d['field_stop']=stop_requested['reason']
+                    break
+            if not soft_stop and no_progress and now_loop-last_progress>=no_progress:
                 d['field_stop']='bounded patrol without a confirmed kill';break
             state=b.drain();me=state['self'];here=list(b.submitted_position[:3]);view=[]
             incoming=None
@@ -3943,9 +4097,17 @@ def main():
                 if (add_trial or P.get('engage_on_contact_trial')) and (me['in_combat'] is not False or directed_attacker_ids(state,self_guid)):
                     incoming=reconcile_incoming(state,here,require_hp_advantage=req_hp_adv)
                 if not incoming:
+                    if soft_stop and me['in_combat'] is False and not directed_attacker_ids(state,self_guid):
+                        if stop_requested['reason']:
+                            d['field_stop']=stop_requested['reason']
+                        break
                     d['field_stop']='incoming encounter not eligible for continued combat'
                     if maybe_resume_via_anchor(d['field_stop']):continue
                     break
+            elif soft_stop:
+                if stop_requested['reason']:
+                    d['field_stop']=stop_requested['reason']
+                break
             else:
                 recovery_incoming_handoff=False
                 if not inside(here):
@@ -4234,8 +4396,26 @@ def main():
                         loot_stats['by_entry'][ek]=loot_stats['by_entry'].get(ek,0)+cnt
                     d.setdefault('loot_events',[]).append(lres)
                 d['loot_summary']=dict(loot_stats)
+            postkill_exiting=(kills>=P['max_kills'] or time.monotonic()>=deadline or bool(stop_requested['reason']))
+            post_state=b.drain() if postkill_exiting else (b.state or {})
+            post_me=post_state.get('self') or {}
+            post_hp_ok=(
+                post_me.get('in_combat') is False
+                and not directed_attacker_ids(post_state,self_guid)
+                and (post_me.get('max_health') or 0)>0
+                and (post_me.get('health') or 0)>=post_me['max_health']*search_hp_ratio()
+            )
+            if postkill_exiting and post_hp_ok:
+                if stop_requested['reason']:
+                    d['field_stop']=stop_requested['reason']
+                break
+            rec_limit=(
+                min(deadline+REFRESH_DEADLINE_GRACE_SECONDS,time.monotonic()+20)
+                if postkill_exiting
+                else min(deadline,time.monotonic()+45)
+            )
             start=time.time()
-            rec_status,rec_detail=wait_recovery(min(deadline,time.monotonic()+45),target_ratio=search_hp_ratio(),allow_incoming=bool(P.get('engage_on_contact_trial') or add_trial),allow_outside_bounds=not inside(b.submitted_position[:3]))
+            rec_status,rec_detail=wait_recovery(rec_limit,target_ratio=search_hp_ratio(),allow_incoming=bool(P.get('engage_on_contact_trial') or add_trial),allow_outside_bounds=not inside(b.submitted_position[:3]))
             d['waits'].append({'purpose':'same-position postkill recovery','seconds':time.time()-start,'full_health':rec_status=='ready','status':rec_status,'detail':rec_detail});save()
             if rec_status=='incoming_engage':
                 recovery_incoming_handoff=True
@@ -4247,7 +4427,10 @@ def main():
                     if maybe_resume_via_anchor(d['field_stop']):continue
                 elif rec_status=='stop_requested':d['field_stop']=stop_requested['reason']
                 break
-            if kills>=P['max_kills'] or time.monotonic()>=deadline:break
+            if kills>=P['max_kills'] or time.monotonic()>=deadline or stop_requested['reason']:
+                if stop_requested['reason']:
+                    d['field_stop']=stop_requested['reason']
+                break
             if not inside(b.submitted_position[:3]):
                 return_to_bounds_if_needed()
             if escape:

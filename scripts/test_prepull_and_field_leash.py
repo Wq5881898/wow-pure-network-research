@@ -648,7 +648,11 @@ class OutOfBoundsAndFieldLeashTests(unittest.TestCase):
         self.assertFalse(rec_b['reached_anchor'])
 
     def test_stv_stage_configs_contain_explicit_configurable_parameters(self):
-        for rel in ('data/stages/33_35_stv_gromgol_east.json', 'data/stages/33_37_stv_gromgol.json'):
+        for rel in (
+            'data/stages/33_35_stv_gromgol_east.json',
+            'data/stages/33_37_stv_gromgol.json',
+            'data/stages/34_37_stv_gromgol_raptors.json',
+        ):
             cfg = json.loads((ROOT / rel).read_text(encoding='utf-8'))
             self.assertEqual(cfg['max_target_level_delta'], 2, rel)
             self.assertEqual(cfg['max_defend_level_delta'], 2, rel)
@@ -656,6 +660,215 @@ class OutOfBoundsAndFieldLeashTests(unittest.TestCase):
             self.assertEqual(cfg['multi_attacker_floor_ratio'], 0.35, rel)
             self.assertEqual(cfg['multi_attacker_engage_min_ratio'], 0.65, rel)
             self.assertTrue(cfg['field_leash_resume'], rel)
+
+
+class SoftDeadlineAndConcaveCornerTests(unittest.TestCase):
+    def _configure_stv(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_soft_deadline', ROOT / 'data/stages/33_35_stv_gromgol_east.json', char_guid='9')
+        worker.P['_active_bounds_rects'] = [
+            [-12077.0, -11950.0, -105.0, 251.0],
+            [-11950.0, -11815.0, -285.0, 105.0],
+        ]
+
+    def test_refresh_guard_finishes_legal_active_combat_past_soft_deadline(self):
+        self._configure_stv()
+        # Exact s1 incident: lv33 warrior at 89% HP fighting lv32 gorilla at deadline + 0.317s
+        gorilla = {
+            'guid': 'g1', 'type_id': 3, 'entry': 1108, 'rank': 0, 'level': 32,
+            'health': 720, 'max_health': 1100, 'health_transmitted': True,
+            'in_combat': True, 'target_guid': '9',
+            'movement': {'position_xyzo': [-11970.0, 40.0, 15.0, 0.0]},
+        }
+        state = {
+            'self': {'guid': '9', 'level': 33, 'health': 1621, 'max_health': 1828, 'ghost': False, 'in_combat': True},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [gorilla],
+            'event_log': [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'g1', 'target_guid': '9'}}],
+        }
+        proof = types.SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
+        # Past soft deadline by 0.317s -> MUST keep fighting and finish target!
+        stopped, _ = worker.evaluate_refresh_guard(
+            state, 'g1', proof, 0.0, 1000.0, 1000.317, 340, True, lambda s, g: True, 13291,
+        )
+        self.assertIsNone(stopped)
+
+        # Past soft deadline by 30s (still within 60s hard grace ceiling) -> still finishes!
+        stopped_mid, _ = worker.evaluate_refresh_guard(
+            state, 'g1', proof, 0.0, 1000.0, 1030.0, 340, True, lambda s, g: True, 13300,
+        )
+        self.assertIsNone(stopped_mid)
+
+        # Exceeds hard grace ceiling (deadline + 60s) -> aborts with refresh_deadline_exceeded!
+        stopped_hard, _ = worker.evaluate_refresh_guard(
+            state, 'g1', proof, 0.0, 1000.0, 1060.5, 340, True, lambda s, g: True, 13350,
+        )
+        self.assertIsNotNone(stopped_hard)
+        self.assertEqual(stopped_hard[0], 'refresh_deadline_exceeded')
+
+        # Genuine danger (low HP <= floor) past deadline -> STILL aborts immediately!
+        state_low = dict(state, self=dict(state['self'], health=300))
+        stopped_low, _ = worker.evaluate_refresh_guard(
+            state_low, 'g1', proof, 0.0, 1000.0, 1001.0, 340, True, lambda s, g: True, 13292,
+        )
+        self.assertIsNotNone(stopped_low)
+        self.assertEqual(stopped_low[0], 'refresh_low_health')
+
+        # Genuine danger (> max_simultaneous_attackers = 3 attackers) past deadline -> STILL retreats!
+        g2 = dict(gorilla, guid='g2')
+        g3 = dict(gorilla, guid='g3')
+        state_3 = dict(
+            state,
+            visible_objects=[gorilla, g2, g3],
+            event_log=[
+                {'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'g1', 'target_guid': '9'}},
+                {'sequence': 2, 'kind': 'attack_start', 'attack': {'attacker_guid': 'g2', 'target_guid': '9'}},
+                {'sequence': 3, 'kind': 'attack_start', 'attack': {'attacker_guid': 'g3', 'target_guid': '9'}},
+            ],
+        )
+        stopped_3, _ = worker.evaluate_refresh_guard(
+            state_3, 'g1', proof, 0.0, 1000.0, 1001.0, 340, True, lambda s, g: True, 13293,
+        )
+        self.assertIsNotNone(stopped_3)
+        self.assertEqual(stopped_3[0], 'refresh_multi_attacker_retreat')
+
+        # Not in active combat (out of combat & full HP target) past deadline -> aborts at soft deadline!
+        idle_mob = dict(gorilla, health=1100, max_health=1100, in_combat=False, target_guid=None)
+        state_idle = dict(
+            state,
+            self=dict(state['self'], in_combat=False),
+            visible_objects=[idle_mob],
+            event_log=[],
+        )
+        stopped_idle, _ = worker.evaluate_refresh_guard(
+            state_idle, 'g1', proof, 0.0, 1000.0, 1000.5, 340, True, lambda s, g: True, 13294,
+        )
+        self.assertIsNotNone(stopped_idle)
+        self.assertEqual(stopped_idle[0], 'refresh_deadline_exceeded')
+
+        # Illegal elite target past deadline -> aborts at soft deadline!
+        elite_mob = dict(gorilla, rank=1)
+        state_elite = dict(state, visible_objects=[elite_mob])
+        stopped_el, _ = worker.evaluate_refresh_guard(
+            state_elite, 'g1', proof, 0.0, 1000.0, 1000.5, 340, True, lambda s, g: True, 13295,
+        )
+        self.assertIsNotNone(stopped_el)
+        self.assertEqual(stopped_el[0], 'refresh_deadline_exceeded')
+
+    def test_dispatch_guard_blocks_new_pull_past_deadline_but_allows_defending(self):
+        self._configure_stv()
+        origin = [-11970.0, 40.0, 15.0]
+        anchor = [-12357.88281, 155.56027, 4.30149]
+        worker.P['engage_on_contact_trial'] = True
+        escape = {'origin': list(origin), 'points': [dict(zip(('x', 'y', 'z'), origin)), dict(zip(('x', 'y', 'z'), anchor))]}
+        mob = {
+            'guid': 'm1', 'type_id': 3, 'entry': 1108, 'rank': 0, 'level': 32,
+            'health': 1000, 'max_health': 1000, 'health_transmitted': True,
+            'movement': {'position_xyzo': [-11972.0, 40.0, 15.0, 0.0]},
+        }
+        contact = {'monotonic_ms': 1000.0, 'distance': 2.0, 'target_position': [-11972.0, 40.0, 15.0]}
+        st_vol = {
+            'self': {'guid': '9', 'level': 33, 'health': 1600, 'max_health': 1828, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [mob],
+            'event_log': [],
+        }
+        # Voluntary pull past deadline -> MUST reject!
+        stopped_vol, _ = worker.evaluate_dispatch_guard(
+            st_vol, 'm1', 'm1', origin, lambda: 1050.0, 1000.0, 1001.0,
+            contact, escape, anchor, {1108}, True, None,
+            lambda s, g: True, lambda s, g: True, lambda s, h, m: [], 10,
+        )
+        self.assertIsNotNone(stopped_vol)
+        self.assertEqual(stopped_vol[0], 'dispatch_deadline_exceeded')
+
+        # Active self-defense past soft deadline (within grace) -> allowed!
+        st_def = dict(
+            st_vol,
+            self=dict(st_vol['self'], in_combat=True),
+            event_log=[{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'm1', 'target_guid': '9'}}],
+        )
+        stopped_def, tel_def = worker.evaluate_dispatch_guard(
+            st_def, 'm1', 'm1', origin, lambda: 1050.0, 1000.0, 1005.0,
+            contact, escape, anchor, {1108}, True, 'bounded_add_trial',
+            lambda s, g: True, lambda s, g: True, lambda s, h, m: [], 11,
+        )
+        self.assertIsNone(stopped_def)
+        self.assertIsNotNone(tel_def)
+
+        # Even self-defense aborts once exceeding hard grace ceiling!
+        stopped_hard, _ = worker.evaluate_dispatch_guard(
+            st_def, 'm1', 'm1', origin, lambda: 1050.0, 1000.0, 1061.0,
+            contact, escape, anchor, {1108}, True, 'bounded_add_trial',
+            lambda s, g: True, lambda s, g: True, lambda s, h, m: [], 12,
+        )
+        self.assertIsNotNone(stopped_hard)
+        self.assertEqual(stopped_hard[0], 'dispatch_deadline_exceeded')
+
+    def test_should_continue_in_combat_past_soft_stop_helper(self):
+        self._configure_stv()
+        st_combat = {
+            'self': {'guid': '9', 'level': 33, 'health': 1500, 'max_health': 1828, 'ghost': False, 'in_combat': True},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [],
+            'event_log': [{'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'm2', 'target_guid': '9'}}],
+        }
+        # In combat past soft deadline within grace -> True
+        self.assertTrue(worker.should_continue_in_combat_past_soft_stop(
+            st_combat, self_guid='9', deadline=1000.0, mono_now=1010.0,
+            stop_requested={'reason': None, 'epoch': None}, add_trial=True,
+            engage_on_contact=True, encounter_fn=lambda s, g: True,
+        ))
+        # Out of combat past soft deadline -> False
+        st_idle = dict(st_combat, self=dict(st_combat['self'], in_combat=False), event_log=[])
+        self.assertFalse(worker.should_continue_in_combat_past_soft_stop(
+            st_idle, self_guid='9', deadline=1000.0, mono_now=1010.0,
+            stop_requested={'reason': None, 'epoch': None}, add_trial=True,
+            engage_on_contact=True, encounter_fn=lambda s, g: True,
+        ))
+        # Graceful stop_requested while in winnable combat: finishes within grace, stops after grace
+        self.assertTrue(worker.should_continue_in_combat_past_soft_stop(
+            st_combat, self_guid='9', deadline=2000.0, mono_now=1010.0,
+            stop_requested={'reason': 'sigterm', 'epoch': 5000.0}, add_trial=True,
+            engage_on_contact=True, encounter_fn=lambda s, g: True, wall_now=5015.0,
+        ))
+        self.assertFalse(worker.should_continue_in_combat_past_soft_stop(
+            st_combat, self_guid='9', deadline=2000.0, mono_now=1010.0,
+            stop_requested={'reason': 'sigterm', 'epoch': 5000.0}, add_trial=True,
+            engage_on_contact=True, encounter_fn=lambda s, g: True, wall_now=5065.0,
+        ))
+
+    def test_find_in_bounds_stepping_stone_resolves_l_shape_concave_corner(self):
+        self._configure_stv()
+        # Exact Kill #10 L-shape corner: here=(-11955.1, -103.0), target=(-11924.1, -154.6)
+        here = [-11955.105, -103.00582, 4.72043]
+        target = [-11924.09961, -154.623, 13.19651]
+        # Interior stepping stone near the rect1/rect2 overlap seam (x=-11945, y=-90)
+        corner_stone = [-11945.0, -90.0, 10.0]
+        # Linear interpolation helper
+        def lin_surface(a, b):
+            return [
+                {
+                    'x': a[0] + (b[0] - a[0]) * (i / 10),
+                    'y': a[1] + (b[1] - a[1]) * (i / 10),
+                    'z': a[2] + (b[2] - a[2]) * (i / 10),
+                }
+                for i in range(11)
+            ]
+        # Direct path clips concave corner (x<-11950 and y<-105) -> outside bounds!
+        direct_ps = lin_surface(here, target)
+        self.assertFalse(worker.field_path(here, direct_ps))
+        # Stepping stone stays 100% inside composite rects!
+        stone, stone_ps = worker.find_in_bounds_stepping_stone(
+            here, target, [corner_stone],
+            surface_fn=lin_surface, field_path_fn=worker.field_path, min_hop=15.0,
+        )
+        self.assertEqual(stone, corner_stone)
+        self.assertTrue(worker.field_path(here, stone_ps))
 
 
 if __name__ == '__main__':
