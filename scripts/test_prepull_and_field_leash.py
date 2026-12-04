@@ -870,6 +870,121 @@ class SoftDeadlineAndConcaveCornerTests(unittest.TestCase):
         self.assertEqual(stone, corner_stone)
         self.assertTrue(worker.field_path(here, stone_ps))
 
+    def test_dispatch_guard_skips_camp_trail_exit_risks_when_field_leash_enabled(self):
+        orig = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig)
+        worker.configure('fixture_raptor_s2', ROOT / 'data/stages/34_37_stv_gromgol_raptors.json', char_guid='9')
+        self.assertTrue(worker.P.get('field_leash_resume'))
+        origin = [-12010.0, 145.0, 17.0]
+        anchor = [-12357.88281, 155.56027, 4.30149]
+        # Escape path back to camp passes near a distant fightable tiger (~60 yd away)
+        escape = {
+            'origin': list(origin),
+            'points': [
+                {'x': origin[0], 'y': origin[1], 'z': origin[2]},
+                {'x': -12070.0, 'y': 150.0, 'z': 17.0},
+                {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]},
+            ],
+            'safe_anchor': list(anchor),
+        }
+        target_obj = {
+            'guid': 'mob_target', 'type_id': 3, 'entry': 1085, 'level': 35, 'rank': 0,
+            'health': 1400, 'max_health': 1400, 'in_combat': False, 'target_guid': None,
+            'movement': {'position_xyzo': [-12010.5, 142.3, 17.0, 0.0]},
+        }
+        distant_tiger = {
+            'guid': 'mob_far', 'type_id': 3, 'entry': 1085, 'level': 35, 'rank': 0,
+            'health': 1400, 'max_health': 1400, 'in_combat': False, 'target_guid': None,
+            'movement': {'position_xyzo': [-12070.0, 150.0, 17.0, 0.0]},
+        }
+        state = {
+            'self': {'level': 35, 'health': 1909, 'max_health': 1909, 'in_combat': False, 'ghost': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [target_obj, distant_tiger],
+            'event_log': [],
+        }
+        contact = {
+            'target_guid': 'mob_target',
+            'monotonic_ms': 1000.0,
+            'distance': 2.8,
+            'target_position': [-12010.5, 142.3, 17.0],
+        }
+        stopped, tel = worker.evaluate_dispatch_guard(
+            state, 'mob_target', 'mob_target', origin, lambda: 1050.0,
+            200.0, 100.0, contact, escape, anchor, {686, 1085}, True, None,
+            lambda s, g: True, lambda s, g: False, lambda *a: [], 10,
+        )
+        self.assertIsNone(stopped)
+        self.assertIsNotNone(tel)
+        self.assertEqual(tel['exit_risks_ms'], 0.0)
+        # Disabling field_leash_resume restores the legacy camp-trail exit_live_risk veto
+        worker.P['field_leash_resume'] = False
+        stopped_legacy, _ = worker.evaluate_dispatch_guard(
+            state, 'mob_target', 'mob_target', origin, lambda: 1050.0,
+            200.0, 100.0, contact, escape, anchor, {686, 1085}, True, None,
+            lambda s, g: True, lambda s, g: False, lambda *a: [], 10,
+        )
+        self.assertIsNotNone(stopped_legacy)
+        self.assertEqual(stopped_legacy[0], 'exit_live_risk_at_dispatch')
+
+    def test_classify_non_dead_post_fight_never_breaks_to_camp_while_aggroed(self):
+        # Case 1 (exact s1/s2 race): in_combat still False, but mob already targeting us
+        st_precombat_aggro = {
+            'self': {'level': 35, 'health': 1909, 'max_health': 1909, 'in_combat': False, 'ghost': False},
+            'visible_objects': [
+                {'guid': 'mob1', 'type_id': 3, 'entry': 1085, 'level': 35, 'rank': 0, 'health': 1400},
+            ],
+            'event_log': [
+                {'kind': 'attack_start', 'attack': {'attacker_guid': 'mob1', 'target_guid': '9'}},
+            ],
+        }
+        self.assertEqual(
+            worker.classify_non_dead_post_fight(
+                st_precombat_aggro, self_guid='9', progression=True, healthy=False,
+                add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: True,
+            ),
+            'pre_combat_attacker_handoff',
+        )
+        # Case 2: pre-combat aggro with ineligible pack (e.g. 3 mobs) -> field_leash retreat, NEVER 'stop'
+        self.assertEqual(
+            worker.classify_non_dead_post_fight(
+                st_precombat_aggro, self_guid='9', progression=True, healthy=False,
+                add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: False,
+            ),
+            'combat_recovery_retreat',
+        )
+        # Case 3: in_combat True + eligible attacker -> combat_handoff
+        st_in_combat = dict(st_precombat_aggro, self=dict(st_precombat_aggro['self'], in_combat=True))
+        self.assertEqual(
+            worker.classify_non_dead_post_fight(
+                st_in_combat, self_guid='9', progression=True, healthy=False,
+                add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: True,
+            ),
+            'combat_handoff',
+        )
+        # Case 4: out of combat, no attackers, healthy -> dispatch_rejection cooldown
+        st_clean = {
+            'self': {'level': 35, 'health': 1909, 'max_health': 1909, 'in_combat': False, 'ghost': False},
+            'visible_objects': [],
+            'event_log': [],
+        }
+        self.assertEqual(
+            worker.classify_non_dead_post_fight(
+                st_clean, self_guid='9', progression=True, healthy=True,
+                add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: True,
+            ),
+            'dispatch_rejection',
+        )
+        # Case 5: out of combat, no attackers, deadline/unhealthy -> stop
+        self.assertEqual(
+            worker.classify_non_dead_post_fight(
+                st_clean, self_guid='9', progression=True, healthy=False,
+                add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: True,
+            ),
+            'stop',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

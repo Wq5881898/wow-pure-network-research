@@ -2802,7 +2802,12 @@ def evaluate_dispatch_guard(
     )
 
     exit_risks_ms = 0.0
-    if not P.get('continuous_grind') and P.get('reviewed_contact') and not defending_active:
+    if (
+        not P.get('continuous_grind')
+        and not P.get('field_leash_resume')
+        and P.get('reviewed_contact')
+        and not defending_active
+    ):
         t0 = time.perf_counter()
         exit_risks = reviewed_exit_risks(state, origin_xyz, escape['points'], v, hostile, now, set() if add_trial else attackers, anchor)
         exit_risks_ms = (time.perf_counter() - t0) * 1000
@@ -2863,6 +2868,41 @@ def evaluate_dispatch_guard(
     if not 0 <= now_after - contact['monotonic_ms'] <= 500:
         return ('dispatch_contact_stale_postcheck', {**pos_meta, **timing}), None
     return None, {'distance3d': distance, 'origin': origin_xyz, 'target': pos_now, 'cursor': cursor, **timing}
+
+
+def classify_non_dead_post_fight(
+    state,
+    *,
+    self_guid,
+    progression,
+    healthy,
+    add_trial,
+    engage_on_contact,
+    encounter_fn,
+):
+    """Decide next action when a fight ends with terminal != 'dead'.
+
+    Never fall through to bare segment exit ('stop') while an active attacker
+    is already targeting the character (even if in_combat is still False for the
+    first 100ms before the mob swings). Either hand off directly into combat if
+    the encounter is eligible, or trigger combat_recovery_retreat (which uses
+    in-field leash when enabled) instead of blindly running back to camp.
+    """
+    me = (state or {}).get('self') or {}
+    in_combat = me.get('in_combat')
+    directed = directed_attacker_ids(state, self_guid)
+    live_attackers = active_attackers(state, self_guid)
+    if in_combat is not False:
+        if (add_trial or engage_on_contact) and directed and encounter_fn(state, None):
+            return 'combat_handoff'
+        return 'combat_recovery_retreat'
+    if live_attackers or directed:
+        if (add_trial or engage_on_contact) and encounter_fn(state, None):
+            return 'pre_combat_attacker_handoff'
+        return 'combat_recovery_retreat'
+    if progression and healthy:
+        return 'dispatch_rejection'
+    return 'stop'
 
 def install_graceful_stop_handlers(stop_state):
     """Install SIGINT/SIGTERM handlers that request a safe anchor retreat on first signal."""
@@ -3458,7 +3498,7 @@ def main():
                 else:
                     direct=plan['escape']
                     ok,reason=shape(direct['points'],here,ref,anchor)
-                    if ok and P.get('reviewed_contact'):
+                    if ok and P.get('reviewed_contact') and not P.get('field_leash_resume'):
                         bound_points=points([here])+direct['points'][1:]
                         risks=reviewed_exit_risks(state,here,bound_points,live,hostile,b.stream_now(),aa,anchor)
                         if risks:return end('exit_live_risk_after_approach',blockers=risks)
@@ -4358,19 +4398,33 @@ def main():
                     d['field_stop']='combat_recovery_retreat'
                     if maybe_resume_via_anchor(d['field_stop']):continue
                 break
-            if state['self']['in_combat'] is not False:
-                if add_trial and terminal.terminal=='dead' and directed_attacker_ids(state,self_guid) and encounter(state,None):continue
-                if ((add_trial or P.get('engage_on_contact_trial')) and terminal.terminal=='alive'
-                        and result.get('outcome') in ('target_left_melee','dispatch_contact_stale_postcheck','dispatch_contact_stale_precheck','preconditions_not_met')
-                        and directed_attacker_ids(state,self_guid)=={o['guid']} and encounter(state,o['guid'])):
-                    d.setdefault('combat_handoffs',[]).append({'guid':o['guid'],'outcome':result['outcome'],'health':state['self'].get('health'),'cursor':b.cursor,'epoch':time.time()})
-                    b.target=None;continue
-                if not after.get('ghost') and (after.get('health') or 0)>0:
-                    d['field_stop']='combat_recovery_retreat'
-                    if maybe_resume_via_anchor(d['field_stop']):continue
-                break
             if terminal.terminal!='dead':
-                if P.get('progression') and healthy_search(state):
+                action=classify_non_dead_post_fight(
+                    state,
+                    self_guid=self_guid,
+                    progression=bool(P.get('progression')),
+                    healthy=healthy_search(state),
+                    add_trial=bool(add_trial),
+                    engage_on_contact=bool(P.get('engage_on_contact_trial')),
+                    encounter_fn=encounter,
+                )
+                if action in ('combat_handoff','pre_combat_attacker_handoff'):
+                    d.setdefault('combat_handoffs',[]).append({
+                        'guid':o['guid'],
+                        'outcome':result['outcome'],
+                        'action':action,
+                        'attackers':sorted(directed_attacker_ids(state,self_guid)),
+                        'health':state['self'].get('health'),
+                        'cursor':b.cursor,
+                        'epoch':time.time(),
+                    })
+                    b.target=None;continue
+                if action=='combat_recovery_retreat':
+                    if not after.get('ghost') and (after.get('health') or 0)>0:
+                        d['field_stop']='combat_recovery_retreat'
+                        if maybe_resume_via_anchor(d['field_stop']):continue
+                    break
+                if action=='dispatch_rejection':
                     # A dispatch rejection must not lock the same target again
                     # from the same position on the very next iteration.
                     ttl=failure_cooldown_seconds(result['outcome'],o['guid'],failure_streaks,time.monotonic(),P.get('failure_blacklist_seconds',FAILURE_BLACKLIST_SECONDS),adaptive=bool(P.get('engage_on_contact_trial')),detail=result.get('precondition_detail') or result.get('stop_detail'),transient_range_short_cooldown=bool(P.get('transient_range_short_cooldown',True)))
@@ -4382,6 +4436,12 @@ def main():
                     save()
                     b.target=None
                     continue
+                break
+            if state['self']['in_combat'] is not False:
+                if add_trial and directed_attacker_ids(state,self_guid) and encounter(state,None):continue
+                if not after.get('ghost') and (after.get('health') or 0)>0:
+                    d['field_stop']='combat_recovery_retreat'
+                    if maybe_resume_via_anchor(d['field_stop']):continue
                 break
             if auto_loot_enabled and not loot_bags_full and not stop_requested['reason']:
                 loot_stats['attempts']+=1
