@@ -4068,6 +4068,13 @@ def main():
             pending_search=None;recovery_incoming_handoff=(rec.get('status')=='resumed_incoming_engage');b.target=None
             if spawn_patrol is not None:
                 spawn_patrol.blocked_until.clear()
+                if use_field_leash and rec.get('mode') == 'field_leash' and rec.get('origin'):
+                    leash_ttl=float(P.get('field_leash_origin_block_seconds',120.0))
+                    leash_rad=float(P.get('field_leash_origin_block_radius',35.0))
+                    if leash_ttl>0.0:
+                        rec['origin_blocked_spots']=spawn_patrol.mark_blocked_near(
+                            rec['origin'],time.monotonic(),ttl=leash_ttl,radius=leash_rad
+                        )
             if bexp is not None:
                 # Retreat/resume time is not patrol scarcity; restart the dry clock (expanded zones stay active).
                 bexp.note_kill(time.monotonic())

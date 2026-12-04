@@ -402,10 +402,18 @@ class SpawnPatrolMemory:
     def mark_blocked(self, key, now, ttl=20.0):
         self.blocked_until[key] = float(now) + float(ttl)
 
-    def mark_blocked_near(self, pos, now, ttl=45.0):
+    def mark_blocked_near(self, pos, now, ttl=45.0, *, radius=None):
+        rad = float(self.cluster_radius if radius is None else radius)
+        blocked = 0
         for spot in self._active_spots():
-            if _dist2d(pos, spot['pos']) <= self.cluster_radius or _dist2d(pos, spot['nav_pos']) <= self.cluster_radius:
+            if _dist2d(pos, spot['pos']) <= rad or _dist2d(pos, spot['nav_pos']) <= rad:
                 self.mark_blocked(f"spot:{spot['id']}", now, ttl=ttl)
+                blocked += 1
+        for fp in self.frontiers:
+            if self.inside(fp['pos']) and _dist2d(pos, fp['pos']) <= rad:
+                self.mark_blocked(f"frontier:{fp['id']}", now, ttl=ttl)
+                blocked += 1
+        return blocked
 
     def _is_blocked(self, key, now):
         return float(now) < self.blocked_until.get(key, -math.inf)
