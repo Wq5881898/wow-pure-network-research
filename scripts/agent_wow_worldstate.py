@@ -315,6 +315,12 @@ def summarize(obj):
         out["health_transmitted"] = "24" in f
         out["powers"] = [f.get(str(0x19+i), 0) for i in range(7)]
         out["max_powers"] = [f.get(str(0x21+i), 0) for i in range(7)]
+        out["class_id"] = (out["bytes0"] >> 8) & 0xFF
+        out["power_type"] = (out["bytes0"] >> 24) & 0xFF
+        out["mana"] = out["powers"][0]
+        out["max_mana"] = out["max_powers"][0]
+        out["bytes1"] = f.get("74", 0)
+        out["stand_state"] = out["bytes1"] & 0xFF
         out["unit_flags"] = f.get("59", 0)
         out["unit_flags_transmitted"] = "59" in f
         out["in_combat"] = bool(f["59"] & 0x80000) if "59" in f else None

@@ -260,6 +260,14 @@ def apply_runtime_options(spec, worker_P, args):
         worker_P['expand_all_bounds'] = True
     if getattr(args, 'bounds_expansion_dry_seconds', None) is not None:
         worker_P['bounds_expansion_dry_seconds'] = float(args.bounds_expansion_dry_seconds)
+    if getattr(args, 'disable_consumables', False):
+        c_cfg = dict(worker_P.get('consumables') or {})
+        c_cfg['enabled'] = False
+        worker_P['consumables'] = c_cfg
+    elif getattr(args, 'enable_consumables', False):
+        c_cfg = dict(worker_P.get('consumables') or {})
+        c_cfg['enabled'] = True
+        worker_P['consumables'] = c_cfg
     return worker_P
 
 
@@ -291,6 +299,8 @@ def main():
     a.add_argument('--no-bounds-expansion', action='store_true', help='disable automatic bounds expansion even if configured in stage JSON')
     a.add_argument('--expand-all-bounds', action='store_true', help='activate all configured expansion zones immediately at field start')
     a.add_argument('--bounds-expansion-dry-seconds', type=float, default=None, help='override dry seconds before triggering configured bounds expansion')
+    a.add_argument('--enable-consumables', action='store_true', help='force-enable food/drink recovery controller')
+    a.add_argument('--disable-consumables', action='store_true', help='force-disable food/drink recovery controller (rollback to standing regen)')
     a.add_argument('--no-stage-defaults', action='store_true', help='ignore default_flags and spawn_memory_file declared inside the stage JSON')
     a.add_argument('plan', type=Path)
     a.add_argument('value')
@@ -380,6 +390,10 @@ def main():
         trial.append('--expand-all-bounds')
     if args.bounds_expansion_dry_seconds is not None:
         trial.extend(['--bounds-expansion-dry-seconds', str(args.bounds_expansion_dry_seconds)])
+    if args.enable_consumables:
+        trial.append('--enable-consumables')
+    if args.disable_consumables:
+        trial.append('--disable-consumables')
     if args.no_stage_defaults:
         trial.append('--no-stage-defaults')
     p=subprocess.Popen([sys.executable,'-B',__file__,'_worker',str(args.plan),args.value,*trial], env=env,

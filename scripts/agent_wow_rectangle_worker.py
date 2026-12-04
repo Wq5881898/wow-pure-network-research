@@ -28,7 +28,8 @@ from agent_wow_target_loop import (
     FAILURE_BLACKLIST_SECONDS, POSTKILL_DWELL_SECONDS, active_objective_counts, choose_from_scan,
     note_failure, occupied, patrol_objective_scores)
 from agent_wow_spawn_patrol import SpawnPatrolMemory, generate_frontier_grid
-from agent_wow_town_service import load_gray_prices, loot_corpse_safe, run_town_service
+from agent_wow_town_service import load_gray_prices, load_white_trash_prices, loot_corpse_safe, run_town_service
+from agent_wow_consumables import ConsumablesController, load_consumables_catalog, resolve_consumables_config
 from warrior_combat import (
     DEFAULT_EXECUTE_HP, DEFAULT_EXECUTE_RATIO, WarriorCombat,
     commit_to_kill_allowed, post_kill_low_hp_safe, should_override_low_hp_stop,
@@ -2958,6 +2959,15 @@ def main():
     session.folder=bridge
     b=session.PureNetworkBackend(RUN,self_guid=self_guid,checkpoint_interval_seconds=float(P.get('checkpoint_interval_seconds',5.0)));report=R/f'trial_{RUN}.json'
     combat_rot=WarriorCombat(b,self_guid=self_guid) if P.get('warrior_combat') else None
+    consumables_cfg=resolve_consumables_config(P.get('consumables'))
+    consumables_catalog=load_consumables_catalog(P.get('consumables_catalog_file')) if consumables_cfg.get('enabled') else {}
+    consumables_ctrl=ConsumablesController(
+        b,
+        self_guid=self_guid,
+        config=consumables_cfg,
+        catalog=consumables_catalog,
+        hostile_entries=hostile,
+    ) if consumables_cfg.get('enabled') else None
     static_spawns=(P.get('area_inventory') or {}).get('spawns') or [r for r in world_rows if 'x' in r and r['entry'] in P.get('entries',(3248,4127)) and r.get('rank',0)==0 and inside([r['x'],r['y']])]
     d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'visible_patrol_hint':bool(P.get('visible_patrol_hint',True)),'patrol_heading_inertia':bool(P.get('patrol_heading_inertia',True)),'transient_range_short_cooldown':bool(P.get('transient_range_short_cooldown',True)),'in_session_resume':in_session_resume_enabled(P),'field_leash_resume':field_leash_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'max_target_level_delta':max_target_level_delta(P),'max_defend_level_delta':max_defend_level_delta(P),'max_simultaneous_attackers':max_simultaneous_attackers(P),'multi_attacker_floor_ratio':multi_attacker_floor_ratio(P),'multi_attacker_engage_min_ratio':multi_attacker_engage_min_ratio(P),'single_attacker_engage_ratios':single_attacker_engage_ratios(P),'pre_pull_hp_ratio':target_engage_min_ratio(P.get('start_level',18),P.get('start_level',18),P),'checkpoint_interval_seconds':float(P.get('checkpoint_interval_seconds',5.0)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
     auto_loot_enabled=bool(P.get('auto_loot'))
@@ -3270,38 +3280,57 @@ def main():
     def wait_recovery(limit, *, target_ratio=1.0, allow_incoming=False, allow_stop_level=False, anchor_combat_wait_seconds=0.0, allow_outside_bounds=False):
         pending_since=None
         anchor_combat_since=None
-        while time.monotonic()<limit:
-            if not allow_stop_level and stop_requested['reason']:
-                return 'stop_requested',{'reason':stop_requested['reason'],'health':(b.state or {}).get('self',{}).get('health')}
-            s=b.drain();m=s['self'];cur_here=list(b.submitted_position[:3])
-            lv_ok=level_at_or_in_stage(m.get('level',0)) if allow_stop_level else level_in_stage(m.get('level',0))
-            if m['health']<=0 or m.get('ghost') or not lv_ok or s.get('errors') or not s.get('transport_poll',{}).get('caught_up'):
-                return 'unsafe',{'health':m.get('health'),'max_health':m.get('max_health'),'in_combat':m.get('in_combat'),'level':m.get('level')}
-            if m['in_combat'] is not False or directed_attacker_ids(s,self_guid):
-                if not allow_incoming:
-                    if anchor_combat_wait_seconds>0 and math.dist(cur_here,anchor[:3])<=0.25:
-                        if anchor_combat_since is None:
-                            anchor_combat_since=time.monotonic()
-                        if time.monotonic()-anchor_combat_since<anchor_combat_wait_seconds:
-                            time.sleep(.25);continue
-                    return 'unsafe',{'health':m.get('health'),'in_combat':m.get('in_combat'),'attackers':sorted(directed_attacker_ids(s,self_guid))}
-                decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds)
-                if decision=='pending':
-                    if pending_since is None:pending_since=time.monotonic()
-                    if time.monotonic()-pending_since>=0.6:
-                        d.setdefault('recovery_incoming_decisions',[]).append({'decision':'retreat','cursor':b.cursor,'epoch':time.time(),**detail,'reason':'pending_attacker_timeout'})
-                        return 'incoming_retreat',detail
-                    time.sleep(.08);continue
-                d.setdefault('recovery_incoming_decisions',[]).append({'decision':decision,'cursor':b.cursor,'epoch':time.time(),**detail})
-                return ('incoming_engage' if decision=='engage' else 'incoming_retreat'),detail
-            pending_since=None
-            anchor_combat_since=None
-            if combat_rot is not None:
-                combat_rot.tick_idle(s)
-            if m['health']>=m['max_health']*target_ratio:
-                return 'ready',{'health':m['health'],'max_health':m['max_health'],'target_ratio':target_ratio}
-            time.sleep(.25)
-        return 'timeout',{'health':b.state['self'].get('health'),'target_ratio':target_ratio}
+        cons_sess=consumables_ctrl.new_recovery_session(target_hp_ratio=target_ratio) if consumables_ctrl is not None else None
+        last_state=None
+        try:
+            while time.monotonic()<limit:
+                if not allow_stop_level and stop_requested['reason']:
+                    return 'stop_requested',{'reason':stop_requested['reason'],'health':(b.state or {}).get('self',{}).get('health')}
+                s=b.drain();last_state=s;m=s['self'];cur_here=list(b.submitted_position[:3])
+                lv_ok=level_at_or_in_stage(m.get('level',0)) if allow_stop_level else level_in_stage(m.get('level',0))
+                if m['health']<=0 or m.get('ghost') or not lv_ok or s.get('errors') or not s.get('transport_poll',{}).get('caught_up'):
+                    return 'unsafe',{'health':m.get('health'),'max_health':m.get('max_health'),'in_combat':m.get('in_combat'),'level':m.get('level')}
+                if m['in_combat'] is not False or directed_attacker_ids(s,self_guid):
+                    if cons_sess is not None:
+                        cons_sess.on_combat_interrupt(s)
+                    if not allow_incoming:
+                        if anchor_combat_wait_seconds>0 and math.dist(cur_here,anchor[:3])<=0.25:
+                            if anchor_combat_since is None:
+                                anchor_combat_since=time.monotonic()
+                            if time.monotonic()-anchor_combat_since<anchor_combat_wait_seconds:
+                                time.sleep(.25);continue
+                        return 'unsafe',{'health':m.get('health'),'in_combat':m.get('in_combat'),'attackers':sorted(directed_attacker_ids(s,self_guid))}
+                    decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds)
+                    if decision=='pending':
+                        if pending_since is None:pending_since=time.monotonic()
+                        if time.monotonic()-pending_since>=0.6:
+                            d.setdefault('recovery_incoming_decisions',[]).append({'decision':'retreat','cursor':b.cursor,'epoch':time.time(),**detail,'reason':'pending_attacker_timeout'})
+                            return 'incoming_retreat',detail
+                        time.sleep(.08);continue
+                    d.setdefault('recovery_incoming_decisions',[]).append({'decision':decision,'cursor':b.cursor,'epoch':time.time(),**detail})
+                    return ('incoming_engage' if decision=='engage' else 'incoming_retreat'),detail
+                pending_since=None
+                anchor_combat_since=None
+                if combat_rot is not None:
+                    combat_rot.tick_idle(s)
+                if cons_sess is not None:
+                    cons_sess.check_pre_combat_threat(s,cur_here,allow_incoming=allow_incoming)
+                    if cons_sess.tick(s,cur_here,allow_incoming=allow_incoming):
+                        d['consumables_summary']=consumables_ctrl.summary()
+                        ret_detail={'health':m['health'],'max_health':m['max_health'],'target_ratio':target_ratio}
+                        if cons_sess.events:
+                            ret_detail['consumables']=cons_sess.events
+                        return 'ready',ret_detail
+                    time.sleep(cons_sess.poll_interval())
+                else:
+                    if m['health']>=m['max_health']*target_ratio:
+                        return 'ready',{'health':m['health'],'max_health':m['max_health'],'target_ratio':target_ratio}
+                    time.sleep(.25)
+            return 'timeout',{'health':b.state['self'].get('health'),'target_ratio':target_ratio}
+        finally:
+            if cons_sess is not None:
+                cons_sess.ensure_standing(last_state or b.state)
+                d['consumables_summary']=consumables_ctrl.summary()
     def readiness(limit):
         status,_=wait_recovery(limit,target_ratio=1.0,allow_incoming=False,allow_stop_level=True,anchor_combat_wait_seconds=15.0)
         return status=='ready'
@@ -4534,14 +4563,18 @@ def main():
                                 and math.dist(b.submitted_position[:3],escape['origin'])<=.15):
                             need_retreat=True
                     if need_retreat:retreat()
-                assert escape and math.dist(b.submitted_position,escape['safe_anchor'])<.2 and readiness(time.monotonic()+60)
+                assert escape and math.dist(b.submitted_position,escape['safe_anchor'])<.2 and readiness(time.monotonic()+90)
                 if (P.get('auto_town_service') and P.get('town_service')
                         and not P.get('return_only') and not P.get('survey_only')
                         and not d.get('error') and not stop_requested['reason']):
                     gray_prices=load_gray_prices(P.get('gray_price_file'))
+                    white_trash_prices=load_white_trash_prices(P.get('white_vendor_trash_file')) if P.get('white_vendor_trash_file') else None
                     svc_res=run_town_service(
                         b,P['town_service'],
                         self_guid=self_guid,anchor=anchor,gray_prices=gray_prices,
+                        white_trash_prices=white_trash_prices,
+                        consumables_cfg=consumables_cfg,
+                        consumables_catalog=consumables_catalog,
                         assess_path_fn=assess_path,
                         record_move_fn=d['moves'].append,
                         checkpoint_fn=save,
@@ -4550,7 +4583,7 @@ def main():
                     )
                     d['town_service']=svc_res
                     save()
-                    assert math.dist(b.submitted_position,escape['safe_anchor'])<.2 and readiness(time.monotonic()+60)
+                    assert math.dist(b.submitted_position,escape['safe_anchor'])<.2 and readiness(time.monotonic()+90)
                 until=time.monotonic()+65
                 while time.monotonic()<until:
                     me=b.drain()['self'];assert level_at_or_in_stage(me.get('level',0)) and me['health']==me['max_health'] and not me['ghost'] and me['in_combat'] is False
