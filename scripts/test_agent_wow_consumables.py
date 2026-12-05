@@ -336,6 +336,17 @@ class ConsumablesTests(unittest.TestCase):
         self.assertIn(12202, wt)
         self.assertNotIn(6948, wt)
 
+    def test_resolve_consumables_config_preserves_nested_resupply(self):
+        cfg = cons.resolve_consumables_config({
+            'enabled': True,
+            'resupply': {'enabled': True, 'food_target_count': 100, 'food_min_trigger_count': 25},
+        })
+        self.assertTrue(cfg['enabled'])
+        self.assertTrue(cfg['resupply']['enabled'])
+        self.assertEqual(cfg['resupply']['food_target_count'], 100)
+        self.assertEqual(cfg['resupply']['food_min_trigger_count'], 25)
+        self.assertEqual(cfg['resupply']['reserve_bag_slots'], 4)
+
 
 if __name__ == '__main__':
     unittest.main()

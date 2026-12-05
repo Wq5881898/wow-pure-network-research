@@ -41,6 +41,15 @@ DEFAULT_CONSUMABLES_CONFIG = {
     'max_consumes_per_recovery': 2,
     'stand_confirm_timeout_seconds': 0.25,
     'allow_dual_consumable': True,
+    'resupply': {
+        'enabled': False,
+        'food_target_count': 100,
+        'food_min_trigger_count': 25,
+        'drink_target_count': 100,
+        'drink_min_trigger_count': 25,
+        'reserve_bag_slots': 4,
+        'min_copper_reserve': 50000,
+    },
 }
 
 _CATALOG_CACHE = {}
@@ -73,9 +82,12 @@ def load_consumables_catalog(path=None):
 
 def resolve_consumables_config(raw_cfg=None, *, enabled_override=None):
     cfg = dict(DEFAULT_CONSUMABLES_CONFIG)
+    cfg['resupply'] = dict(DEFAULT_CONSUMABLES_CONFIG['resupply'])
     if isinstance(raw_cfg, dict):
         for k, v in raw_cfg.items():
-            if k in cfg:
+            if k == 'resupply' and isinstance(v, dict):
+                cfg['resupply'].update(v)
+            elif k in cfg:
                 cfg[k] = v
     if enabled_override is not None:
         cfg['enabled'] = bool(enabled_override)
