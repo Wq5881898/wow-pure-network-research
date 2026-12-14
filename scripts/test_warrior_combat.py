@@ -505,8 +505,14 @@ class WarriorCombatRotationTests(unittest.TestCase):
             self.assertEqual(stopped_over_cfg1[0], 'refresh_multi_attacker_retreat')
             worker.P.pop('max_defend_level_delta', None)
 
-            # 2) 2 ordinary mobs below 35% raised floor (150/459 <= 161) with primary healthy (200/386) -> retreat!
-            st_floor_retreat = mk_state(150, 200, 17, 17)
+            # 2) 2 ordinary mobs keep normal low floor (NOT raised to 35%=161): at 150/459 (>100) keep fighting;
+            # below base floor (90/459 <= 100) with primary healthy (200/386 > 90) -> retreat!
+            st_1v2_mid = mk_state(150, 200, 17, 17)
+            stopped_mid, _ = worker.evaluate_refresh_guard(
+                st_1v2_mid, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 12,
+            )
+            self.assertIsNone(stopped_mid)
+            st_floor_retreat = mk_state(90, 200, 17, 17)
             stopped_fl, _ = worker.evaluate_refresh_guard(
                 st_floor_retreat, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 12,
             )
@@ -514,7 +520,7 @@ class WarriorCombatRotationTests(unittest.TestCase):
             self.assertEqual(stopped_fl[0], 'refresh_low_health')
             self.assertTrue(stopped_fl[1]['multi_attackers'])
 
-            # 3) 2 ordinary mobs below 35% raised floor (150/459) with primary IN EXECUTE RANGE (40/386) -> finish kill!
+            # 3) 2 ordinary mobs at low HP with primary IN EXECUTE RANGE (40/386) or target_hp < self_hp -> finish kill!
             st_floor_exec = mk_state(150, 40, 17, 17)
             stopped_exec, _ = worker.evaluate_refresh_guard(
                 st_floor_exec, '7885', proof, 1000, 9999.0, 10.0, 100, True, lambda s, g: True, 12,
@@ -524,9 +530,12 @@ class WarriorCombatRotationTests(unittest.TestCase):
             self.assertTrue(allowed_commit)
             self.assertEqual(commit_det['reason'], 'multi_attacker_execute_finish')
 
-            # 3b) 3 attackers NEVER commit to kill even in execute range
+            # 3b) 3 attackers raise floor to 35% (161/459) and NEVER commit to kill even in execute range
             ev3 = ev2 + [{'sequence': 3, 'kind': 'attack_start', 'attack': {'attacker_guid': '9999', 'target_guid': '9'}}]
             st_3v1 = mk_state(150, 40, 17, 17, events=ev3)
+            eff_3v1, multi_3v1 = worker.effective_combat_floor(st_3v1, 100, self_guid='9')
+            self.assertTrue(multi_3v1)
+            self.assertEqual(eff_3v1, 161)
             allowed_3v1, _ = commit_to_kill_allowed(st_3v1, st_3v1['visible_objects'][0], 100)
             self.assertFalse(allowed_3v1)
 
@@ -820,6 +829,139 @@ class WarriorCombatRotationTests(unittest.TestCase):
         self.assertIsNone(rot.ensure_battle_stance(st_active))
         self.assertEqual(rot.shapeshift, FORM_BATTLE_STANCE)
         self.assertEqual(b.calls, [])
+
+    def test_heroic_strike_overpower_rage_gate_dedup_and_cc_backoff(self):
+        clock = FakeClock(800.0)
+        b = FakeBackend()
+        learned = {BATTLE_STANCE, 11549, 11564, 6548, OVERPOWER, 12664}  # hs_cost = 120
+        rot = WarriorCombat(b, clock=clock, learned_spells=learned)
+        evs = [
+            {'sequence': 1, 'guid': '9', 'fields': {'122': FORM_BATTLE_STANCE << 24}},
+            {'sequence': 2, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 0, 11549, duration_ms=120000)},
+            {'sequence': 3, 'opcode': 0x496, 'payload_base64': aura_update_payload(1001, 0, 6548, caster_guid_int=9, duration_ms=15000)},
+        ]
+        # 1) Queue HS at 140 rage (no Overpower proc yet)
+        st1 = self._state(rage=140, self_hp=1800, tgt_hp=900, events=evs)
+        rot.tick_combat(st1, st1['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [11564])
+        self.assertTrue(rot.hs_queued)
+
+        # 2) Taste for Blood procs while HS is queued and rage=150 (< 50 + 120):
+        #    Overpower MUST wait instead of starving queued HS into SPELL_FAILED_NO_POWER (85).
+        clock.advance(0.4)
+        b.calls.clear()
+        evs.append({'sequence': 4, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 1, 60503, duration_ms=9000)})
+        st2 = self._state(rage=150, self_hp=1800, tgt_hp=850, events=evs)
+        rot.tick_combat(st2, st2['visible_objects'][0], 2.5)
+        self.assertEqual(b.calls, [])
+
+        #    Once rage >= 170 (50 + 120), Overpower fires cleanly without starving HS!
+        clock.advance(0.2)
+        st3 = self._state(rage=180, self_hp=1800, tgt_hp=850, events=evs)
+        rot.tick_combat(st3, st3['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [OVERPOWER])
+
+        # 3) Paired 0x130 (SMSG_CAST_FAILED) + 0x133 (SMSG_SPELL_FAILURE) for same (spell, cast_count)
+        #    counts ONCE in cast_failed instead of double-counting!
+        clock.advance(0.3)
+        b.calls.clear()
+        fail_130 = base64.b64encode(struct.pack('<BIB', 14, 11564, 85)).decode('ascii')
+        fail_133 = base64.b64encode(bytes([0x01, 9]) + struct.pack('<BIB', 14, 11564, 0)).decode('ascii')
+        evs.extend([
+            {'sequence': 5, 'opcode': 0x130, 'payload_base64': fail_130},
+            {'sequence': 6, 'opcode': 0x133, 'payload_base64': fail_133},
+        ])
+        rot.update(self._state(rage=100, self_hp=1800, tgt_hp=800, events=evs))
+        self.assertEqual(rot.stats['cast_failed'].get('11564'), 1)
+        self.assertFalse(rot.hs_queued)
+
+        # 4) 0x130 reason=108 (CC/stun) backs off HS for 1.0s so we don't spam 4x during stun
+        clock.advance(2.0)
+        b.calls.clear()
+        evs.append({'sequence': 7, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 1, 0)})  # clear TfB
+        fail_108 = base64.b64encode(struct.pack('<BIB', 20, 11564, 108)).decode('ascii')
+        evs.append({'sequence': 8, 'opcode': 0x130, 'payload_base64': fail_108})
+        st4 = self._state(rage=250, self_hp=1800, tgt_hp=800, events=evs)
+        rot.tick_combat(st4, st4['visible_objects'][0], 2.5)
+        self.assertEqual(b.calls, [])
+        self.assertEqual(rot.stats['cast_failed'].get('11564'), 2)
+
+        #    After 1.05s backoff expires, HS resumes normally
+        clock.advance(1.05)
+        rot.tick_combat(st4, st4['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [11564])
+
+    def test_offensive_hamstring_on_low_hp_humanoid_and_screamer_preserves_execute_priority(self):
+        clock = FakeClock(900.0)
+        b = FakeBackend()
+        learned = {11549, 11565, 11572, 20660, 12294, OVERPOWER, HAMSTRING, 12664}
+        rot = WarriorCombat(
+            b,
+            clock=clock,
+            learned_spells=learned,
+            creature_types={6190: 7, 6193: 7, 8759: 1},
+        )
+        evs = [
+            {'sequence': 1, 'guid': '9', 'fields': {'122': 17 << 24}},
+            {'sequence': 2, 'opcode': 0x496, 'payload_base64': aura_update_payload(9, 0, 11549, duration_ms=120000)},
+            {'sequence': 3, 'opcode': 0x496, 'payload_base64': aura_update_payload(1001, 0, 11572, caster_guid_int=9, duration_ms=15000)},
+        ]
+
+        # 1) 6193 Spitelash Screamer at 24% HP (480/2000), unsnared, 180 rage -> fires Hamstring (1715), reserves against HS
+        st1 = self._state(rage=180, self_hp=2000, tgt_hp=480, events=evs)
+        st1['visible_objects'][0].update({'entry': 6193, 'max_health': 2000})
+        dispatched = rot.tick_combat(st1, st1['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [HAMSTRING])
+        self.assertEqual(dispatched[0]['reason'], 'offensive_hamstring')
+        self.assertEqual(rot.stats['offensive_hamstrings'], 1)
+
+        # 2) Once Hamstring aura lands on 6193 -> does NOT recast Hamstring
+        clock.advance(4.0)
+        b.calls.clear()
+        evs.append({'sequence': 4, 'opcode': 0x496, 'payload_base64': aura_update_payload(1001, 1, HAMSTRING, caster_guid_int=9, duration_ms=15000)})
+        st2 = self._state(rage=180, self_hp=2000, tgt_hp=420, events=evs)
+        st2['visible_objects'][0].update({'entry': 6193, 'max_health': 2000})
+        rot.tick_combat(st2, st2['visible_objects'][0], 2.5)
+        self.assertNotIn(HAMSTRING, [p['spell'] for _, p in b.calls])
+        self.assertEqual([p['spell'] for _, p in b.calls], [11565])
+
+        # 3) Below 20% HP (360/2000) on unsnared 6193 with rage >= 150 -> Execute ALWAYS beats offensive Hamstring!
+        clock.advance(4.0)
+        b.calls.clear()
+        st3 = self._state(rage=200, self_hp=2000, tgt_hp=360, events=evs, tgt_guid='1002')
+        st3['visible_objects'][0].update({'entry': 6193, 'max_health': 2000})
+        rot.tick_combat(st3, st3['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [20660])
+
+        # 4) Below 20% HP on unsnared 6193 with rage=120 (<150 for Execute) -> offensive Hamstring snares before flee!
+        clock.advance(2.0)
+        b.calls.clear()
+        st4 = self._state(rage=120, self_hp=2000, tgt_hp=340, events=evs, tgt_guid='1003')
+        st4['visible_objects'][0].update({'entry': 6193, 'max_health': 2000})
+        rot.tick_combat(st4, st4['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [HAMSTRING])
+        self.assertEqual(rot.stats['offensive_hamstrings'], 2)
+
+        # 5) Beast (type=1, entry=8759) at 24% HP does NOT waste rage on offensive Hamstring
+        clock.advance(4.0)
+        b.calls.clear()
+        st5 = self._state(rage=180, self_hp=2000, tgt_hp=480, events=evs, tgt_guid='1004')
+        st5['visible_objects'][0].update({'entry': 8759, 'max_health': 2000})
+        evs.append({'sequence': 5, 'opcode': 0x496, 'payload_base64': aura_update_payload(1004, 0, 11572, caster_guid_int=9, duration_ms=15000)})
+        rot.tick_combat(st5, st5['visible_objects'][0], 2.5)
+        self.assertNotIn(HAMSTRING, [p['spell'] for _, p in b.calls])
+
+        # 6) Updated Lv46 default ratio (0.32): 6193 at 30% HP (600/2000) fires Hamstring BEFORE flee threshold
+        from warrior_combat import DEFAULT_OFFENSIVE_HAMSTRING_RATIO
+        self.assertAlmostEqual(DEFAULT_OFFENSIVE_HAMSTRING_RATIO, 0.32, places=3)
+        clock.advance(4.0)
+        b.calls.clear()
+        st6 = self._state(rage=180, self_hp=2000, tgt_hp=600, events=evs, tgt_guid='1005')
+        st6['visible_objects'][0].update({'entry': 6193, 'max_health': 2000})
+        evs.append({'sequence': 6, 'opcode': 0x496, 'payload_base64': aura_update_payload(1005, 0, 11572, caster_guid_int=9, duration_ms=15000)})
+        dispatched6 = rot.tick_combat(st6, st6['visible_objects'][0], 2.5)
+        self.assertEqual([p['spell'] for _, p in b.calls], [HAMSTRING])
+        self.assertEqual(dispatched6[0]['reason'], 'offensive_hamstring')
 
 
 if __name__ == '__main__':

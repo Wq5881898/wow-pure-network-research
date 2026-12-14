@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "map": 1,
+  "scope": "OFFLINE CANDIDATE, not live acceptance or executablecourier plan",
+  "entry": 3126,
+  "min_level": 7,
+  "max_level": 8,
+  "hunt_goal": [356.249, -3882.48, 32.9627],
+  "points": [[356.249,-3882.48,32.9627],[371.599,-3984.99,32.4619],[322.829,-4036.32,33.4008],[371.599,-3984.99,32.4619],[356.249,-3882.48,32.9627]],
+  "outbound_corridor": "results/pure_network/fc_scorp_outbound_20261112.json",
+  "full_escape_corridor": "results/pure_network/fc_scorp_escape_kargal_20261112.json",
+  "return_goal": [303.432,-3686.16,27.4999],
+  "escape_anchors": [[303.432,-3686.16,27.4999]],
+  "isolation_radius": 25,
+  "production_requirements": ["enforce-state-machine", "loot", "battle-shout", "resume hunt route after recovery", "do not treat point file as actual edge consumption"],
+  "validation": {
+    "outbound_length":211.81348056118145,
+    "patrol_length":365.23546839456385,
+    "edges":["results/pure_network/fc_scorp_A_B_20261112.json","results/pure_network/fc_scorp_B_C_20261112.json","results/pure_network/fc_scorp_C_B_20261112.json","results/pure_network/fc_scorp_B_A_20261112.json"],
+    "method":"guarded surface nav; bounded prepare_return checks each edge; fullA-toKargal211yard retreat checked11spans",
+    "Uzzek_direct_escape":"BLOCKED reverse seam, retained in fc_scorp_escape_A_20261112.json"
+  },
+  "important_risk": "3126 IS NOT POISON-FREE: SmartAI casts744 Poison. One real7level encounter first; do not claim pure melee or25second kill before measurement.",
+  "supply": "Only3selected3126 spawn centers,300second respawn,5-10yard wander; insufficient evidence for high sustainedXP/h. Nearby3100 points about43-51yards away can augment if production multi-entry per-entrylevel policy added.",
+  "suggested_multi_entry_policy_for_main_agent": {"3126":[7,8],"3100":[8,8]},
+  "excluded": [3127,3110],
+  "boundary": "No production code or game login performed. Multi-entry suggestion requires production implementation; no local loop or drain patch."
+}

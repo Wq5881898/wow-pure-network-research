@@ -528,7 +528,7 @@ class AdvisoryIntegrationTests(unittest.TestCase):
         from agent_wow_session_supervisor import settle
 
         def in_combat_state():
-            return {'self': {'ghost': False, 'health': 10, 'in_combat': True},
+            return {'self': {'guid': '9', 'ghost': False, 'health': 10, 'in_combat': True},
                     'visible_objects': [{'guid': 'e1', 'type_id': 3, 'health': 40,
                                          'movement': {'position_xyzo': [2, 0, 0, 0],
                                                       'victim_guid': '9'}}]}

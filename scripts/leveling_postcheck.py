@@ -19,6 +19,7 @@ if str(ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(ROOT / 'scripts'))
 
 from agent_wow_run_ledger import summarize_trial_report
+from agent_wow_stage_identity import stage_identity_blockers
 from agent_wow_worldstate import IncrementalWorld
 
 RESULTS = ROOT / 'results/pure_network'
@@ -42,6 +43,8 @@ RETRYABLE_FIELD_STOPS = frozenset({
     'no executable unused reviewed patrol edge at accepted position',
     'unsafe hold',
     'combat_recovery_retreat',
+    'consumables_exhausted',
+    'bag_full_economy_return',
 })
 
 
@@ -299,6 +302,11 @@ def summarize_diagnostics(report, *, long_gap_seconds=120.0):
     patrols = Counter(p.get('status') for p in (report.get('patrol_attempts') or []))
     pauses = Counter(p.get('reason') for p in (report.get('pauses') or []))
     rejections = Counter(r.get('outcome') for r in (report.get('dispatch_rejections') or []))
+    stale = Counter(u['result'] for u in report.get('units', []) if u.get('result') in
+                    ('dispatch_contact_stale_precheck', 'dispatch_contact_stale_postcheck'))
+    stale['earlier_contact_age_exceeds_500ms'] = sum(
+        (u.get('precondition_detail') or {}).get('reason') == 'contact_age_exceeds_500ms'
+        for u in report.get('units', []))
     rec_decisions = Counter(
         f"{r.get('decision')}:{r.get('reason')}"
         for r in (report.get('recovery_incoming_decisions') or [])
@@ -333,7 +341,7 @@ def summarize_diagnostics(report, *, long_gap_seconds=120.0):
         hints.append(f"gray_kills={summary['gray_kills']}: enable skip_gray_mobs to eliminate zero-XP fights")
     if any(g['gap_seconds'] > 180 for g in long_gaps):
         hints.append(f"{sum(1 for g in long_gaps if g['gap_seconds'] > 180)} inter-kill gap(s) > 180s require review (docs/246 threshold)")
-    if (rejections.get('dispatch_contact_stale_postcheck', 0) + rejections.get('dispatch_contact_stale_precheck', 0)) >= 3:
+    if sum(stale.values()) >= 3:
         hints.append('frequent stale contact at dispatch: inspect guard latency or moving-target reapproach')
     for sid, st in spell_health.items():
         if st['dispatches'] >= 10 and st['cast_failed'] > st['dispatches'] * 0.45:
@@ -360,6 +368,7 @@ def summarize_diagnostics(report, *, long_gap_seconds=120.0):
         'patrol_statuses': dict(patrols.most_common(10)),
         'pause_reasons': dict(pauses.most_common(10)),
         'dispatch_rejection_outcomes': dict(rejections.most_common(10)),
+        'stale_unit_outcomes': dict(stale),
         'recovery_incoming_decisions': dict(rec_decisions.most_common(10)),
         'escape_compactions': len(report.get('escape_compactions') or []),
         'combat_handoffs': len(report.get('combat_handoffs') or []),
@@ -504,6 +513,9 @@ def evaluate_postcheck(
     db_durability = None
     anchor_distance = None
     if db is not None:
+        if str(db.get('char_guid')) != char_guid:
+            faults.append(f"db_character_guid_mismatch:{db.get('char_guid')}!={char_guid}")
+        faults.extend(stage_identity_blockers(spec or {}, db))
         finished = report.get('finished')
         if not finished or float(db['epoch']) < float(finished):
             faults.append(f"db_stale:db_epoch={db.get('epoch')}<finished={finished}")
@@ -527,7 +539,7 @@ def evaluate_postcheck(
     if faults:
         return {
             'decision': 'stop_fault',
-            'safe_offline': not any(f.startswith(('db_still_online', 'db_nonzero_flags', 'lingering_game_processes', 'logout_unconfirmed', 'safe65_not_confirmed')) for f in faults),
+            'safe_offline': not any(f.startswith(('db_character_guid_mismatch', 'db_still_online', 'db_nonzero_flags', 'lingering_game_processes', 'logout_unconfirmed', 'safe65_not_confirmed')) for f in faults),
             'faults': faults,
             'warnings': warnings,
             'anchor_distance': anchor_distance,
@@ -578,7 +590,14 @@ def evaluate_postcheck(
             'anchor_distance': anchor_distance,
         }
 
-    if field_stop not in RETRYABLE_FIELD_STOPS:
+    jadefire_response = report.get('jadefire_three_response') or {}
+    jadefire_terminal = (
+        (spec or {}).get('stage_id') == '54_56_felwood_jadefire_run'
+        and jadefire_response.get('profile') in ((spec or {}).get('jadefire_three_response') or {}).get('profiles', [])
+        and jadefire_response.get('status') == field_stop
+        and field_stop in ('three_killed', 'profile_retreat', 'retreat_hp_floor', 'never_confirmed_full_pack')
+    )
+    if field_stop not in RETRYABLE_FIELD_STOPS and not jadefire_terminal:
         return {
             'decision': 'stop_fault',
             'safe_offline': True,

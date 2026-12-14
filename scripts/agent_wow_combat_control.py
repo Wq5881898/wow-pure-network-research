@@ -110,7 +110,7 @@ def fight(rpc, drain, target_guid, self_position, now_ms, budget=18,
            start_range=ATTACK_START_RANGE_YARDS, range_override=None,
             contact_evidence=None, continuation=None, forced_exit=None,
              hard_budget=90, no_progress_seconds=15, finishing_check=None, attacker_check=None,
-             on_combat_tick=None):
+              on_combat_tick=None, first_start_times=None):
     """One bounded attack attempt against one target.
 
     ``target_position`` is a snapshot of the target's position. When it is
@@ -128,7 +128,15 @@ def fight(rpc, drain, target_guid, self_position, now_ms, budget=18,
     enforced=None
     reapproaches=0
     last_target_position=None
+    phase_start=time.perf_counter()
+    def mark(name):
+        nonlocal phase_start
+        if first_start_times is not None and not sent:
+            tick=time.perf_counter()
+            first_start_times[name]=round((tick-phase_start)*1000,3)
+            phase_start=tick
     observed=drain()
+    mark('first_drain_ms')
     event_cursor = max((e.get('sequence',0) for e in observed.get('event_log',[])), default=0)
     contact_hits = {}
     progress_at = start
@@ -172,6 +180,7 @@ def fight(rpc, drain, target_guid, self_position, now_ms, budget=18,
             event_cursor = max(event_cursor, max((e.get('sequence',0)
                 for e in observed.get('event_log',[])), default=0))
             contact_hits = {s:t for s,t in contact_hits.items() if 0 <= now_ms()-t <= 3000}
+            if not sent:mark('event_checks_ms')
             if target['health']==0:outcome='target_dead';break
             if contact_evidence is not None and not sent:
                 from agent_wow_attackers import active_attackers
@@ -204,12 +213,14 @@ def fight(rpc, drain, target_guid, self_position, now_ms, budget=18,
                         'attackers': [o['guid'] for o in active_attackers(observed, me.get('guid'))],
                     }
                     outcome='preconditions_not_met';break
+            if not sent:mark('contact_checks_ms')
             if refresh_target is not None:
                 # The target object is replaced on every world-state update, so
                 # a stored one keeps its old motion and the position estimate
                 # extrapolates from a stale path (2026-11-01 b8_u1: two
                 # measurements of the same instant differed by 8.4 yards).
                 refreshed = refresh_target()
+                if not sent:mark('refresh_ms')
                 if refreshed is not None:
                     target = refreshed
                 # Runtime refresh callbacks may consume a newer complete
@@ -219,6 +230,7 @@ def fight(rpc, drain, target_guid, self_position, now_ms, budget=18,
                 current=getattr(owner,'state',None)
                 if current is not None:
                     observed=_snapshot_state(current)
+                    if not sent:mark('snapshot_ms')
                     me=observed['self']
                     targets=[o for o in observed['visible_objects'] if o['guid']==target_guid]
                     if me.get('ghost') or me.get('health',0)<=0:outcome='self_dead';break
@@ -294,7 +306,9 @@ def fight(rpc, drain, target_guid, self_position, now_ms, budget=18,
                 break
             # Face continues while the game executes the attack timer.
             if last_angle is None or abs((angle-last_angle+math.pi)%(2*math.pi)-math.pi)>.12:
+                if not sent:mark('position_checks_ms')
                 row['face']=rpc('bridge.face',{'angle':angle})
+                if not sent:mark('face_rpc_ms')
                 if 'error' in row['face']:outcome='face_rejected';break
                 last_angle=angle
             if not sent:

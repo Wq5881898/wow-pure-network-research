@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "map": 1,
+  "note": "Camp-and-rotate patrol in the Kolkar cluster: 7-8 level Kolkar Outrunner plus 6-7 level Drudge and Dire Mottled Boar. Every leg reuses an offline validated corridor, so no nav query runs during the hunt.",
+  "legs": [
+    {"destination": [-929.79, -4488.4, 29.52], "corridor": "results/pure_network/l12_kolkar_p1_p2_20261112.json", "label": "P1_to_P2"},
+    {"destination": [-986.97, -4410.0, 29.37], "corridor": "results/pure_network/l12_kolkar_p2_p3_20261112.json", "label": "P2_to_P3"},
+    {"destination": [-944.71, -4481.49, 28.51], "corridor": "results/pure_network/l12_kolkar_p3_p4_20261112.json", "label": "P3_to_P4"},
+    {"destination": [-956.77, -4504.15, 26.24], "corridor": "results/pure_network/l12_kolkar_p4_p1_20261112.json", "label": "P4_to_P1"}
+  ],
+  "hunt_goal": [-956.77, -4504.15, 26.24],
+  "hunt_area_radius": 90,
+  "return_goal": [-588.829, -4102.27, 43.5465],
+  "escape_anchors": [[-956.77, -4504.15, 26.24], [-588.829, -4102.27, 43.5465]],
+  "targets": {"3120": [7, 8], "3119": [6, 7], "3099": [6, 7]},
+  "source": {
+    "inbound": "results/pure_network/l12_kolkar_inbound_20261112.json",
+    "spawns": "world DB creature rows for 3119/3120/3099 within 320 yards of (-985,-4502)",
+    "validation": "each corridor passed nav + surface densify + bridge segment limits + reverse query",
+    "boundary": "Static spawn data is not proof of a live safe path; the runner re-checks combat state and stops on unknown state."
+  }
+}

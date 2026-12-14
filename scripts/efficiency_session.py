@@ -119,12 +119,15 @@ def return_to_goal(backend, report, destination, save, *, attempts=3):
 
 
 def player_progress(state):
+    me = state['self']
+    guid = me.get('guid')
     fields = {}
     for event in state['event_log']:
-        if event.get('guid') == '9':
-            fields.update(event.get('fields', {}))
-    me = state['self']
-    return {'level': me['level'], 'xp': fields.get('634', 0),
+        if guid is not None and str(event.get('guid')) == str(guid):
+            for key in ('634', '635'):
+                if key in event.get('fields', {}):
+                    fields[key] = event['fields'][key]
+    return {'level': me['level'], 'xp': fields.get('634'),
             'next_xp': fields.get('635'), 'health': me['health'],
             'max_health': me['max_health'], 'in_combat': me['in_combat'],
              'ghost': me['ghost']}

@@ -347,6 +347,308 @@ class ConsumablesTests(unittest.TestCase):
         self.assertEqual(cfg['resupply']['food_min_trigger_count'], 25)
         self.assertEqual(cfg['resupply']['reserve_bag_slots'], 4)
 
+    def test_walk_regen_returns_ready_immediately_above_eat_threshold_zero_dead_zone(self):
+        t = [100.0]
+        # 1550 / 2131 = 72.7% (>= 72% eat line, < 75% search line) -> MUST return True immediately (0s dead wait)
+        st = _make_state(
+            class_id=1, level=38, hp=1550, max_hp=2131,
+            bag_items=[{'guid': 2001, 'entry': 4599, 'count': 20, 'slot': 23}],
+        )
+        b = FakeBackend(st)
+        ctrl = cons.ConsumablesController(
+            b, self_guid='9',
+            config={'enabled': True, 'eat_below_hp_ratio': 0.72, 'stop_hp_ratio': 0.82, 'min_missing_hp_for_food': 120},
+            catalog=SAMPLE_CATALOG,
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        sess = ctrl.new_recovery_session(target_hp_ratio=0.75, allow_walk_regen=True)
+        self.assertTrue(sess.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs, [])
+        self.assertEqual(ctrl.stats['eats_dispatched'], 0)
+
+    def test_below_eat_threshold_eats_without_120hp_dead_zone_and_stops_at_stop_hp_ratio(self):
+        t = [100.0]
+        # 1520 / 2131 = 71.3% (< 72% eat line), missing to 75% (1599) is only 79 (< 120!)
+        # Previously blocked by missing_hp >= 120! Now must eat immediately and stop at stop_hp_ratio (0.82 = 1747.4).
+        st = _make_state(
+            class_id=1, level=38, hp=1520, max_hp=2131,
+            bag_items=[{'guid': 2001, 'entry': 4599, 'count': 20, 'slot': 23}],
+        )
+        b = FakeBackend(st)
+        ctrl = cons.ConsumablesController(
+            b, self_guid='9',
+            config={'enabled': True, 'eat_below_hp_ratio': 0.72, 'stop_hp_ratio': 0.82, 'min_missing_hp_for_food': 120},
+            catalog=SAMPLE_CATALOG,
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        sess = ctrl.new_recovery_session(target_hp_ratio=0.75, allow_walk_regen=True)
+        # Tick 1: dispatches food immediately despite missing_to_75% < 120
+        self.assertFalse(sess.tick(st, [0, 0, 0]))
+        self.assertEqual(len(b.rpcs), 1)
+        self.assertEqual(b.rpcs[0][0], 'bridge.use_food')
+        # Aura confirms
+        st['self']['stand_state'] = 1
+        st['event_log'].append({'sequence': 30, 'opcode': 0x495, 'payload_base64': _aura_packet(9, 1, 1129, 30000)})
+        t[0] += 0.2
+        self.assertFalse(sess.tick(st, [0, 0, 0]))
+        self.assertEqual(ctrl.stats['eats_confirmed'], 1)
+        # At 75.1% (1600): still actively eating toward stop_hp_ratio (82% = 1747.4)
+        st['self']['health'] = 1600
+        t[0] += 2.0
+        self.assertFalse(sess.tick(st, [0, 0, 0]))
+        # At 82.1% (1750): immediately stands up via bridge.stop_food and returns True!
+        st['self']['health'] = 1750
+        st['self']['stand_state'] = 0
+        st['event_log'].append({'sequence': 31, 'opcode': 0x495, 'payload_base64': _aura_packet(9, 1, 0, 0)})
+        t[0] += 3.0
+        self.assertTrue(sess.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs[-1][0], 'bridge.stop_food')
+        self.assertEqual(ctrl.stats['early_stands_reached_target'], 1)
+
+    def test_walk_regen_mana_class_no_dead_zone_and_independent_hp_mana_hysteresis(self):
+        t = [100.0]
+        # Mage at 80% HP (>=72%) and 70% Mana (>=65%): immediate ready with 0 RPCs
+        st = _make_state(
+            class_id=8, level=38, hp=1120, max_hp=1400, mana=1400, max_mana=2000,
+            bag_items=[
+                {'guid': 3001, 'entry': 4599, 'count': 10, 'slot': 23},
+                {'guid': 3002, 'entry': 1645, 'count': 10, 'slot': 24},
+            ],
+        )
+        b = FakeBackend(st)
+        ctrl = cons.ConsumablesController(
+            b, self_guid='9',
+            config={'enabled': True, 'eat_below_hp_ratio': 0.72, 'stop_hp_ratio': 0.82, 'drink_below_mana_ratio': 0.65, 'stop_mana_ratio': 0.85},
+            catalog=SAMPLE_CATALOG,
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        sess_ok = ctrl.new_recovery_session(target_hp_ratio=0.75, allow_walk_regen=True)
+        self.assertTrue(sess_ok.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs, [])
+
+        # Mage at 60% HP (<72%) and 70% Mana (>=65%): eats food to 82% HP and stands up WITHOUT waiting for 85% mana!
+        st['self']['health'] = 840
+        sess_hp = ctrl.new_recovery_session(target_hp_ratio=0.75, allow_walk_regen=True)
+        self.assertFalse(sess_hp.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs[-1][1]['entry'], 4599)
+        st['self']['stand_state'] = 1
+        st['event_log'].append({'sequence': 40, 'opcode': 0x495, 'payload_base64': _aura_packet(9, 1, 1129, 30000)})
+        t[0] += 0.2
+        self.assertFalse(sess_hp.tick(st, [0, 0, 0]))
+        st['self']['health'] = 1150  # 82.1%
+        st['self']['stand_state'] = 0
+        st['event_log'].append({'sequence': 41, 'opcode': 0x495, 'payload_base64': _aura_packet(9, 1, 0, 0)})
+        t[0] += 4.0
+        self.assertTrue(sess_hp.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs[-1][0], 'bridge.stop_food')
+        self.assertEqual(ctrl.stats['drinks_dispatched'], 0)
+
+    def test_strict_prepull_keeps_target_ratio_and_anchor_keeps_min_missing_hp(self):
+        t = [100.0]
+        # Strict pre-pull (allow_walk_regen=False, target_hp_ratio=0.75):
+        # At 72.7% (1550/2131): must NOT return True yet and must NOT waste food; returns True once >= 75% (1599).
+        st = _make_state(
+            class_id=1, level=38, hp=1550, max_hp=2131,
+            bag_items=[{'guid': 2001, 'entry': 4599, 'count': 20, 'slot': 23}],
+        )
+        b = FakeBackend(st)
+        ctrl = cons.ConsumablesController(
+            b, self_guid='9',
+            config={'enabled': True, 'eat_below_hp_ratio': 0.72, 'stop_hp_ratio': 0.82, 'min_missing_hp_for_food': 120},
+            catalog=SAMPLE_CATALOG,
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        sess = ctrl.new_recovery_session(target_hp_ratio=0.75, allow_walk_regen=False)
+        self.assertFalse(sess.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs, [])
+        st['self']['health'] = 1600
+        self.assertTrue(sess.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs, [])
+
+        # Anchor settle (target_hp_ratio=1.0) with 41 HP scratch (< 120): must NOT waste food
+        st['self']['health'] = 2090
+        sess_anchor = ctrl.new_recovery_session(target_hp_ratio=1.0, allow_walk_regen=False)
+        self.assertFalse(sess_anchor.tick(st, [0, 0, 0]))
+        self.assertEqual(b.rpcs, [])
+
+    def test_lv45_roasted_quail_preferred_and_4599_compatible_plus_field_exhaustion(self):
+        cat = cons.load_consumables_catalog()
+        self.assertIn(8952, cat)
+        self.assertEqual(cat[8952]['required_level'], 45)
+        self.assertIn(4599, cat)
+        offers = [
+            {'slot': 10, 'item': 4599, 'stock': -1, 'price': 1900, 'buy_count': 5, 'extended': 0},
+            {'slot': 12, 'item': 8952, 'stock': -1, 'price': 3800, 'buy_count': 5, 'extended': 0},
+        ]
+        # Lv45+ honors explicit preferred_item_id=8952 (Roasted Quail); Lv44 falls back to 4599
+        off46 = town._select_vendor_consumable_offer(
+            offers, cat, want_kind='food', player_level=46, class_id=1, preferred_item_id=8952,
+        )
+        self.assertEqual(off46['item'], 8952)
+        off44 = town._select_vendor_consumable_offer(
+            offers, cat, want_kind='food', player_level=44, class_id=1, preferred_item_id=8952,
+        )
+        self.assertEqual(off44['item'], 4599)
+
+        # Consumables controller prefers 8952 over 4599 at Lv46, and still eats 4599 when only 4599 is carried
+        st_both = _make_state(
+            class_id=1, level=46, hp=1400, max_hp=2561,
+            bag_items=[
+                {'guid': 3001, 'entry': 4599, 'count': 10, 'slot': 23},
+                {'guid': 3002, 'entry': 8952, 'count': 20, 'slot': 24},
+            ],
+        )
+        best = cons.select_best_consumable(st_both, '9', cat, want_kind='food')
+        self.assertEqual(best['entry'], 8952)
+        self.assertEqual(cons.count_usable_consumables(st_both, '9', cat, kind='food'), 30)
+
+        st_4599 = _make_state(
+            class_id=1, level=46, hp=1400, max_hp=2561,
+            bag_items=[{'guid': 3001, 'entry': 4599, 'count': 5, 'slot': 23}],
+        )
+        self.assertEqual(cons.select_best_consumable(st_4599, '9', cat, want_kind='food')['entry'], 4599)
+
+        # Field exhaustion triggers safe camp return when food reaches 0 after starting with food or getting kills
+        cfg = cons.resolve_consumables_config({
+            'enabled': True,
+            'resupply': {'enabled': True, 'food_target_count': 100, 'field_return_food_count': 0},
+        })
+        st_empty = _make_state(class_id=1, level=46, hp=2500, max_hp=2561, bag_items=[])
+        ret_yes, det_yes = cons.needs_field_consumables_return(st_empty, '9', cfg, cat, initial_food_count=16, kills=5, has_funds=True)
+        self.assertTrue(ret_yes)
+        self.assertEqual(det_yes['food_count'], 0)
+        ret_nofunds, _ = cons.needs_field_consumables_return(st_empty, '9', cfg, cat, initial_food_count=16, kills=5, has_funds=False)
+        self.assertFalse(ret_nofunds)
+        ret_hasfood, _ = cons.needs_field_consumables_return(st_4599, '9', cfg, cat, initial_food_count=16, kills=5, has_funds=True)
+        self.assertFalse(ret_hasfood)
+
+    def test_buy_consumables_emergency_relaxes_bag_reserve_when_starving(self):
+        import base64
+        import json
+        import struct
+        cat = cons.load_consumables_catalog()
+        # 16-slot backpack with 14 slots occupied -> only 2 free slots (< reserve_bag_slots=4!)
+        occupied = [{'guid': 5000 + i, 'entry': 6948, 'count': 1, 'slot': 23 + i} for i in range(14)]
+        st = _make_state(class_id=1, level=46, hp=2561, max_hp=2561, bag_items=occupied)
+        # Set coinage = 500000 copper in player fields
+        st['event_log'].append({'sequence': 2, 'kind': 1, 'guid': '9', 'fields': {'1170': 500000}})
+        st['self']['in_combat'] = False
+        st['self']['ghost'] = False
+        st['transport_poll'] = {'caught_up': True}
+        st['errors'] = []
+
+        t = [100.0]
+        seq = [10]
+        vendor_guid = '17379391000000003621'
+
+        class BuyFakeBackend:
+            def __init__(self, state):
+                self.state = state
+                self.cursor = 10
+                self.buys = 0
+
+            def drain(self):
+                return self.state
+
+            def rpc(self, method, params):
+                if method == 'bridge.buy_item':
+                    self.buys += 1
+                    seq[0] += 1
+                    self.cursor = seq[0]
+                    # Deduct 3800 copper and add 5x 8952 into slot 37 (first buy) then stack up to 20
+                    money_ev = next(e for e in reversed(self.state['event_log']) if e.get('guid') == '9' and '1170' in (e.get('fields') or {}))
+                    new_money = money_ev['fields']['1170'] - 3800
+                    self.state['event_log'].append({'sequence': seq[0], 'kind': 1, 'guid': '9', 'fields': {'1170': new_money}})
+                    pkt = struct.pack('<QIiI', int(vendor_guid), int(params['vendorSlot']), -1, 1)
+                    self.state['event_log'].append({'sequence': seq[0], 'opcode': 0x1A4, 'payload_base64': base64.b64encode(pkt).decode('ascii')})
+                    existing = next((o for o in self.state['visible_objects'] if o.get('entry') == 8952), None)
+                    if existing is None:
+                        item_guid = 99001
+                        self.state['event_log'].append({'sequence': seq[0], 'kind': 1, 'guid': '9', 'fields': {str(324 + 2 * 37): item_guid & 0xFFFFFFFF, str(324 + 2 * 37 + 1): item_guid >> 32}})
+                        self.state['visible_objects'].append({'guid': str(item_guid), 'type_id': 1, 'owner_guid': '9', 'entry': 8952, 'stack_count': 5, 'stack_transmitted': True})
+                    else:
+                        existing['stack_count'] += 5
+                    return {'result': {}}
+                return {'result': {}}
+
+        b = BuyFakeBackend(st)
+        cfg = cons.resolve_consumables_config({
+            'enabled': True,
+            'resupply': {'enabled': True, 'food_target_count': 100, 'reserve_bag_slots': 4, 'emergency_food_count': 20},
+        })
+        offers = [{'slot': 12, 'item': 8952, 'stock': -1, 'price': 3800, 'buy_count': 5, 'extended': 0}]
+        rep = {'copper_spent': 0, 'purchases': []}
+        warn = town._buy_consumables_from_vendor(
+            b, vendor_guid, offers,
+            self_guid='9', consumables_cfg=cfg, catalog=cat, report=rep,
+            save_fn=lambda: None,
+            clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s),
+            preferred_food_item_id=8952,
+        )
+        # Bought 4x5 = 20 emergency Roasted Quail into 1 stack (despite free_slots=2 <= reserve=4), then stopped at reserve!
+        self.assertEqual(b.buys, 4)
+        self.assertEqual(cons.count_usable_consumables(st, '9', cat, kind='food'), 20)
+        self.assertEqual(warn, 'buy_bag_reserve_reached')
+
+        # Verify 44_48_azshara_valormok.json disables respect_quests, sets Kurll food_item_id=8952, and sets aggressive_leveling_full
+        az = json.loads((ROOT / 'data/stages/44_48_azshara_valormok.json').read_text(encoding='utf-8'))
+        self.assertFalse(az['town_service']['respect_quests'])
+        self.assertEqual(az['town_service']['supply_vendor']['food_item_id'], 8952)
+        self.assertEqual(az['town_service']['sell_profile'], 'aggressive_leveling_full')
+
+    def test_emergency_healing_potion_at_5_percent_hp_selects_highest_and_respects_cd(self):
+        t = [100.0]
+        pot_cat = {
+            1710: {'entry': 1710, 'name': 'Greater Healing Potion', 'required_level': 21, 'item_level': 31, 'spell_id': 2024, 'min_heal': 455, 'max_heal': 585},
+            3928: {'entry': 3928, 'name': 'Superior Healing Potion', 'required_level': 35, 'item_level': 45, 'spell_id': 4042, 'min_heal': 700, 'max_heal': 900},
+            13446: {'entry': 13446, 'name': 'Major Healing Potion', 'required_level': 45, 'item_level': 55, 'spell_id': 17534, 'min_heal': 1050, 'max_heal': 1750},
+        }
+        st = _make_state(
+            class_id=1, level=46, hp=160, max_hp=2561,  # 6.2% HP -> above 5% threshold
+            bag_items=[
+                {'guid': 6001, 'entry': 3928, 'count': 5, 'slot': 23},
+                {'guid': 6002, 'entry': 13446, 'count': 2, 'slot': 24},
+            ],
+        )
+        b = FakeBackend(st)
+        ctrl = cons.ConsumablesController(
+            b, self_guid='9',
+            config={'enabled': True, 'emergency_potion_hp_ratio': 0.05},
+            catalog=SAMPLE_CATALOG,
+            healing_potions_catalog=pot_cat,
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        # Above 5% -> does NOT drink
+        self.assertIsNone(ctrl.maybe_use_emergency_potion(st))
+        self.assertEqual(b.rpcs, [])
+
+        # Drop to 120 / 2561 (4.69% <= 5%) -> drinks highest-tier usable potion (13446 Major Healing Potion)
+        st['self']['health'] = 120
+        ev = ctrl.maybe_use_emergency_potion(st, reason='combat_refresh')
+        self.assertIsNotNone(ev)
+        self.assertTrue(ev['dispatched'])
+        self.assertEqual(ev['entry'], 13446)
+        self.assertEqual(len(b.rpcs), 1)
+        self.assertEqual(b.rpcs[0][0], 'bridge.use_food')
+        self.assertEqual(b.rpcs[0][1]['entry'], 13446)
+        self.assertEqual(ctrl.stats['potions_dispatched'], 1)
+
+        # Immediately calling again within 62s cooldown -> suppressed
+        t[0] += 10.0
+        self.assertIsNone(ctrl.maybe_use_emergency_potion(st))
+        self.assertEqual(len(b.rpcs), 1)
+
+        # Dead (hp=0) even after cooldown -> never drinks
+        t[0] += 65.0
+        st['self']['health'] = 0
+        self.assertIsNone(ctrl.maybe_use_emergency_potion(st))
+        self.assertEqual(len(b.rpcs), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "map": 1,
+  "entry": 3099,
+  "note": "Local Dire Mottled Boar cluster on the Huklah east road. Legs are short and planned from the actual position, so the runner never depends on a stale corridor endpoint.",
+  "legs": [
+    {
+      "destination": [
+        -497.03,
+        -4690.69,
+        37.5036
+      ],
+      "label": "A"
+    },
+    {
+      "destination": [
+        -438.139,
+        -4686.37,
+        37.38
+      ],
+      "label": "B"
+    },
+    {
+      "destination": [
+        -410.939,
+        -4724.38,
+        42.45
+      ],
+      "label": "C"
+    },
+    {
+      "destination": [
+        -366.24,
+        -4712.35,
+        40.63
+      ],
+      "label": "D"
+    },
+    {
+      "destination": [
+        -331.92,
+        -4724.17,
+        36.56
+      ],
+      "label": "E"
+    }
+  ],
+  "hunt_goal": [
+    -497.03,
+    -4690.69,
+    37.5036
+  ],
+  "hunt_area_radius": 90,
+  "return_goal": [
+    -581.734,
+    -4109.51,
+    43.67351
+  ],
+  "escape_anchors": [
+    [
+      -581.734,
+      -4109.51,
+      43.67351
+    ]
+  ],
+  "targets": {
+    "3099": [
+      7,
+      7
+    ]
+  },
+  "source": {
+    "cluster": "results/pure_network/gj_boar3099_cluster_legs_20261112.json",
+    "approach": "results/pure_network/gn_huklah_actual_to_boar3099_20261112.json",
+    "validation": "approach corridor passed guarded nav plus prepare_return; cluster legs were checked offline",
+    "boundary": "Legs are planned live from the actual position; the offline files only justify the chosen destinations."
+  }
+}

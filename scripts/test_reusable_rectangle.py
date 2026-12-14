@@ -1068,6 +1068,7 @@ class ReusableRectangleTests(unittest.TestCase):
     def test_neutral_transient_range_cooldown_and_safety_blacklist_preserved(self):
         # Transient range/timing drift (common on wandering neutral mobs like 3466)
         # uses the short adaptive ladder (2 -> 5 -> 20s) instead of 45s blacklist.
+        # Same transient reason escalates along the short adaptive ladder (2 -> 5 -> 20s)
         streaks = {}
         self.assertEqual(
             worker.failure_cooldown_seconds(
@@ -1077,15 +1078,42 @@ class ReusableRectangleTests(unittest.TestCase):
         )
         self.assertEqual(
             worker.failure_cooldown_seconds(
-                'preconditions_not_met', 'zebra1', streaks, 106.0, adaptive=True,
-                detail={'reason': 'prestart_range_exceeds_start_range'},
+                'dispatch_distance_exceeds_5', 'zebra1', streaks, 106.0, adaptive=True
             ),
             5.0,
         )
         self.assertEqual(
             worker.failure_cooldown_seconds(
-                'preconditions_not_met', 'zebra1', streaks, 115.0, adaptive=True,
+                'dispatch_distance_exceeds_5', 'zebra1', streaks, 115.0, adaptive=True
+            ),
+            20.0,
+        )
+        # Different transient reasons stay at 2.0s until same reason repeats or total safety cap (4) hits
+        mixed = {}
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'dispatch_distance_exceeds_5', 'zebra_mix', mixed, 100.0, adaptive=True
+            ),
+            2.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'preconditions_not_met', 'zebra_mix', mixed, 106.0, adaptive=True,
+                detail={'reason': 'prestart_range_exceeds_start_range'},
+            ),
+            2.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'preconditions_not_met', 'zebra_mix', mixed, 112.0, adaptive=True,
                 detail={'reason': 'contact_age_exceeds_500ms'},
+            ),
+            2.0,
+        )
+        self.assertEqual(
+            worker.failure_cooldown_seconds(
+                'preconditions_not_met', 'zebra_mix', mixed, 116.0, adaptive=True,
+                detail={'reason': 'contact_motion_sequence_changed'},
             ),
             20.0,
         )
@@ -1738,6 +1766,666 @@ class ReusableRectangleTests(unittest.TestCase):
         finally:
             worker.P.clear()
             worker.P.update(old_p)
+
+    def test_select_safe_blocker_to_engage_promotes_isolated_legal_and_rejects_unsafe(self):
+        old_p = dict(worker.P)
+        old_route = dict(worker.route)
+        try:
+            worker.P.clear()
+            worker.P.update({
+                'bounds': [-3630.0, -3350.0, -3150.0, -2780.0],
+                'entries': [4343, 4347, 4412],
+                'level_band': [34, 40],
+                'start_level': 37,
+                'stop_level': 40,
+                'max_target_level_delta': 2,
+                'max_defend_level_delta': 2,
+                'attack_radius': 30.0,
+                'skip_gray_mobs': True,
+                'engage_on_contact_trial': True,
+            })
+            worker.route.clear()
+            here = [-3500.0, -2950.0, 35.0]
+            hostile = {4343, 4347, 4412, 9999}
+
+            def mk_mob(guid, entry, lv, x, y, *, rank=0, hp=1500, target_guid='0'):
+                return {
+                    'guid': guid, 'type_id': 3, 'entry': entry, 'rank': rank,
+                    'level': lv, 'health': hp, 'max_health': hp,
+                    'target_guid': target_guid, 'in_combat': target_guid != '0',
+                    'movement': {'position_xyzo': [x, y, 35.0, 0.0]},
+                }
+
+            def mk_blk(mob, dist):
+                return {
+                    'guid': mob['guid'], 'entry': mob['entry'], 'level': mob['level'],
+                    'rank': mob['rank'], 'fightable': mob['rank'] == 0 and mob['level'] <= 39,
+                    'high_danger': mob['rank'] > 0 or mob['level'] > 39,
+                    'current_player_distance': dist, 'path_distance': 12.0, 'blocked': True,
+                }
+
+            def mk_st(mobs, *, hp=2000, max_hp=2085, lv=37, in_combat=False):
+                return {
+                    'self': {'guid': '9', 'level': lv, 'health': hp, 'max_health': max_hp, 'in_combat': in_combat, 'ghost': False},
+                    'transport_poll': {'caught_up': True},
+                    'errors': [],
+                    'visible_objects': mobs,
+                    'event_log': [],
+                }
+
+            # 1) Single isolated legal blocker inside attack_radius (25yd) -> promoted directly
+            m_ok = mk_mob('m_ok', 4343, 38, -3500.0, -2925.0)
+            res = worker.select_safe_blocker_to_engage(
+                mk_st([m_ok]), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res['unit']['guid'], 'm_ok')
+            self.assertTrue(res['in_attack_range'])
+
+            # 2) Single isolated legal blocker in 30..42yd deadzone (34yd) -> promoted for step-in
+            m_mid = mk_mob('m_mid', 4347, 38, -3500.0, -2916.0)
+            res_mid = worker.select_safe_blocker_to_engage(
+                mk_st([m_mid]), here, [mk_blk(m_mid, 34.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            )
+            self.assertIsNotNone(res_mid)
+            self.assertFalse(res_mid['in_attack_range'])
+            self.assertAlmostEqual(res_mid['distance'], 34.0, places=1)
+
+            # 3) Non-target hostile mob -> REJECTED
+            m_nontgt = mk_mob('m_nt', 9999, 37, -3500.0, -2925.0)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_nontgt]), here, [mk_blk(m_nontgt, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+
+            # A configured alternate spawn can be cleared as a blocker, but
+            # remains invisible to the ordinary hunting scan and cannot be
+            # promoted if it is crowded or outside the attack radius.
+            worker.P['isolated_blocker_entries'] = [9999]
+            opts = dict(clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550)
+            self.assertFalse(worker.scan_candidates(mk_st([m_nontgt]), here, 1000., set(), {}, 10.))
+            alternate = worker.select_safe_blocker_to_engage(
+                mk_st([m_nontgt]), here, [mk_blk(m_nontgt, 25.0)], 1000., **opts,
+            )
+            self.assertEqual(alternate['unit']['guid'], 'm_nt')
+            neighbor = mk_mob('near_alt', 4343, 37, -3490., -2925.)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_nontgt, neighbor]), here, [mk_blk(m_nontgt, 25.)], 1000., **opts,
+            ))
+            far_alt = mk_mob('far_alt', 9999, 37, -3500., -2916.)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([far_alt]), here, [mk_blk(far_alt, 34.)], 1000., **opts,
+            ))
+            worker.P.pop('isolated_blocker_entries')
+
+            # 4) Elite blocker -> REJECTED
+            m_elite = mk_mob('m_el', 4343, 37, -3500.0, -2925.0, rank=1)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_elite]), here, [mk_blk(m_elite, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+
+            # 5) Over-delta level blocker (lv40 vs lv37 with delta=2) -> REJECTED
+            m_hi = mk_mob('m_hi', 4343, 40, -3500.0, -2925.0)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_hi]), here, [mk_blk(m_hi, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+
+            # 6) Multi-blocker pack (2 blockers) -> REJECTED
+            m_b2 = mk_mob('m_b2', 4343, 37, -3495.0, -2925.0)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok, m_b2]), here, [mk_blk(m_ok, 25.0), mk_blk(m_b2, 25.5)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+
+            # 7) Nearby hostile add around blocker position -> REJECTED (both crowd check & neighbor_eval_fn)
+            m_add = mk_mob('m_add', 4343, 37, -3488.0, -2925.0)  # 12yd from m_ok
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok, m_add]), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok]), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+                neighbor_eval_fn=lambda *a, **kw: [{'blocked': True, 'neighbor': 'x'}],
+            ))
+
+            # 8) Low HP (below target_engage_min_ratio) -> REJECTED
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok], hp=900, max_hp=2085), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+
+            # 9) Hard-blacklisted (approach_plan_rejected / neighbor_risk_rejected) -> REJECTED; unlockable -> ALLOWED
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok]), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                retry_at={'m_ok': 50.0}, retry_reasons={'m_ok': 'approach_plan_rejected'},
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+            self.assertIsNotNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok]), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                retry_at={'m_ok': 50.0}, retry_reasons={'m_ok': 'target_left_melee'},
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+
+            # 10) Blocker engage cooldown active or out-of-bounds -> REJECTED
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_ok]), here, [mk_blk(m_ok, 25.0)], 1000.0,
+                blocker_engage_cooldown={'m_ok': 25.0},
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+            m_oob = mk_mob('m_oob', 4343, 37, -3700.0, -2950.0)
+            self.assertIsNone(worker.select_safe_blocker_to_engage(
+                mk_st([m_oob]), here, [mk_blk(m_oob, 25.0)], 1000.0,
+                clock=10.0, hostile=hostile, self_guid='9', combat_floor_hp=550,
+            ))
+        finally:
+            worker.P.clear()
+            worker.P.update(old_p)
+            worker.route.clear()
+            worker.route.update(old_route)
+
+    def test_plan_visible_patrol_leg_exempts_legal_plus_one_target_when_healthy(self):
+        old_p = dict(worker.P)
+        old_route = dict(worker.route)
+        try:
+            worker.P.clear()
+            worker.P.update({
+                'bounds': [-3630.0, -3350.0, -3150.0, -2780.0],
+                'entries': [4343, 4347],
+                'level_band': [34, 40],
+                'start_level': 37,
+                'stop_level': 40,
+                'max_target_level_delta': 2,
+                'max_defend_level_delta': 2,
+                'attack_radius': 30.0,
+                'preferred_scan_radius': 30.0,
+                'reviewed_contact': True,
+                'database_targets': True,
+                'engage_on_contact_trial': True,
+                'visible_patrol_hint_standoff': 21.5,
+            })
+            worker.route.clear()
+            here = [-3500.0, -2950.0, 35.0]
+            hostile = {4343, 4347}
+
+            def straight_surface(a, b):
+                steps = max(2, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 1.0))
+                return [
+                    {'x': a[0] + (b[0] - a[0]) * i / steps, 'y': a[1] + (b[1] - a[1]) * i / steps, 'z': 35.0}
+                    for i in range(steps + 1)
+                ]
+
+            def assess_fn(st, origin, ps, target=None):
+                opts = {'max_level_delta': 2, 'max_defend_level_delta': 2, 'selected_min': 34, 'selected_max': 40} if target else {'max_level_delta': 2, 'max_defend_level_delta': 2}
+                return not any(x['blocked'] for x in worker.assess(st, origin, ps, target, hostile, 1000.0, set(), **opts))
+
+            mob38 = {
+                'guid': 'm38', 'type_id': 3, 'entry': 4343, 'rank': 0,
+                'level': 38, 'health': 1500, 'max_health': 1500,
+                'movement': {'position_xyzo': [-3500.0, -2917.5, 35.0, 0.0]},
+            }
+            st_ok = {
+                'self': {'guid': '9', 'level': 37, 'health': 2000, 'max_health': 2085, 'in_combat': False, 'ghost': False},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [mob38],
+                'event_log': [],
+            }
+            leg_ok, _ = worker.plan_visible_patrol_leg(
+                st_ok, here, 1000.0, set(), {}, {}, 10.0,
+                hostile=hostile, heading=(0.0, 10.0),
+                surface_fn=straight_surface, assess_path_fn=assess_fn,
+            )
+            self.assertIsNotNone(leg_ok)
+            self.assertEqual(leg_ok['unit']['guid'], 'm38')
+            self.assertIsNotNone(leg_ok['assess_target'])
+            self.assertEqual(leg_ok['assess_target']['guid'], 'm38')
+
+            # Low HP (<60% for +1 mob) must NOT exempt lv38 target
+            st_low = dict(st_ok, self=dict(st_ok['self'], health=900))
+            leg_low, _ = worker.plan_visible_patrol_leg(
+                st_low, here, 1000.0, set(), {}, {}, 10.0,
+                hostile=hostile, heading=(0.0, 10.0),
+                surface_fn=straight_surface, assess_path_fn=assess_fn,
+            )
+            self.assertIsNone(leg_low)
+        finally:
+            worker.P.clear()
+            worker.P.update(old_p)
+            worker.route.clear()
+            worker.route.update(old_route)
+
+    def test_prune_escape_self_loops_and_compact_escape_collapse_sw_loops(self):
+        import math
+        anchor = [-7168.0, -3778.0, 8.46]
+
+        def line_pts(a, b, step=1.0):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [[a[j] + (b[j] - a[j]) * i / n for j in range(3)] for i in range(n + 1)]
+
+        p0 = [-7380.0, -3702.0, 9.4]
+        p_east = [-7331.0, -3749.0, 10.0]
+        p_west = [-7420.0, -3754.0, 10.2]
+        p_north = [-7345.0, -3553.0, 7.1]
+        p_goal = [-7065.0, -3600.0, 9.7]
+        # Construct an escape trail with 3 nested back-and-forth loops inside south_west_flats
+        # that revisit near p0 before heading north -> goal -> anchor.
+        loop_raw = (
+            line_pts(p0, p_east)
+            + line_pts(p_east, p_west)[1:]
+            + line_pts(p_west, p0)[1:]
+            + line_pts(p0, p_east)[1:]
+            + line_pts(p_east, p_west)[1:]
+            + line_pts(p_west, [-7380.8, -3702.6, 9.45])[1:]
+            + line_pts([-7380.8, -3702.6, 9.45], p_north)[1:]
+            + line_pts(p_north, p_goal)[1:]
+            + line_pts(p_goal, anchor)[1:]
+        )
+        loop_pts = [dict(zip(('x', 'y', 'z'), p)) for p in loop_raw]
+        pruned = worker.prune_escape_self_loops(loop_pts, p0, anchor, match_tol=1.5)
+        self.assertIsNotNone(pruned)
+        self.assertLess(len(pruned), len(loop_pts) - 300)
+        self.assertTrue(worker.validate_escape_points(pruned, p0, anchor))
+        m_before = worker.escape_geometry_metrics(loop_pts, p0, anchor)
+        m_after = worker.escape_geometry_metrics(pruned, p0, anchor)
+        self.assertGreaterEqual(m_before['sharp_turns'], 3)
+        self.assertEqual(m_after['sharp_turns'], 0)
+        self.assertLess(m_after['length'], m_before['length'] - 350.0)
+
+        esc = {'origin': list(p0), 'points': loop_pts, 'safe_anchor': list(anchor), 'source': 'test_loop'}
+        rebound, info = worker.compact_escape(esc, p0, anchor, {}, lambda st, orig, ps: True, [])
+        self.assertIsNotNone(info)
+        self.assertEqual(info['source'], 'self_loop_pruned_escape')
+        self.assertLess(info['after_len'], info['before_len'] - 300)
+        self.assertTrue(worker.validate_escape_points(rebound['points'], p0, anchor))
+
+    def test_tanaris_south_west_flats_retreat_monotonic_and_bera_safe(self):
+        import math
+        stage_path = ROOT / 'data/stages/40_44_tanaris_gadgetzan.json'
+        spec = json.loads(stage_path.read_text(encoding='utf-8'))
+        bounds = [spec['bounds']] + [r for z in (spec.get('bounds_expansion') or {}).get('zones', []) for r in z.get('rects', [])]
+        back = spec['base']['back']
+        anchor = spec['base']['login_anchor']
+        bera = [-7224.87, -3738.21, 8.48369]
+
+        reviewed = worker.build_reviewed_node_returns(spec)
+        sw_sources = [r['source'] for r in reviewed if 'sw_' in r['source'] or 'core_west_direct' in r['source']]
+        self.assertGreaterEqual(len(sw_sources), 6)
+        for item in reviewed:
+            if 'sw_' in item['source'] or 'core_west_direct' in item['source']:
+                min_bera = min(math.hypot(p[0] - bera[0], p[1] - bera[1]) for p in item['path'])
+                self.assertGreaterEqual(min_bera, 58.0, msg=f"{item['source']} min_bera={min_bera}")
+
+        def line_pts(a, b, step=1.5):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [[a[j] + (b[j] - a[j]) * i / n for j in range(3)] for i in range(n + 1)]
+
+        class FakeCorridorNav:
+            persistent = True
+            def reset(self):
+                pass
+            def ground_escape(self, x, y, z, *, timeout=0.12):
+                return None
+            def query_escape(self, a, b, *, timeout=0.25):
+                samples = line_pts(a, b)
+                if not worker.in_escape_corridor(samples, bounds, back):
+                    raise RuntimeError('nav path unavailable: surface walk left planned corridor')
+                return {'status': 'PASS', 'surface_samples': samples}
+            def __call__(self, a, b):
+                return self.query_escape(a, b)
+
+        st = {
+            'self': {'guid': '9', 'level': 40, 'health': 1800, 'max_health': 2219, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [],
+            'event_log': [],
+        }
+        bk = types.SimpleNamespace(_nav=FakeCorridorNav(), _densify=session.PureNetworkBackend._densify)
+
+        for origin in ([-7380.4443, -3702.2534, 9.35191], [-7412.7295, -3682.6665, 10.04806]):
+            targets = worker.escape_shortcut_targets(origin, anchor, back, reviewed, None, bounds=bounds)
+            self.assertTrue(targets)
+            # In-corridor reviewed targets must be ranked ahead of cross-wall direct_anchor/back_node_*
+            self.assertTrue(targets[0]['in_corridor'])
+            self.assertNotEqual(targets[0]['source'], 'direct_anchor')
+
+            # Build a multi-loop bad escape starting at origin -> west -> east -> west -> north -> back
+            bad_raw = (
+                line_pts(origin, [-7331.2, -3749.3, 10.0])
+                + line_pts([-7331.2, -3749.3, 10.0], [-7420.5, -3754.5, 10.5])[1:]
+                + line_pts([-7420.5, -3754.5, 10.5], [-7331.2, -3749.3, 10.0])[1:]
+                + line_pts([-7331.2, -3749.3, 10.0], [-7420.5, -3754.5, 10.5])[1:]
+                + line_pts([-7420.5, -3754.5, 10.5], [-7345.91016, -3553.34009, 7.06241])[1:]
+                + line_pts([-7345.91016, -3553.34009, 7.06241], spec['base']['goal'])[1:]
+                + back[1:]
+            )
+            bad_esc = {
+                'origin': list(origin),
+                'points': [dict(zip(('x', 'y', 'z'), p)) for p in bad_raw],
+                'safe_anchor': list(anchor),
+                'source': 'bad_sw_loop',
+            }
+            rebound, info = worker.straighten_escape(
+                escape=bad_esc,
+                actual=origin,
+                anchor=anchor,
+                bounds=bounds,
+                route_back=back,
+                reviewed_returns=reviewed,
+                state=st,
+                hostile=set(),
+                self_guid='9',
+                now=1000,
+                backend=bk,
+                emergency=True,
+                use_emergency_nav=True,
+                max_targets=8,
+                wall_budget=0.40,
+                query_timeout=0.22,
+            )
+            self.assertIsNotNone(info)
+            self.assertEqual(info['after_sharp_turns'], 0)
+            self.assertLess(info['after_yards'], 800.0)
+            self.assertTrue(worker.validate_escape_points(rebound['points'], origin, anchor))
+            self.assertTrue(worker.in_escape_corridor(rebound['points'], bounds, back))
+            min_bera = min(math.hypot(p['x'] - bera[0], p['y'] - bera[1]) for p in rebound['points'])
+            self.assertGreaterEqual(min_bera, 58.0)
+
+    def test_azshara_reviewed_returns_straighten_expansion_and_core_escapes_clear_of_elites(self):
+        import math
+        stage_path = ROOT / 'data/stages/44_48_azshara_valormok.json'
+        spec = json.loads(stage_path.read_text(encoding='utf-8'))
+        bounds = [spec['bounds']] + [r for z in (spec.get('bounds_expansion') or {}).get('zones', []) for r in z.get('rects', [])]
+        back = spec['base']['back']
+        anchor = spec['base']['login_anchor']
+
+        # Verify v4+ behavioral parameter alignment
+        self.assertEqual(spec['max_defend_level_delta'], 4)
+        self.assertEqual(spec['multi_attacker_max_level_delta'], 3)
+        self.assertEqual(spec['multi_attacker_engage_min_ratio'], 0.4)
+        self.assertEqual(
+            spec['single_attacker_engage_ratios'],
+            {'<=-2': 0.45, '-1': 0.5, '0': 0.55, '1': 0.6, '2': 0.65, '3': 0.72, '4': 0.8},
+        )
+        self.assertEqual(spec['incoming_pending_timeout_seconds'], 2.5)
+        self.assertEqual(spec['incoming_reconcile_wait_seconds'], 4.5)
+
+        # Key elite patrol points: 6148 Cliff Walker (northern & southern patrol loops) + 6648 Antilos
+        elites = [
+            (3569.93, -4232.93),
+            (3566.46, -4217.67),
+            (3561.77, -4243.10),
+            (3553.63, -4248.36),
+            (3522.12, -4130.09),
+            (3404.35, -4291.10),
+            (3648.12, -4719.37),
+            (3512.53, -4118.76),
+            (3599.77, -4832.19),
+            (3603.98, -4816.32),
+            (3606.49, -4844.25),
+            (3624.93, -4698.48),
+        ]
+        sirens = [
+            (3480.20, -5021.99),
+            (3549.36, -5025.41),
+            (3442.41, -5049.36),
+            (3583.13, -5052.05),
+            (3355.06, -5078.16),
+        ]
+
+        reviewed = worker.build_reviewed_node_returns(spec)
+        stage_reviewed = [
+            r for r in reviewed
+            if r['source'].startswith(('reviewed_core_', 'reviewed_nm_', 'reviewed_nw_', 'reviewed_eld_a_', 'reviewed_eld_a2_'))
+        ]
+        self.assertGreaterEqual(sum(1 for r in stage_reviewed if r['source'].startswith('reviewed_core_')), 4)
+        self.assertGreaterEqual(sum(1 for r in stage_reviewed if r['source'].startswith('reviewed_nm_')), 4)
+        self.assertGreaterEqual(sum(1 for r in stage_reviewed if r['source'].startswith('reviewed_nw_')), 6)
+        self.assertGreaterEqual(sum(1 for r in stage_reviewed if r['source'].startswith('reviewed_eld_a_')), 6)
+        self.assertGreaterEqual(sum(1 for r in stage_reviewed if r['source'].startswith('reviewed_eld_a2_')), 6)
+
+        for item in stage_reviewed:
+            pts = [dict(zip(('x', 'y', 'z'), p)) for p in item['path']]
+            self.assertTrue(worker.validate_escape_points(pts, item['node'], anchor), msg=item['source'])
+            self.assertTrue(worker.in_escape_corridor(pts, bounds, back), msg=item['source'])
+            met = worker.escape_geometry_metrics(pts, item['node'], anchor)
+            self.assertEqual(met['sharp_turns'], 0, msg=f"{item['source']} sharp_turns={met['sharp_turns']}")
+            min_e = min(math.hypot(p[0] - ex, p[1] - ey) for p in item['path'] for ex, ey in elites)
+            self.assertGreaterEqual(min_e, 50.0, msg=f"{item['source']} min_elite={min_e}")
+            min_s = min(math.hypot(p[0] - sx, p[1] - sy) for p in item['path'] for sx, sy in sirens)
+            self.assertGreaterEqual(min_s, 150.0, msg=f"{item['source']} min_siren={min_s}")
+
+        def line_pts(a, b, step=1.5):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [[a[j] + (b[j] - a[j]) * i / n for j in range(3)] for i in range(n + 1)]
+
+        class FakeCorridorNav:
+            persistent = True
+            def reset(self):
+                pass
+            def ground_escape(self, x, y, z, *, timeout=0.12):
+                return None
+            def query_escape(self, a, b, *, timeout=0.25):
+                samples = line_pts(a, b)
+                if not worker.in_escape_corridor(samples, bounds, back):
+                    raise RuntimeError('nav path unavailable: surface walk left planned corridor')
+                return {'status': 'PASS', 'surface_samples': samples}
+            def __call__(self, a, b):
+                return self.query_escape(a, b)
+
+        st = {
+            'self': {'guid': '9', 'level': 44, 'health': 2100, 'max_health': 2439, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [],
+            'event_log': [],
+        }
+        bk = types.SimpleNamespace(_nav=FakeCorridorNav(), _densify=session.PureNetworkBackend._densify)
+
+        # Verify straightening from deep north_meadow, deep north_woods, deep core, and east slope A / A2
+        cases = [
+            ([3679.81, -4089.08, 107.834], [3630.69, -4119.08, 102.24]),   # north_meadow
+            ([3719.89, -4577.79, 130.47], [3759.65, -4442.64, 144.103]),   # north_woods
+            ([3378.06, -4421.35, 102.402], [3446.03, -4444.12, 135.66]),   # core
+            ([3493.64, -4649.79, 103.047], [3443.97, -4614.21, 104.38]),   # eldarath_west_upper (A)
+            ([3478.82, -4848.55, 129.19], [3502.96, -4811.58, 122.98]),    # eldarath_west_lower (A2)
+        ]
+        for origin, detour_pt in cases:
+            bad_raw = (
+                line_pts(origin, detour_pt)
+                + line_pts(detour_pt, origin)[1:]
+                + line_pts(origin, detour_pt)[1:]
+                + line_pts(detour_pt, spec['base']['goal'])[1:]
+                + back[1:]
+            )
+            bad_esc = {
+                'origin': list(origin),
+                'points': [dict(zip(('x', 'y', 'z'), p)) for p in bad_raw],
+                'safe_anchor': list(anchor),
+                'source': 'bad_azshara_loop',
+            }
+            rebound, info = worker.straighten_escape(
+                escape=bad_esc,
+                actual=origin,
+                anchor=anchor,
+                bounds=bounds,
+                route_back=back,
+                reviewed_returns=reviewed,
+                state=st,
+                hostile=set(),
+                self_guid='9',
+                now=1000,
+                backend=bk,
+                emergency=True,
+                use_emergency_nav=True,
+                max_targets=8,
+                wall_budget=0.40,
+                query_timeout=0.22,
+            )
+            self.assertIsNotNone(info)
+            self.assertEqual(info['after_sharp_turns'], 0)
+            self.assertTrue(worker.validate_escape_points(rebound['points'], origin, anchor))
+            self.assertTrue(worker.in_escape_corridor(rebound['points'], bounds, back))
+            min_e = min(math.hypot(p['x'] - ex, p['y'] - ey) for p in rebound['points'] for ex, ey in elites)
+            self.assertGreaterEqual(min_e, 50.0)
+
+    def test_patrol_block_ttl_and_azshara_no_pingpong(self):
+        from agent_wow_spawn_patrol import SpawnPatrolMemory
+        stage_path = ROOT / 'data/stages/44_48_azshara_valormok.json'
+        spawns_path = ROOT / 'data/stages/44_48_azshara_valormok_spawns.json'
+        spec = json.loads(stage_path.read_text(encoding='utf-8'))
+        self.assertEqual(spec['max_target_level_delta'], 4)
+        self.assertEqual(spec['max_defend_level_delta'], 4)
+        self.assertEqual(spec['multi_attacker_max_level_delta'], 3)
+        self.assertGreaterEqual(float(spec.get('visit_cooldown_seconds', 0.0)), 60.0)
+
+        # High-danger (+4 lv48 at lv44 or elite) preflight blockers get long 120s TTL; fightable keeps 15s
+        lv48_blk = [{'entry': 8762, 'level': 48, 'rank': 0, 'fightable': False, 'high_danger': True}]
+        lv47_blk = [{'entry': 6375, 'level': 47, 'rank': 0, 'fightable': True, 'high_danger': False}]
+        self.assertEqual(worker.patrol_block_ttl(lv48_blk, 44, max_defend_delta=3), 120.0)
+        self.assertEqual(worker.patrol_block_ttl(lv47_blk, 44, max_defend_delta=3), 15.0)
+        self.assertEqual(worker.patrol_block_ttl([], 44, max_defend_delta=3), 15.0)
+
+        # Regression from s1: when spots 16..19 are blocked by lv48 (120s TTL) and spot 12 is on kill CD,
+        # walking 26s from spot 15 back to spot 10 must NOT ping-pong back to spot 15!
+        bounds = [spec['bounds']] + [r for z in spec['bounds_expansion']['zones'] for r in z['rects']]
+        mem = SpawnPatrolMemory.from_dict(json.loads(spawns_path.read_text(encoding='utf-8')))
+        mem.visit_cooldown_seconds = float(spec['visit_cooldown_seconds'])
+        mem.set_active_rects(bounds[1:])
+        by_id = {s['id']: s for s in mem.spots}
+        by_id[12]['last_killed_at'] = 100.0
+        mem.mark_nearby_visited(by_id[15]['nav_pos'], now=200.0)
+        for sid in (16, 17, 18, 19):
+            mem.mark_blocked(f'spot:{sid}', now=205.0, ttl=120.0)
+        # Arriving at spot 10 26s later (t=231): spot 15 is still on 75s visit cooldown, 16..19 blocked -> advances tour!
+        dest = mem.next_destination(by_id[10]['nav_pos'], now=231.0)
+        self.assertIsNotNone(dest)
+        self.assertNotIn(dest['spot_id'], (10, 15, 16, 17, 18, 19))
+
+    def test_unsafe_hold_micro_resume_does_not_consume_session_resume_budget(self):
+        old_p = dict(worker.P)
+        try:
+            worker.P.update({'start_level': 40, 'stop_level': 44})
+            self.assertTrue(worker.is_unsafe_hold_micro_resume(
+                'unsafe hold',
+                {'mode': 'field_leash', 'status': 'resumed_in_field', 'fallback_to_anchor': False},
+            ))
+            self.assertFalse(worker.is_unsafe_hold_micro_resume(
+                'unsafe hold',
+                {'mode': 'field_leash', 'status': 'resumed', 'fallback_to_anchor': True},
+            ))
+            self.assertFalse(worker.is_unsafe_hold_micro_resume(
+                'incoming encounter not eligible for continued combat',
+                {'mode': 'field_leash', 'status': 'resumed_in_field', 'fallback_to_anchor': False},
+            ))
+
+            base_kw = dict(
+                enabled=True,
+                field_stop='unsafe hold',
+                stop_requested_reason=None,
+                kills=78,
+                max_kills=260,
+                last_resume_kills=78,
+                resumes_done=8,
+                max_resumes=8,
+                remaining_seconds=1800.0,
+                min_remaining_seconds=180.0,
+                self_state={'level': 40, 'health': 2219, 'ghost': False},
+                has_valid_escape=True,
+                has_corridor=True,
+                allow_zero_kill_first_resume=True,
+                exempt_unsafe_hold=True,
+                unsafe_hold_resumes=5,
+                unsafe_hold_since_kill=0,
+            )
+            # Even when resumes_done == max_resumes (8/8) and kills == last_resume_kills,
+            # an exempt 'unsafe hold' micro-step is still permitted.
+            self.assertEqual(worker.can_resume_in_session(**base_kw), (True, 'eligible'))
+            # Runaway safety fuse: too many consecutive unsafe holds without a kill still stops.
+            self.assertEqual(
+                worker.can_resume_in_session(**{**base_kw, 'unsafe_hold_since_kill': 3}),
+                (False, 'too_many_unsafe_holds_without_kill'),
+            )
+            # Runaway safety fuse: total unsafe holds cap still stops.
+            self.assertEqual(
+                worker.can_resume_in_session(**{**base_kw, 'unsafe_hold_resumes': 40}),
+                (False, 'max_unsafe_hold_resumes_reached'),
+            )
+            # Real combat retreat stops still strictly respect max_resumes=8.
+            self.assertEqual(
+                worker.can_resume_in_session(**{**base_kw, 'field_stop': 'combat_recovery_retreat', 'kills': 79}),
+                (False, 'max_resumes_reached'),
+            )
+        finally:
+            worker.P.clear()
+            worker.P.update(old_p)
+
+    def test_observed_nav_timeout_force_kills_without_quit_wait(self):
+        class FakeProc:
+            def __init__(self):
+                self.writes = []
+                self.stdin = types.SimpleNamespace(write=self.writes.append, flush=lambda: None, close=lambda: None)
+                self.stdout = types.SimpleNamespace(readline=lambda: '', close=lambda: None)
+                self.stderr = types.SimpleNamespace(close=lambda: None)
+                self.killed = False
+                self.wait_timeouts = []
+            def poll(self):
+                return 0 if self.killed else None
+            def kill(self):
+                self.killed = True
+            def wait(self, timeout=None):
+                self.wait_timeouts.append(timeout)
+                return 0
+
+        bk = types.SimpleNamespace(drain=lambda: {'self': {'health': 1000, 'ghost': False}, 'transport_poll': {'caught_up': True}, 'errors': []}, cursor=1)
+        nav = obs_nav.ObservedNav(bk, '/bin/true', '/tmp', lambda r: None, persistent=True)
+        fp = FakeProc()
+        nav._proc = fp
+        old_select = obs_nav.select.select
+        try:
+            obs_nav.select.select = lambda r, w, x, t: ([], [], [])
+            with self.assertRaises(obs_nav.subprocess.TimeoutExpired):
+                nav._query_persistent('GROUND 0 0 0', 0.05)
+            self.assertTrue(fp.killed)
+            self.assertNotIn('QUIT\n', fp.writes)
+            self.assertNotIn(1.0, fp.wait_timeouts)
+        finally:
+            obs_nav.select.select = old_select
+
+    def test_atomic_write_json_retries_transient_permission_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / 'trial_report.json'
+            sleeps = []
+            calls = {'n': 0}
+            orig_replace = Path.replace
+
+            def flaky_replace(self_path, dst):
+                calls['n'] += 1
+                if calls['n'] <= 3:
+                    raise PermissionError('simulated DrvFs lock')
+                return orig_replace(self_path, dst)
+
+            with unittest.mock.patch.object(Path, 'replace', flaky_replace):
+                worker.atomic_write_json(target, {'ok': True, 'kills': 7}, max_retries=5, retry_delay=0.05, sleep_fn=sleeps.append)
+            self.assertEqual(calls['n'], 4)
+            self.assertEqual(sleeps, [0.05, 0.05, 0.05])
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'ok': True, 'kills': 7})
+
+            # Exhausting max_retries re-raises PermissionError after max_retries sleeps
+            sleeps2 = []
+            with unittest.mock.patch.object(Path, 'replace', side_effect=PermissionError('persistent lock')):
+                with self.assertRaises(PermissionError):
+                    worker.atomic_write_json(target, {'ok': False}, max_retries=5, retry_delay=0.05, sleep_fn=sleeps2.append)
+            self.assertEqual(sleeps2, [0.05, 0.05, 0.05, 0.05, 0.05])
 
 
 if __name__ == '__main__':

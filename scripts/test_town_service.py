@@ -318,6 +318,98 @@ class TownServiceTests(unittest.TestCase):
         self.assertTrue(res2['returned_to_anchor'])
         self.assertEqual(bk2.submitted_position, anchor)
 
+    def test_sell_profiles_hard_protections_highest_potion_and_empty_bags(self):
+        # Player 42 carries:
+        # slot 23: 6948 Hearthstone (hard-protected)
+        # slot 24: 5668 Mount (hard-protected)
+        # slot 25: 937 Blue item (Quality>=3 hard-protected)
+        # slot 26: 4306 Silk Cloth (white material)
+        # slot 27: 10001 Green gear
+        # slot 28: 10002 Green misc recipe
+        # slot 29: 1710 Greater Healing Potion (lower tier)
+        # slot 30: 3928 Superior Healing Potion (highest tier carried -> protected!)
+        # slot 31: 4500 Empty unequipped 10-slot bag (type_id=2 -> sellable!)
+        # slot 32: 4501 Non-empty unequipped bag (type_id=2, contains item -> NEVER sold!)
+        # bag 19 (equipped): 4500 Equipped bag (NEVER sold!)
+        me_fields = {'1170': 10000}
+        slots_spec = [
+            (23, 5001), (24, 5002), (25, 5003), (26, 5004), (27, 5005),
+            (28, 5006), (29, 5007), (30, 5008), (31, 5009), (32, 5010),
+            (33, 5011), (34, 5012),
+        ]
+        for s, g in slots_spec:
+            me_fields[str(324 + 2 * s)] = g
+            me_fields[str(324 + 2 * s + 1)] = 0
+        # Equipped bag 19 = guid 5099
+        me_fields[str(324 + 2 * 19)] = 5099
+        me_fields[str(324 + 2 * 19 + 1)] = 0
+
+        st = {
+            'self': {'level': 46, 'quest_log': [{'quest': 1}]},
+            'event_log': [
+                {'kind': 2, 'guid': '42', 'fields': me_fields},
+                {'kind': 2, 'guid': '5099', 'fields': {'6': 42, '7': 0, '64': 16}},
+                {'kind': 2, 'guid': '5009', 'fields': {'6': 42, '7': 0, '64': 10}},  # empty unequipped bag
+                {'kind': 2, 'guid': '5010', 'fields': {'6': 42, '7': 0, '64': 10, '66': 9999, '67': 0}},  # non-empty bag
+            ],
+            'visible_objects': [
+                {'guid': '5001', 'type_id': 1, 'owner_guid': '42', 'entry': 6948, 'stack_count': 1, 'stack_transmitted': True},
+                {'guid': '5002', 'type_id': 1, 'owner_guid': '42', 'entry': 5668, 'stack_count': 1, 'stack_transmitted': True},
+                {'guid': '5003', 'type_id': 1, 'owner_guid': '42', 'entry': 937, 'stack_count': 1, 'stack_transmitted': True},
+                {'guid': '5004', 'type_id': 1, 'owner_guid': '42', 'entry': 4306, 'stack_count': 20, 'stack_transmitted': True},
+                {'guid': '5005', 'type_id': 1, 'owner_guid': '42', 'entry': 10001, 'stack_count': 1, 'stack_transmitted': True},
+                {'guid': '5006', 'type_id': 1, 'owner_guid': '42', 'entry': 10002, 'stack_count': 1, 'stack_transmitted': True},
+                {'guid': '5007', 'type_id': 1, 'owner_guid': '42', 'entry': 1710, 'stack_count': 3, 'stack_transmitted': True},
+                {'guid': '5008', 'type_id': 1, 'owner_guid': '42', 'entry': 3928, 'stack_count': 5, 'stack_transmitted': True},
+                {'guid': '5009', 'type_id': 2, 'owner_guid': '42', 'entry': 4500},
+                {'guid': '5010', 'type_id': 2, 'owner_guid': '42', 'entry': 4501},
+                {'guid': '5011', 'type_id': 1, 'owner_guid': '42', 'entry': 11285, 'stack_count': 200, 'stack_transmitted': True},
+                {'guid': '5012', 'type_id': 1, 'owner_guid': '42', 'entry': 3030, 'stack_count': 200, 'stack_transmitted': True},
+                {'guid': '5099', 'type_id': 2, 'owner_guid': '42', 'entry': 4500},
+            ],
+        }
+        cat = {
+            'protected_mounts': {5668},
+            'protected_quest': set(),
+            'protected_high_quality': {937},
+            'protected_projectiles': {3030},
+            'buckets': {
+                'white_materials': {4306: 150},
+                'white_gear': {},
+                'unequipped_bags': {4500: 2500, 4501: 2500},
+                'green_gear': {10001: 5000},
+                'green_misc': {10002: 3000},
+            },
+        }
+        pot_cat = {
+            1710: {'entry': 1710, 'required_level': 21, 'item_level': 31, 'spell_id': 2024, 'max_heal': 585},
+            3928: {'entry': 3928, 'required_level': 35, 'item_level': 45, 'spell_id': 4042, 'max_heal': 900},
+        }
+
+        # 1. aggressive_leveling: sells white_materials + green_gear + empty unequipped bag (4500), keeps green_misc (10002) & non-empty bag (4501)
+        pol_agg = town.resolve_sell_policy({'sell_profile': 'aggressive_leveling'})
+        items_agg = town.find_sellable_items(
+            st, '42', {},
+            sell_policy=pol_agg, vendor_sell_catalog=cat, healing_potions_catalog=pot_cat,
+        )
+        self.assertEqual({x['entry'] for x in items_agg}, {4306, 10001, 4500})
+        self.assertEqual([x['guid'] for x in items_agg if x['entry'] == 4500], ['5009'])
+
+        # 2. aggressive_leveling_full: also sells green_misc (10002), still NEVER sells 6948/5668/937/3928/5010/5099
+        pol_full = town.resolve_sell_policy({'sell_profile': 'aggressive_leveling_full'})
+        items_full = town.find_sellable_items(
+            st, '42', {},
+            explicit_sell_prices={6948: 1, 5668: 5000, 937: 9000, 3928: 250, 1710: 125, 11285: 1, 3030: 1},
+            sell_policy=pol_full, vendor_sell_catalog=cat, healing_potions_catalog=pot_cat,
+        )
+        sold_entries = {x['entry'] for x in items_full}
+        self.assertEqual(sold_entries, {4306, 10001, 10002, 4500, 1710})
+        self.assertNotIn(6948, sold_entries)
+        self.assertNotIn(5668, sold_entries)
+        self.assertNotIn(937, sold_entries)
+        self.assertNotIn(3928, sold_entries)  # highest carried healing potion protected!
+        self.assertNotIn(4501, sold_entries)  # non-empty bag protected!
+
 
 if __name__ == '__main__':
     unittest.main()

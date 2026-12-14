@@ -342,6 +342,368 @@ class ChainSupervisorTests(unittest.TestCase):
             self.assertIn('resumes=1', compact)
             self.assertLessEqual(len(compact.splitlines()), 3)
 
+    def test_soft_stop_after_segment_marker_halts_cleanly_and_unlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = _make_stage(td)
+            results_dir = Path(td) / 'results'
+            results_dir.mkdir()
+            marker = Path(td) / 'stop_after_segment'
+            clock = FakeClock(2000.0)
+            launched = []
+
+            def launch_fn(p, run_id, **kw):
+                launched.append(run_id)
+                rep = results_dir / f'trial_{run_id}.json'
+                rep.write_text(json.dumps({'run': run_id, 'field_start': clock.now(), 'units': []}), encoding='utf-8')
+                return {'run': run_id, 'pid': 6100 + len(launched)}
+
+            def postcheck_fn(report_path, **kw):
+                # Operator arms soft-stop marker while segment 1 is active
+                lc.arm_stop_after_segment('9', reason='cutover_to_v4', marker_file=marker)
+                self.assertTrue(marker.is_file())
+                return {
+                    'verdict': {'decision': 'ready', 'safe_offline': True, 'faults': [], 'warnings': []},
+                    'summary': {'wall_s': 1800.0, 'field_s': 1500.0, 'kills': 35, 'gray_kills': 0, 'xp_net': 8000, 'wall_xph': 16000.0, 'field_xph': 19200.0, 'min_hp': 1200, 'stop_reason': None},
+                    'db': _db(level=18, xp=18000, epoch=clock.now() + 1),
+                }
+
+            sup = lc.ChainSupervisor(
+                plan, char_guid='9', run_prefix='soft_stop_unit', max_segments=5,
+                poll_seconds=0.05, cooldown_seconds=0.0,
+                state_file=Path(td) / 'state.json',
+                stop_after_segment_file=marker,
+                results_dir=results_dir,
+                launch_fn=launch_fn, postcheck_fn=postcheck_fn,
+                db_fn=lambda _: _db(level=18, xp=10000, epoch=clock.now()), ps_fn=lambda: [],
+                pid_alive_fn=lambda pid, tok=None: False, pid_token_fn=lambda pid: f'tok_{pid}',
+                signal_fn=lambda pid, sig: None, hash_fn=lambda _: {'a': '1'},
+                clock_fn=clock.now, sleep_fn=clock.sleep,
+                check_runtime_bins=False, check_locks=False,
+            )
+            res = sup.run()
+            self.assertEqual(res['state'], 'stopped_after_segment')
+            self.assertEqual(res['reason'], 'cutover_to_v4')
+            self.assertEqual(len(launched), 1)
+            self.assertFalse(marker.exists())
+
+    def test_first_death_auto_corpse_recovery_repairs_verifies_and_continues(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = _make_stage(td)
+            results_dir = Path(td) / 'results'
+            results_dir.mkdir()
+            clock = FakeClock(3000.0)
+            launched = []
+            rec_calls = []
+            town_calls = []
+            anchor = [55.2058, -2695.69, 92.3308]
+            db_state = [_db(level=18, xp=12000, dur=0.95, epoch=3000.0)]
+
+            def launch_fn(p, run_id, **kw):
+                launched.append(run_id)
+                rep = results_dir / f'trial_{run_id}.json'
+                rep.write_text(json.dumps({'run': run_id, 'field_start': clock.now(), 'units': []}), encoding='utf-8')
+                return {'run': run_id, 'pid': 7100 + len(launched)}
+
+            def postcheck_fn(report_path, **kw):
+                if len(launched) == 1:
+                    # Segment 1 dies in the field and logs out as a ghost at graveyard
+                    db_state[0] = {
+                        **_db(level=18, xp=14000, dur=0.80, epoch=clock.now() + 1, online=0, flags=16, health=1),
+                        'position': [210.0, -2400.0, 95.0],
+                    }
+                    return {
+                        'verdict': {
+                            'decision': 'stop_fault',
+                            'safe_offline': False,
+                            'faults': [
+                                'worker_error:RuntimeError: corpse recovery required',
+                                'safe65_not_confirmed',
+                                'death_reported',
+                                'db_nonzero_flags:16',
+                                'db_health_below_min:1<350',
+                                'db_anchor_mismatch:334.0yd>0.5yd',
+                            ],
+                            'warnings': [],
+                        },
+                        'summary': {'wall_s': 600.0, 'field_s': 520.0, 'kills': 10, 'gray_kills': 0, 'xp_net': 2000, 'min_hp': 0, 'stop_reason': None},
+                        'db': db_state[0],
+                    }
+                # Segment 2 succeeds and reaches stop_level
+                db_state[0] = _db(level=19, xp=120, dur=0.96, epoch=clock.now() + 1, online=0, flags=32, health=420)
+                return {
+                    'verdict': {'decision': 'done', 'safe_offline': True, 'faults': [], 'warnings': []},
+                    'summary': {'wall_s': 900.0, 'field_s': 800.0, 'kills': 20, 'gray_kills': 0, 'xp_net': 4000, 'min_hp': 300, 'stop_reason': 'stop_level_reached'},
+                    'db': db_state[0],
+                }
+
+            def corpse_recover_fn(p, rid, **kw):
+                rec_calls.append(rid)
+                clock.sleep(15.0)
+                db_state[0] = {
+                    **_db(level=18, xp=14000, dur=0.70, epoch=clock.now(), online=0, flags=32, health=408),
+                    'position': list(anchor),
+                }
+                return {
+                    'ok': True,
+                    'run_id': rid,
+                    'report_path': str(results_dir / f'corpse_recovery_{rid}.json'),
+                    'status': 'recovered_and_safe',
+                    'revived': True,
+                    'after': {'health': 408, 'max_health': 408, 'ghost': False, 'in_combat': False, 'anchor_dist': 0.0},
+                }
+
+            def town_service_fn(p, rid, **kw):
+                town_calls.append(rid)
+                clock.sleep(10.0)
+                db_state[0] = {
+                    **_db(level=18, xp=14000, dur=1.0, epoch=clock.now(), online=0, flags=32, health=408),
+                    'position': [anchor[0] + 0.05, anchor[1], anchor[2]],
+                }
+                return {
+                    'ok': True,
+                    'run_id': rid,
+                    'report_path': str(results_dir / f'town_service_{rid}.json'),
+                    'status': 'completed',
+                    'safe65': True,
+                }
+
+            sup = lc.ChainSupervisor(
+                plan, char_guid='9', run_prefix='auto_rec_ok', max_segments=4,
+                poll_seconds=0.05, cooldown_seconds=0.0,
+                max_auto_corpse_recoveries=1,
+                state_file=Path(td) / 'state.json',
+                results_dir=results_dir,
+                launch_fn=launch_fn, postcheck_fn=postcheck_fn,
+                corpse_recover_fn=corpse_recover_fn, town_service_fn=town_service_fn,
+                db_fn=lambda _: db_state[0], ps_fn=lambda: [],
+                pid_alive_fn=lambda pid, tok=None: False, pid_token_fn=lambda pid: f'tok_{pid}',
+                signal_fn=lambda pid, sig: None, hash_fn=lambda _: {'a': '1'},
+                clock_fn=clock.now, sleep_fn=clock.sleep,
+                check_runtime_bins=False, check_locks=False,
+            )
+            res = sup.run()
+            self.assertEqual(res['state'], 'done')
+            self.assertEqual(len(launched), 2)
+            self.assertEqual(len(rec_calls), 1)
+            self.assertEqual(len(town_calls), 1)
+            self.assertEqual(res['auto_corpse_recoveries'], 1)
+            self.assertEqual(len(res['corpse_recoveries']), 1)
+            self.assertEqual(res['corpse_recoveries'][0]['status'], 'recovered')
+            self.assertIn('report_path', res['corpse_recoveries'][0]['corpse_recovery'])
+            self.assertIn('report_path', res['corpse_recoveries'][0]['town_service'])
+            self.assertLess(res['corpse_recoveries'][0]['anchor_distance'], 0.5)
+
+    def test_death_close_requires_ghost_packet_and_no_session_owner(self):
+        close = 'logout_unconfirmed:closed_after=death_or_ghost,transport_closed=True'
+        post = {
+            'verdict': {'decision': 'stop_fault', 'faults': [close, 'packet_player_zero_hp:[1786]']},
+            'db': _db(flags=48, online=0, health=1),
+            'active_processes': [],
+        }
+        self.assertTrue(lc.is_recoverable_death_fault(post))
+        self.assertFalse(lc.is_recoverable_death_fault({**post, 'active_processes': [{'pid': 1}]}))
+        self.assertFalse(lc.is_recoverable_death_fault({**post, 'db': _db(flags=32, online=0, health=1)}))
+        self.assertFalse(lc.is_recoverable_death_fault({**post, 'verdict': {
+            'decision': 'stop_fault', 'faults': [close, 'death_reported'],
+        }}))
+
+    def test_second_death_in_same_chain_halts_with_stopped_fault(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = _make_stage(td)
+            results_dir = Path(td) / 'results'
+            results_dir.mkdir()
+            clock = FakeClock(4000.0)
+            launched = []
+            rec_calls = []
+            town_calls = []
+            db_state = [_db(level=18, xp=12000, dur=1.0, epoch=4000.0)]
+
+            def launch_fn(p, run_id, **kw):
+                launched.append(run_id)
+                rep = results_dir / f'trial_{run_id}.json'
+                rep.write_text(json.dumps({'run': run_id, 'field_start': clock.now(), 'units': []}), encoding='utf-8')
+                return {'run': run_id, 'pid': 7200 + len(launched)}
+
+            def postcheck_fn(report_path, **kw):
+                db_state[0] = {
+                    **_db(level=18, xp=13000 + len(launched) * 500, dur=0.80, epoch=clock.now() + 1, online=0, flags=16, health=1),
+                    'position': [180.0, -2500.0, 92.0],
+                }
+                return {
+                    'verdict': {
+                        'decision': 'stop_fault',
+                        'safe_offline': False,
+                        'faults': ['worker_error:RuntimeError: corpse recovery required', 'death_reported', 'db_nonzero_flags:16'],
+                        'warnings': [],
+                    },
+                    'summary': {'wall_s': 400.0, 'field_s': 350.0, 'kills': 5, 'gray_kills': 0, 'xp_net': 500, 'min_hp': 0, 'stop_reason': None},
+                    'db': db_state[0],
+                }
+
+            def corpse_recover_fn(p, rid, **kw):
+                rec_calls.append(rid)
+                db_state[0] = _db(level=18, xp=13500, dur=0.70, epoch=clock.now(), online=0, flags=0, health=408)
+                return {'ok': True, 'run_id': rid, 'status': 'recovered_and_safe', 'revived': True, 'after': {'health': 408, 'max_health': 408}}
+
+            def town_service_fn(p, rid, **kw):
+                town_calls.append(rid)
+                db_state[0] = _db(level=18, xp=13500, dur=1.0, epoch=clock.now(), online=0, flags=0, health=408)
+                return {'ok': True, 'run_id': rid, 'status': 'completed', 'safe65': True}
+
+            sup = lc.ChainSupervisor(
+                plan, char_guid='9', run_prefix='auto_rec_second_death', max_segments=4,
+                poll_seconds=0.05, cooldown_seconds=0.0,
+                max_auto_corpse_recoveries=1,
+                state_file=Path(td) / 'state.json',
+                results_dir=results_dir,
+                launch_fn=launch_fn, postcheck_fn=postcheck_fn,
+                corpse_recover_fn=corpse_recover_fn, town_service_fn=town_service_fn,
+                db_fn=lambda _: db_state[0], ps_fn=lambda: [],
+                pid_alive_fn=lambda pid, tok=None: False, pid_token_fn=lambda pid: f'tok_{pid}',
+                signal_fn=lambda pid, sig: None, hash_fn=lambda _: {'a': '1'},
+                clock_fn=clock.now, sleep_fn=clock.sleep,
+                check_runtime_bins=False, check_locks=False,
+            )
+            res = sup.run()
+            self.assertEqual(res['state'], 'stopped_fault')
+            self.assertIn('auto_corpse_recovery_limit_reached(1/1)', res['reason'])
+            self.assertEqual(len(launched), 2)
+            self.assertEqual(len(rec_calls), 1)
+            self.assertEqual(len(town_calls), 1)
+            self.assertEqual(res['auto_corpse_recoveries'], 1)
+
+    def test_corpse_recovery_failure_or_verify_failure_halts_with_stopped_fault(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = _make_stage(td)
+            results_dir = Path(td) / 'results'
+            results_dir.mkdir()
+            clock = FakeClock(5000.0)
+            town_calls = []
+
+            def launch_fn(p, run_id, **kw):
+                rep = results_dir / f'trial_{run_id}.json'
+                rep.write_text(json.dumps({'run': run_id, 'field_start': clock.now(), 'units': []}), encoding='utf-8')
+                return {'run': run_id, 'pid': 7301}
+
+            def death_post(report_path, **kw):
+                return {
+                    'verdict': {
+                        'decision': 'stop_fault',
+                        'safe_offline': False,
+                        'faults': ['death_reported', 'db_nonzero_flags:16'],
+                        'warnings': [],
+                    },
+                    'summary': {'wall_s': 200.0, 'field_s': 150.0, 'kills': 2, 'gray_kills': 0, 'xp_net': 200, 'min_hp': 0, 'stop_reason': None},
+                    'db': _db(level=18, xp=12200, dur=0.80, epoch=clock.now() + 1, online=0, flags=16, health=1),
+                }
+
+            # Case A: corpse_recovery_run fails (hostiles converged) -> halts immediately without town service
+            sup_fail = lc.ChainSupervisor(
+                plan, char_guid='9', run_prefix='auto_rec_fail_a', max_segments=3,
+                poll_seconds=0.05, cooldown_seconds=0.0,
+                max_auto_corpse_recoveries=1,
+                state_file=Path(td) / 'state_a.json',
+                results_dir=results_dir,
+                launch_fn=launch_fn, postcheck_fn=death_post,
+                corpse_recover_fn=lambda p, rid, **kw: {'ok': False, 'run_id': rid, 'error': 'hostiles converged on the corpse'},
+                town_service_fn=lambda p, rid, **kw: (town_calls.append(rid), {'ok': True})[1],
+                db_fn=lambda _: _db(level=18, xp=12000, dur=1.0), ps_fn=lambda: [],
+                pid_alive_fn=lambda pid, tok=None: False, pid_token_fn=lambda pid: f'tok_{pid}',
+                signal_fn=lambda pid, sig: None, hash_fn=lambda _: {'a': '1'},
+                clock_fn=clock.now, sleep_fn=clock.sleep,
+                check_runtime_bins=False, check_locks=False,
+            )
+            res_a = sup_fail.run()
+            self.assertEqual(res_a['state'], 'stopped_fault')
+            self.assertIn('auto_corpse_recovery_failed', res_a['reason'])
+            self.assertEqual(res_a['auto_corpse_recoveries'], 0)
+            self.assertEqual(town_calls, [])
+
+            # Case B: corpse recovery & town service report ok, but DB durability is still 0.85 (< 1.0) -> verify fails and halts
+            db_b = [_db(level=18, xp=12000, dur=1.0)]
+
+            def ok_rec_b(p, rid, **kw):
+                db_b[0] = _db(level=18, xp=12200, dur=0.85, online=0, flags=0, health=408)
+                return {'ok': True, 'run_id': rid, 'status': 'recovered_and_safe', 'revived': True, 'after': {'health': 408, 'max_health': 408}}
+
+            def ok_town_b(p, rid, **kw):
+                # Simulates repair missed: durability stays 0.85
+                return {'ok': True, 'run_id': rid, 'status': 'completed', 'safe65': True}
+
+            sup_verify_fail = lc.ChainSupervisor(
+                plan, char_guid='9', run_prefix='auto_rec_fail_b', max_segments=3,
+                poll_seconds=0.05, cooldown_seconds=0.0,
+                max_auto_corpse_recoveries=1,
+                state_file=Path(td) / 'state_b.json',
+                results_dir=results_dir,
+                launch_fn=launch_fn, postcheck_fn=death_post,
+                corpse_recover_fn=ok_rec_b, town_service_fn=ok_town_b,
+                db_fn=lambda _: db_b[0], ps_fn=lambda: [],
+                pid_alive_fn=lambda pid, tok=None: False, pid_token_fn=lambda pid: f'tok_{pid}',
+                signal_fn=lambda pid, sig: None, hash_fn=lambda _: {'a': '1'},
+                clock_fn=clock.now, sleep_fn=clock.sleep,
+                check_runtime_bins=False, check_locks=False,
+            )
+            res_b = sup_verify_fail.run()
+            self.assertEqual(res_b['state'], 'stopped_fault')
+            self.assertIn('auto_corpse_recovery_verify_failed', res_b['reason'])
+            self.assertIn('durability_not_full', res_b['reason'])
+            self.assertEqual(res_b['auto_corpse_recoveries'], 0)
+
+    def test_max_auto_corpse_recoveries_zero_disables_recovery_immediately(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = _make_stage(td)
+            results_dir = Path(td) / 'results'
+            results_dir.mkdir()
+            rec_calls = []
+
+            def launch_fn(p, run_id, **kw):
+                rep = results_dir / f'trial_{run_id}.json'
+                rep.write_text(json.dumps({'run': run_id, 'field_start': 6000.0, 'units': []}), encoding='utf-8')
+                return {'run': run_id, 'pid': 7401}
+
+            def death_post(report_path, **kw):
+                return {
+                    'verdict': {
+                        'decision': 'stop_fault',
+                        'safe_offline': False,
+                        'faults': ['worker_error:RuntimeError: corpse recovery required', 'death_reported', 'db_nonzero_flags:16'],
+                        'warnings': [],
+                    },
+                    'summary': {'wall_s': 200.0, 'field_s': 150.0, 'kills': 2, 'gray_kills': 0, 'xp_net': 200, 'min_hp': 0, 'stop_reason': None},
+                    'db': _db(level=18, xp=12200, dur=0.80, online=0, flags=16, health=1),
+                }
+
+            sup = lc.ChainSupervisor(
+                plan, char_guid='9', run_prefix='auto_rec_zero', max_segments=3,
+                poll_seconds=0.05, cooldown_seconds=0.0,
+                max_auto_corpse_recoveries=0,
+                state_file=Path(td) / 'state.json',
+                results_dir=results_dir,
+                launch_fn=launch_fn, postcheck_fn=death_post,
+                corpse_recover_fn=lambda p, rid, **kw: (rec_calls.append(rid), {'ok': True})[1],
+                town_service_fn=lambda p, rid, **kw: {'ok': True},
+                db_fn=lambda _: _db(level=18, xp=12000, dur=1.0), ps_fn=lambda: [],
+                pid_alive_fn=lambda pid, tok=None: False, pid_token_fn=lambda pid: f'tok_{pid}',
+                signal_fn=lambda pid, sig: None, hash_fn=lambda _: {'a': '1'},
+                check_runtime_bins=False, check_locks=False,
+            )
+            res = sup.run()
+            self.assertEqual(res['state'], 'stopped_fault')
+            self.assertIn('auto_corpse_recovery_limit_reached(0/0)', res['reason'])
+            self.assertEqual(rec_calls, [])
+            self.assertEqual(res['auto_corpse_recoveries'], 0)
+
+            # Also verify non-death crashes / online faults are never classified as recoverable death faults
+            self.assertFalse(lc.is_recoverable_death_fault({
+                'verdict': {'decision': 'stop_fault', 'faults': ['worker_error:ValueError: unexpected bug']},
+                'db': _db(flags=0, health=408),
+            }))
+            self.assertFalse(lc.is_recoverable_death_fault({
+                'verdict': {'decision': 'stop_fault', 'faults': ['death_reported', 'db_still_online']},
+                'db': _db(flags=16, online=1, health=1),
+            }))
+
 
 if __name__ == '__main__':
     unittest.main()

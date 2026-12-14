@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "map": 1,
+  "source": "Valley of Trials birth -> Gornek 3143 accept 788 -> birth",
+  "escape_safe_anchors": [
+    [
+      -618.518,
+      -4251.67,
+      38.718
+    ]
+  ],
+  "steps": [
+    {
+      "kind": "travel",
+      "goal": [
+        -601.5,
+        -4188.0,
+        41.18079
+      ],
+      "corridor": "data/quest_routes/corridors/vot_birth_to_gornek.json"
+    },
+    {
+      "kind": "accept",
+      "quest": 788,
+      "npc_entry": 3143
+    },
+    {
+      "kind": "travel",
+      "goal": [
+        -618.518,
+        -4251.67,
+        38.718
+      ],
+      "corridor": "data/quest_routes/corridors/vot_gornek_to_birth.json"
+    }
+  ]
+}

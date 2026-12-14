@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "map": 1,
+  "source": "Orgnil -> GarThok 3139 accept 784 (PrevQuestID=0) -> return to Razor Hill south anchor",
+  "escape_safe_anchors": [
+    [
+      285.0,
+      -4835.0,
+      10.79351
+    ]
+  ],
+  "steps": [
+    {
+      "kind": "travel",
+      "goal": [
+        275.83682,
+        -4710.56885,
+        17.68029
+      ],
+      "corridor": "data/quest_routes/corridors/orgnil_to_garthok.json"
+    },
+    {
+      "kind": "accept",
+      "quest": 784,
+      "npc_entry": 3139
+    },
+    {
+      "kind": "travel",
+      "goal": [
+        285.0,
+        -4835.0,
+        10.79351
+      ],
+      "corridor": "data/quest_routes/corridors/garthok_to_rh.json"
+    }
+  ]
+}

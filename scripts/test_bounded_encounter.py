@@ -29,3 +29,15 @@ class BoundedEncounterTests(unittest.TestCase):
         state['event_log'].append({'guid':'b', 'fields':{'24':0}})
         self.assertEqual(directed_attacker_ids(state, '9'), {'a'})
         self.assertTrue(bounded_encounter(state, '9', 'a'))
+
+    def test_object_removal_requires_known_out_of_combat_and_no_new_attack(self):
+        state = snapshot(('a', 16), ('b', 15))
+        state['visible_objects'].pop()
+        state['event_log'].append({'kind': 4, 'guids': ['b']})
+        for status in (None, True):
+            state['self']['in_combat'] = status
+            self.assertEqual(directed_attacker_ids(state, '9'), {'a', 'b'})
+        state['self']['in_combat'] = False
+        self.assertEqual(directed_attacker_ids(state, '9'), {'a'})
+        state['event_log'].append({'kind': 'attacker_state', 'attack': {'attacker_guid': 'b', 'target_guid': '9'}})
+        self.assertEqual(directed_attacker_ids(state, '9'), {'a', 'b'})

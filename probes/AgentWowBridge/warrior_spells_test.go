@@ -25,7 +25,7 @@ func TestWarriorSpellPayload(t *testing.T) {
 		t.Fatalf("unit wire %x want %x: %v", p, wantUnit, err)
 	}
 	// Self-cast high-rank Battle Shout R3-R4 (6192/11549), Bloodrage (2687), Shield Wall (871), Orc wolf mounts
-	for _, sid := range []uint32{6673, 5242, 6192, 11549, 2687, 18499, 6190, 11554, 871, 20230, 2565, 1161, 1680, 580, 6653, 6654, 64658, 23250} {
+	for _, sid := range []uint32{6673, 5242, 6192, 11549, 2687, 18499, 6190, 11554, 871, 20230, 12328, 2565, 1161, 1680, 580, 6653, 6654, 64658, 23250} {
 		if _, err := warriorSpellPayload(sid, 0, 1); err != nil {
 			t.Fatalf("expected self spell %d valid: %v", sid, err)
 		}
@@ -44,6 +44,7 @@ func TestWarriorSpellPayload(t *testing.T) {
 	}{
 		{99999, 0, 1},   // non-allowlisted spell
 		{5242, 9, 1},    // self-cast with nonzero target
+		{12328, 9, 1},   // Sweeping Strikes is a self-cast
 		{34428, 0, 1},   // unit-targeted with zero target
 		{284, 9, 256},   // count overflow
 	} {

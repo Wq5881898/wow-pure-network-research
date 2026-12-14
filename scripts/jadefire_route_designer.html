@@ -1,0 +1,75 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>碧火巡逻路线草稿</title>
+<style>body{font:16px system-ui;max-width:960px;margin:24px auto}svg{width:100%;height:55vh;background:#eef2ed}button,input{margin:5px}#msg{color:#744}svg text{font:5px sans-serif;pointer-events:none}</style>
+<h1>巡逻路线设计器</h1><label>阶段 <select id="stage"></select></label> <span id="legend"></span>　蓝线：手工草稿。上北下南。<p>更换底图：<input id="photo" type="file" accept="image/png,image/jpeg,image/webp"> 在预览中依次点击 A、B，再填写世界 X,Y。</p><div id="cal" hidden><img id="preview" style="max-width:100%;max-height:40vh;cursor:crosshair"><p id="picked"></p>A <input id="ca" placeholder="世界 X,Y"> B <input id="cb" placeholder="世界 X,Y"><button id="apply">应用校准</button></div>
+<p><output id="pointCoords" aria-live="polite">点击地图上的标点查看坐标</output></p>
+<button id="join" disabled>选中点加入路径</button><button id="remove" disabled>从路径移除选中项</button>
+<details open><summary>路径顺序（拖动排序，也可用 ↑ ↓）</summary><ol id="routeList"></ol></details>
+<input id="file" type="file" accept=".json"><button id="undo">撤销末点</button><button id="save">导出闭环草稿</button><label><input type="checkbox" id="bg" checked>显示底图</label>　<label>缩放 <input type="range" id="zoom" min="1" max="3" value="1" step="0.1"></label>　↑ 北 <svg id="map" aria-label="刷怪点示意图"></svg><p id="order"></p><p id="msg"></p>
+<label>追加世界坐标 X,Y,Z <input id="xyz" placeholder="6475,-955,432.275"></label><button id="add">加入路线</button>
+<script>
+const $=id=>document.getElementById(id), svg=$('map'); let spots=[],route=[],source='';
+const jade={src:'/basemap.png',A:[6547.9766,-1015.0105,119,34],B:[6278.1826,-609.38135,14,97],width:222,height:134};let base=jade,plan=[],picks=[],request=0;
+function node(tag,attrs){let n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);svg.append(n);return n}
+const winterDraft='winter57-60-manual', winter={src:'/winter-map.png',A:[6908.895,-4808.52,266,197],B:[7626.088,-4296.3726,157,64],width:367,height:236};
+const winterGPS=[
+[6974.314,-4902.669,693.93713],[7028.077,-4884.6387,696.0004],[7145.465,-4885.1987,703.01715],
+[7225.446,-4918.4375,720.3652],[7232.7185,-5005.842,732.01514],[7269.0244,-4999.225,729.57275],
+[7298.5166,-4993.238,727.3148],[7326.248,-5086.9194,724.82983],[7355.2837,-5071.1646,722.0537],
+[7408.7637,-5020.2603,727.7097],[7449.1694,-5049.0366,729.343],[7486.58,-5087.6914,731.21204],
+[7515.816,-5058.6187,721.78625],[7539.4897,-5014.2563,707.0146],[7537.5186,-4988.9717,702.7],
+[7560.4546,-4986.089,697.826],[7574.3267,-4980.8438,699.77966],[7612.2915,-4953.8555,700.5988],
+[7560.8125,-4919.5527,693.26636],[7549.652,-4902.503,691.49725],[7510.081,-4905.5483,689.55],
+[7486.905,-4918.3755,689.75085],[7468.4663,-4912.0776,698.89667],[7452.15,-4876.8457,690.9501],
+[7461.002,-4858.529,688.2459],[7501.607,-4858.442,688.442],[7501.607,-4858.442,688.442],
+[7457.5405,-4849.94,685.05084],[7514.79,-4782.055,684.3122],
+[7534.936,-4645.5474,646.4282],[7526.0737,-4644.623,647.8448],[7500.73,-4594.268,619.94775],
+[7500.521,-4596.799,620.87646],[7488.1157,-4594.847,617.8473],[7414.5903,-4538.9595,597.8584],
+[7315.22,-4532.4473,590.6758],[7412.5317,-4554.088,599.06354],[7407.6807,-4544.5225,597.3107],
+[7408.7646,-4545.7847,597.5846],[7524.2847,-4475.78,603.96594],[7503.705,-4475.78,603.3563],
+[7503.705,-4475.78,603.3563],[7609.6045,-4533.972,627.26373],[7609.594,-4404.0522,612.5174],
+[7606.0425,-4415.564,610.93854],[7714.196,-4480.2075,639.2194],[7771.35,-4528.82,666.9274],
+[7774.13,-4470.721,656.9048],[7777.7407,-4454.1304,656.68854],[7778.2793,-4453.613,656.80615],
+[7778.156,-4454.123,656.8124],[7732.684,-4549.0195,664.41736],[7707.361,-4570.9053,669.3419],
+[7694.296,-4554.5234,655.83936],[7676.467,-4593.841,671.62195],[7678.7344,-4595.927,672.7378],
+[7784.95,-4645.137,705.84973],[7811.7944,-4616.485,700.1917],[7831.496,-4603.3267,700.4249],
+[7827.157,-4599.189,698.5714],[7826.6704,-4604.853,699.91],[7828.971,-4613.717,702.4937],
+[7827.888,-4599.145,698.68933],[7869.0356,-4501.2715,689.17645],[7885.656,-4466.815,695.75104],
+[7876.5107,-4452.5303,692.05286],[7924.14,-4453.44,711.23],[7924.14,-4453.44,711.23],
+[7428.2725,-4805.496,672.1702],[7392.5957,-4664.18,622.2214],[7387.7036,-4651.7095,616.43085],
+[7365.3286,-4603.488,597.80286],[7391.6363,-4566.2974,595.71643],
+[7378.712,-4654.1553,616.49646],[7395.5405,-4645.2236,614.8633],
+[7380.5825,-4649.42,614.50415],[7394.7207,-4672.6475,625.01416]];
+const winterPlan=[
+[7315.2202,-4532.4473,591.3727],[7395.5405,-4645.2236,615.2314],[7394.7207,-4672.6475,625.4923],
+[7225.446,-4918.4375,720.8409],[7269.0244,-4999.225,729.9693],[7355.2837,-5071.1646,722.5015],
+[7449.1694,-5049.0366,729.5967],[7539.4897,-5014.2563,707.4292],[7612.2915,-4953.8555,701.0235],
+[7510.081,-4905.5483,689.7618],[7457.5405,-4849.94,685.5924],[7514.79,-4782.0552,684.8104],
+[7777.7407,-4454.1304,657.0394],[7609.5942,-4404.0522,613.0616],[7609.6045,-4533.972,627.4932],
+[7500.521,-4596.799,621.4167],[7407.6807,-4544.5225,597.6285]];
+let selected=null, selectedIndex=-1, dragIndex=-1;
+function reorder(from,to){if(from<0||to<0||from>=route.length||to>=route.length||from===to)return;const [point]=route.splice(from,1);route.splice(to,0,point);selected=point;selectedIndex=to;draw()}
+function controls(){if(!spots.includes(selected)){selected=null;selectedIndex=-1}if(route[selectedIndex]!==selected)selectedIndex=route.indexOf(selected);$('pointCoords').textContent=selected?`${selected.id} 号｜${selected.nav_pos.map((v,i)=>'XYZ'[i]+': '+v).join('，')}`:'点击地图上的标点查看坐标';$('join').disabled=!selected;$('remove').disabled=selectedIndex<0;const list=$('routeList');list.replaceChildren();route.forEach((p,i)=>{const row=document.createElement('li');row.draggable=true;row.ondragstart=e=>{dragIndex=i;e.dataTransfer.setData('text/plain',String(i))};row.ondragend=()=>{dragIndex=-1};row.ondragover=e=>{if(dragIndex>=0)e.preventDefault()};row.ondrop=e=>{e.preventDefault();const from=dragIndex;dragIndex=-1;reorder(from,i)};const button=(text,fn,disabled=false)=>{const b=document.createElement('button');b.textContent=text;b.onclick=fn;b.disabled=disabled;row.append(b)};button(`${p.id} 号${i===selectedIndex?'（已选）':''}`,()=>{selected=p;selectedIndex=i;draw()});button('↑',()=>reorder(i,i-1),i===0);button('↓',()=>reorder(i,i+1),i===route.length-1);list.append(row)})}
+$('join').onclick=()=>{if(selected&&spots.includes(selected)){route.push(selected);selectedIndex=route.length-1;draw()}};
+$('remove').onclick=()=>{if(selectedIndex>=0&&route[selectedIndex]===selected){route.splice(selectedIndex,1);selectedIndex=-1;draw()}};
+function draw(){svg.replaceChildren();controls();if(!spots.length&&!base)return;let xs=spots.map(s=>-s.nav_pos[1]),ys=spots.map(s=>-s.nav_pos[0]);if(!spots.length){xs=[-base.A[1],-base.B[1]];ys=[-base.A[0],-base.B[0]];}
+// Marker centers on the first crop; the second crop is shifted (-1,+1) pixels.
+const {A,B}=base||jade;
+const sx=(B[1]-A[1])/(A[2]-B[2]),sy=(A[0]-B[0])/(B[3]-A[3]);
+const left=-A[1]-sx*A[2],top=-A[0]-sy*A[3],w=(base||jade).width*sx,h=(base||jade).height*sy;
+if($('bg').checked&&base){node('image',{href:base.src,x:left,y:top,width:w,height:h,preserveAspectRatio:'none','pointer-events':'none'});for(const [name,p] of [['A',A],['B',B]]){node('circle',{cx:-p[1],cy:-p[0],r:3,fill:'white',stroke:'black'});node('text',{x:-p[1]+5,y:-p[0],fill:'white',style:'font:bold 10px sans-serif;paint-order:stroke;stroke:#333;stroke-width:1.5'}).textContent=name;}}
+const bg=$('bg').checked&&base,z=Number($('zoom').value),xmin=Math.min(...xs,...plan.map(p=>-p[1]),bg?left:Infinity)-8,xmax=Math.max(...xs,...plan.map(p=>-p[1]),bg?left+w:-Infinity)+8,ymin=Math.min(...ys,...plan.map(p=>-p[0]),bg?top:Infinity)-8,ymax=Math.max(...ys,...plan.map(p=>-p[0]),bg?top+h:-Infinity)+8;
+const vw=(xmax-xmin)/z,vh=(ymax-ymin)/z,cx=z===1?(xmin+xmax)/2:(Math.min(...xs)+Math.max(...xs))/2,cy=z===1?(ymin+ymax)/2:(Math.min(...ys)+Math.max(...ys))/2;svg.setAttribute('viewBox',`${cx-vw/2} ${cy-vh/2} ${vw} ${vh}`);
+node('polyline',{points:[...route,...route.slice(0,1)].map(s=>`${-s.nav_pos[1]},${-s.nav_pos[0]}`).join(' '),fill:'none',stroke:'#197aba','stroke-width':1.4});
+if(plan.length){let l=node('polyline',{points:[...plan,plan[0]].map(p=>`${-p[1]},${-p[0]}`).join(' '),fill:'none',stroke:'#c56600','stroke-width':1.6,'pointer-events':'none'});svg.insertBefore(l,svg.lastElementChild.previousElementSibling)}
+spots.forEach((s,i)=>{const mob=s.mob===true;let c=node('circle',{cx:xs[i],cy:ys[i],r:mob?6:4,fill:route.includes(s)?'#d44':mob?'#8a268f':'#283',stroke:s===selected?'#f5c542':'white','stroke-width':s===selected?3:1,style:'cursor:pointer'});const title=document.createElementNS('http://www.w3.org/2000/svg','title');title.textContent=`${s.id}: ${s.nav_pos.join(', ')}`;c.append(title);c.onclick=()=>{selected=s;selectedIndex=route.indexOf(s);draw()};node('text',{x:xs[i]+5,y:ys[i]-3,style:'font:bold 9px sans-serif;paint-order:stroke;stroke:white;stroke-width:1.8'}).textContent=s.id});$('order').textContent='顺序：'+route.map(s=>s.id).join(' → ')}
+$('file').onchange=async e=>{try{let f=e.target.files[0];if(!f)return;let d=JSON.parse(await f.text());if(!Array.isArray(d.spots)||!d.spots.length||!d.spots.every(s=>Number.isInteger(s.id)&&Array.isArray(s.nav_pos)&&s.nav_pos.length===3&&s.nav_pos.every(Number.isFinite)))throw Error('缺少有效刷怪点或三维 nav_pos');request++;source=f.name;spots=d.spots;route=[];plan=(d.sweep_ids||d.tour||[]).map(id=>spots.find(s=>s.id===id)?.nav_pos).filter(Boolean);let key='file:'+f.name;if(!Array.from($('stage').options).some(o=>o.value===key))$('stage').add(new Option(f.name,key));$('stage').value=key;base=JSON.parse(localStorage.getItem('map:'+key)||'null');$('bg').checked=!!base;$('legend').textContent=d.sweep_ids?'橙线：固定扫点顺序':'橙线：文件内参考顺序';$('msg').textContent='已载入 '+spots.length+' 点';draw()}catch(err){$('msg').textContent=err.message}};
+$('add').onclick=()=>{const fields=$('xyz').value.trim().split(/[,，\s]+/),xyz=fields.map(Number);if(fields.length!==3||fields.some(f=>!f)||!xyz.every(Number.isFinite)){ $('msg').textContent='请填写三个有效的世界坐标';return }let s=spots.find(p=>xyz.every((v,i)=>v===p.nav_pos[i]));if(!s){s={id:'W'+(spots.length+1),nav_pos:xyz};spots.push(s)}if(route.at(-1)!==s)route.push(s);$('msg').textContent='已加入坐标；尚未校验地形';draw()};
+$('undo').onclick=()=>{route.pop();draw()};$('save').onclick=()=>{if(new Set(route).size<3){$('msg').textContent='闭环至少选择三个不同的点';return}let draft={schema:'patrol-draft/v1',source,loop:true,waypoints:route.map(s=>({spot_id:Number.isInteger(s.id)?s.id:null,xyz:s.nav_pos})),nav_validated:false};let url=URL.createObjectURL(new Blob([JSON.stringify(draft,null,2)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='jadefire-route-draft.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
+async function loadStage(){const name=$('stage').value,n=++request;$('cal').hidden=true;let d=await(await fetch('/plans/'+encodeURIComponent(name))).json();if(n!==request)return;spots=d.spots;route=[];source=name;const ids=d.sweep_ids?.length?d.sweep_ids:d.dynamic?d.tour:null;plan=ids?.length?ids.map(id=>spots.find(s=>s.id===id)?.nav_pos).filter(Boolean):(d.patrol||[]).filter(Array.isArray);base=JSON.parse(localStorage.getItem('map:'+name)||'null')||(name.includes('jadefire')?jade:(name.includes('winter')?winter:null));$('bg').checked=!!base;$('legend').textContent='橙线：'+(d.sweep_ids?.length?'固定扫点顺序':d.dynamic?'动态巡逻参考顺序':'配置巡逻顺序')+'（'+plan.length+' 点）';$('msg').textContent=base?'底图已载入':'该阶段还没有校准底图';draw()}
+function selectStage(){if($('stage').value!==winterDraft)return loadStage();request++;source=winterDraft;const byXYZ=new Map();winterGPS.forEach((nav_pos,i)=>{const key=nav_pos.join(','),existing=byXYZ.get(key);if(existing)existing.id+='/'+(i+1);else byXYZ.set(key,{id:String(i+1),nav_pos,mob:true})});spots=[...byXYZ.values()];route=[];plan=winterPlan;base=JSON.parse(localStorage.getItem('map:'+winterDraft)||'null')||winter;$('bg').checked=true;$('zoom').value=1;$('cal').hidden=true;$('legend').textContent='冬泉谷 57–60 · 紫点=怪点 · 橙线=Detour 闭环（'+plan.length+' 点）';$('msg').textContent=`${winterGPS.length} 条记录，${spots.length} 个怪点；已叠加 ${plan.length} 点 Detour 验证闭环（2396 yd，可直接复用 57_60_winterspring_wintergps）。`;draw()}
+$('stage').onchange=()=>Promise.resolve(selectStage()).catch(e=>$('msg').textContent=e.message);if(location.protocol.startsWith('http'))fetch('/plans/index').then(r=>r.json()).then(names=>{for(const n of names)$('stage').add(new Option(n,n));$('stage').add(new Option('冬泉谷 57–60 · 人工路线',winterDraft));$('stage').value=location.hash==='#winter57-60'?winterDraft:names.includes('55_58_winterspring_everlook')?'55_58_winterspring_everlook':names[0];return selectStage()}).catch(e=>$('msg').textContent=e.message);
+$('photo').onchange=e=>{let f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{picks=[];$('picked').textContent='先点 A，再点 B';$('preview').src=r.result;$('cal').hidden=false};r.readAsDataURL(f)};
+$('preview').onclick=e=>{const im=e.target,b=im.getBoundingClientRect();if(picks.length===2)picks=[];picks.push([(e.clientX-b.left)*im.naturalWidth/b.width,(e.clientY-b.top)*im.naturalHeight/b.height]);$('picked').textContent=picks.map((p,i)=>'AB'[i]+': '+p.map(Math.round).join(',')).join('；')};
+$('apply').onclick=()=>{const xy=id=>$(id).value.trim().split(/[,，\s]+/).map(Number),a=xy('ca'),b=xy('cb');if(picks.length!==2||[a,b].some(p=>p.length!==2||!p.every(Number.isFinite)))return $('picked').textContent='请选择两个点，并输入两组世界 X,Y';const A=[...a,...picks[0]],B=[...b,...picks[1]],kx=(B[1]-A[1])/(A[2]-B[2]),ky=(A[0]-B[0])/(B[3]-A[3]);if(![kx,ky].every(v=>Number.isFinite(v)&&v>0))return $('picked').textContent='请选横纵均有间距的点，并检查底图是否朝北';base={src:$('preview').src,A,B,width:$('preview').naturalWidth,height:$('preview').naturalHeight};$('bg').checked=true;$('cal').hidden=true;draw();try{localStorage.setItem('map:'+$('stage').value,JSON.stringify(base));$('msg').textContent='底图已校准并保存在此浏览器'}catch{$('msg').textContent='底图已校准；图片太大或浏览器不允许保存，本次页面有效'}};
+$('bg').onchange=draw;$('zoom').oninput=draw;
+</script></html>

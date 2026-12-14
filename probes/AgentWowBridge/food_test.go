@@ -2,6 +2,7 @@ package main
 
 import (
     "bytes"
+    "encoding/binary"
     "testing"
     api "wow-research/bridge/api"
 )
@@ -15,6 +16,12 @@ func TestFoodWire(t *testing.T) {
         r.Entry=entry; r.Bag=19; r.Slot=0
         if _,err:=foodPayload(r); err!=nil { t.Fatal(err) }
     }
+}
+
+func TestReviewedPotionUsesItemTemplateSpell(t *testing.T) {
+    r := &api.FoodRequest{Entry:13446, Bag:19, Slot:12, ItemGuid:1, CastCount:7}
+    got, err := foodPayload(r)
+    if err != nil || binary.LittleEndian.Uint32(got[3:7]) != 17534 { t.Fatalf("wire %x err %v",got,err) }
 }
 
 func TestFoodRejectsInjectionAndInvalidPositions(t *testing.T) {

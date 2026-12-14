@@ -7,6 +7,7 @@ import json
 import math
 import struct
 import zlib
+from agent_wow_attackers import AttackerIndex
 from pathlib import Path
 
 MAX_BYTES = 8 << 20
@@ -321,6 +322,8 @@ def summarize(obj):
         out["max_mana"] = out["max_powers"][0]
         out["bytes1"] = f.get("74", 0)
         out["stand_state"] = out["bytes1"] & 0xFF
+        out["mount_display_id"] = f.get("69", 0)
+        out["mounted"] = bool(out["mount_display_id"])
         out["unit_flags"] = f.get("59", 0)
         out["unit_flags_transmitted"] = "59" in f
         out["in_combat"] = bool(f["59"] & 0x80000) if "59" in f else None
@@ -329,6 +332,7 @@ def summarize(obj):
         out["lootable"] = bool(f.get("79", 0) & 0x1)
     if obj.get('type_id')==4:
         out['player_flags']=f.get('150',0)
+        out['ammo_id']=f.get(str(0x94 + 0x41a))  # AzerothCore PLAYER_AMMO_ID (private).
         out['ghost']=bool(f.get('150',0)&0x10)
         # UNIT_END=0x94; 25 slots, five uint32 fields per slot.
         out['quest_log']=[{'slot':i,'quest':f.get(str(0x9e+5*i),0),'state':f.get(str(0x9f+5*i),0),'counters':[f.get(str(0xa0+5*i),0),f.get(str(0xa1+5*i),0)]} for i in range(25) if f.get(str(0x9e+5*i),0)]
@@ -434,6 +438,10 @@ def replay(trace, _resume=None):
                                'semantics':'captured only; damage fields not decoded'});decoded=[]
             elif op in (0x378,0x269,0xc7):
                 events.append({'sequence':seq,'kind':'recovery','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op in (0x1a9,0x1ab,0x1af):
+                events.append({'sequence':seq,'kind':'taxi','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op == 0x0e2:
+                events.append({'sequence':seq,'kind':'force_run_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             else: raise DecodeError(f"unexpected capture opcode {op:#x}")
             # Decode the entire packet before mutating state.
             for e in decoded:
@@ -480,6 +488,7 @@ class IncrementalWorld:
         self.self_guid=self_guid
         self._state=[{},[],[],0,None,{},[]]
         self.packet_count=0
+        self._attackers=AttackerIndex(session_id,self_guid)
         # Bound a single decode operation, not the lifetime of a live session.
         # The receiver supplies contiguous suffixes; a cumulative cap made
         # every recovery drain permanently fail after thirty minutes online.
@@ -490,7 +499,8 @@ class IncrementalWorld:
             raise DecodeError('incremental cursor mismatch')
         if len(packets)>self.max_packets:raise DecodeError('incremental packet batch budget exceeded')
         self.packet_count+=len(packets)
-        return replay({'session_id':self.session_id,'self_guid':self.self_guid,'capture_complete':True,'packets':packets},self._state)
+        state=replay({'session_id':self.session_id,'self_guid':self.self_guid,'capture_complete':True,'packets':packets},self._state)
+        return self._attackers.publish(state)
 
 
 if __name__ == "__main__":

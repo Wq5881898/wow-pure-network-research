@@ -10,23 +10,24 @@ import (
     api "wow-research/bridge/api"
 )
 
-// Local item_template + Spell.dbc reviewed ordinary health food only.
+// Local item_template + Spell.dbc reviewed consumables and mount items.
 // No caller-selected opcode, spell, glyph, cast flags, target or payload.
+var reviewedUseItemSpells = map[uint32]uint32{
+    117: 433, 2681: 433, 4540: 433,
+    2287: 434, 4541: 434, 4592: 434, 3770: 435, 4542: 435,
+    8948: 1131, 8952: 1131, // Dried King Bolete and Roasted Quail
+    13446: 17534, // Major Healing Potion
+    1132: 55884, 5665: 55884, 5668: 55884, 46099: 55884,
+    18796: 55884, 18797: 55884, 18798: 55884,
+}
+
 func foodPayload(r *api.FoodRequest) ([]byte, error) {
     if r == nil { return nil, status.Error(codes.InvalidArgument, "food request required") }
-    spells := map[uint32]uint32{
-        // Ordinary reviewed health foods
-        117: 433, 2681: 433, 4540: 433,
-        2287: 434, 4541: 434, 4592: 434, 3770: 435, 4542: 435,
-        // Reviewed Orc Wolf mount items (item_template spellid_1 = 55884 Learning)
-        1132: 55884, 5665: 55884, 5668: 55884, 46099: 55884,
-        18796: 55884, 18797: 55884, 18798: 55884,
-    }
-    spell, ok := spells[r.Entry]
+    spell, ok := reviewedUseItemSpells[r.Entry]
     position := (r.Bag == 255 && r.Slot >= 23 && r.Slot < 39) ||
         (r.Bag >= 19 && r.Bag <= 22 && r.Slot < 36)
     if !ok || !position || r.ItemGuid == 0 || r.CastCount > 255 {
-        return nil, status.Error(codes.InvalidArgument, "reviewed food, carried position, GUID and byte cast count required")
+        return nil, status.Error(codes.InvalidArgument, "reviewed item, carried position, GUID and byte cast count required")
     }
     // SpellHandler.cpp HandleUseItemOpcode; SpellCastTargets::Read.
     data := []byte{byte(r.Bag), byte(r.Slot), byte(r.CastCount)}

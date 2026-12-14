@@ -76,12 +76,58 @@ VERIFIED_FRIENDLY_PAIRS = frozenset({
     (16094, 29),
     (16096, 85),
     (32823, 35),
+    # Tanaris · Gadgetzan (Steamwheedle Cartel / Horde flight master / Spirit Healer, verified acore_world)
+    (5411, 474),
+    (8129, 474),
+    (7733, 474),
+    (7824, 29),
+    (9460, 475),
+    (21448, 475),
+    (8661, 474),
+    (7564, 474),
+    (7804, 474),
+    (7799, 474),
+    (8124, 474),
+    (8125, 474),
+    (8126, 474),
+    (8128, 474),
+    (8131, 474),
+    (4708, 474),
+    (5594, 474),
+    (6568, 474),
+    (7407, 475),
+    (7408, 475),
+    (7583, 474),
+    (7724, 475),
+    (7763, 35),
+    (7771, 474),
+    (7876, 475),
+    (8736, 474),
+    (9985, 474),
+    (11756, 474),
+    (11758, 35),
+    (14567, 1475),
+    (14743, 474),
+    (16014, 474),
+    (16417, 35),
+    (19859, 35),
+    (19860, 35),
+    (19861, 474),
+    (20102, 35),
+    (20278, 35),
+    (28126, 35),
+    (6491, 35),
+    # Dustwallow Marsh · Brackenwall Village & Azshara · Valormok Horde friendlies (verified acore_world)
+    (4884, 29),
+    (4879, 29),
+    (10361, 29),
+    (3621, 29),
 })
 
 REVIEWED_NEUTRAL_BEASTS = frozenset({3248, 3426, 3463, 3466, 3818})
 
 
-def evaluate(state, target, here, now, rows, attackers, caught_up, *, max_defend_level_delta=2):
+def evaluate(state, target, here, now, rows, attackers, caught_up, *, max_defend_level_delta=2, hostile_entries=None):
     records = []
     self_level = state['self']['level']
     for o in state['visible_objects']:
@@ -106,6 +152,8 @@ def evaluate(state, target, here, now, rows, attackers, caught_up, *, max_defend
             reason = 'authoritative type8 faction31 nonattacking critter'
         elif (entry, faction) in VERIFIED_FRIENDLY_PAIRS:
             reason = 'verified critter/friendly'
+        elif q.get('type') == 10:
+            reason = 'non-combat trigger/unspecified unit'
         elif entry in REVIEWED_NEUTRAL_BEASTS and faction == 189 and q.get('rank') == 0 and o.get('rank', 0) == 0 and o.get('faction', 189) == 189:
             future, future_source = estimated_position(o, now + 2000)
             block = (
@@ -196,33 +244,45 @@ def evaluate(state, target, here, now, rows, attackers, caught_up, *, max_defend
                 'faction44_helper_qualified': helper,
             }
         else:
-            o_lv = o.get('level')
-            fightable_ordinary = (
-                isinstance(o_lv, (int, float))
-                and 1 <= o_lv <= self_level + int(max_defend_level_delta)
-                and q.get('rank', 0) == 0 and o.get('rank', 0) == 0
-            )
-            aggro = max(5, min(45, (18 if fightable_ordinary else 20) + (o_lv if isinstance(o_lv, (int, float)) else 99) - self_level))
-            active = entry in (3415, 3243) and faction == 16
-            future = estimated_position(o, now + 2000)[0] if motion else pos
-            future_pg = math.dist(future[:3], here)
-            future_tg = math.dist(future[:3], target['position'])
-            if active:
-                block = min(pg, future_pg) < aggro + 3 or min(tg, future_tg) < 13
-                reason = 'near active aggro or10yd assistance with delay margin'
-            elif fightable_ordinary:
-                t_faction = rows.get(target.get('entry'), {}).get('faction')
-                same_faction = faction is not None and faction == t_faction
-                block = min(pg, future_pg) < aggro + 3 or (same_faction and min(tg, future_tg) < 13)
-                reason = 'unreviewed fightable ordinary mob; detection18+leveldelta/motion2s'
-                extra = {
-                    'actual_aggro': aggro,
-                    'future_player_gap': min(pg, future_pg),
-                    'future_target_gap': min(tg, future_tg),
-                    'same_faction_helper': same_faction,
-                }
-            elif min(pg, tg) < 30:
-                block, reason = True, 'near unreviewed qualification'
+            if hostile_entries is not None and entry is not None and entry in rows and entry not in hostile_entries:
+                if q.get('type') != 1:
+                    block, reason = False, 'non-hostile non-beast npc'
+                else:
+                    future, future_source = estimated_position(o, now + 2000)
+                    block = (
+                        source.startswith('unsupported')
+                        or future_source.startswith('unsupported')
+                        or min(tg, pg, math.dist(future[:3], here), math.dist(future[:3], target['position'])) < 8
+                    )
+                    reason = 'neutral wildlife; current and predicted adjacency'
+            else:
+                o_lv = o.get('level')
+                fightable_ordinary = (
+                    isinstance(o_lv, (int, float))
+                    and 1 <= o_lv <= self_level + int(max_defend_level_delta)
+                    and q.get('rank', 0) == 0 and o.get('rank', 0) == 0
+                )
+                aggro = max(5, min(45, (18 if fightable_ordinary else 20) + (o_lv if isinstance(o_lv, (int, float)) else 99) - self_level))
+                active = entry in (3415, 3243) and faction == 16
+                future = estimated_position(o, now + 2000)[0] if motion else pos
+                future_pg = math.dist(future[:3], here)
+                future_tg = math.dist(future[:3], target['position'])
+                if active:
+                    block = min(pg, future_pg) < aggro + 3 or min(tg, future_tg) < 13
+                    reason = 'near active aggro or10yd assistance with delay margin'
+                elif fightable_ordinary:
+                    t_faction = rows.get(target.get('entry'), {}).get('faction')
+                    same_faction = faction is not None and faction == t_faction
+                    block = min(pg, future_pg) < aggro + 3 or (same_faction and min(tg, future_tg) < 13)
+                    reason = 'unreviewed fightable ordinary mob; detection18+leveldelta/motion2s'
+                    extra = {
+                        'actual_aggro': aggro,
+                        'future_player_gap': min(pg, future_pg),
+                        'future_target_gap': min(tg, future_tg),
+                        'same_faction_helper': same_faction,
+                    }
+                elif min(pg, tg) < 30:
+                    block, reason = True, 'near unreviewed qualification'
         row = {
             'neighbor': o['guid'],
             'entry': entry,

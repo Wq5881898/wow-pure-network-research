@@ -15,7 +15,11 @@ def settle(rpc,drain,position,now_ms,budget=100,advisory=False,config=None,
     state=drain()
     while state['self']['in_combat'] is True and not state['self']['ghost'] and state['self']['health']>0 and time.monotonic()<deadline:
         # Prefer the creature explicitly targeting this player, not an old GUID.
-        enemies=[o for o in state['visible_objects'] if o.get('type_id')==3 and o.get('health',0)>0 and (o.get('movement',{}).get('victim_guid')=='9' or o.get('server_motion',{}).get('facing_guid')=='9')]
+        own_guid=state['self'].get('guid')
+        enemies=[] if own_guid is None else [
+            o for o in state['visible_objects'] if o.get('type_id')==3 and o.get('health',0)>0
+            and str(own_guid) in (str((o.get('movement') or {}).get('victim_guid')),
+                                  str((o.get('server_motion') or {}).get('facing_guid')))]
         if not enemies:
             time.sleep(.3);state=drain();continue
         enemy=min(enemies,key=lambda o:math.dist(position[:3],estimated_position(o,now_ms())[0]))

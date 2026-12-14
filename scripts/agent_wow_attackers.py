@@ -2,8 +2,15 @@
 
 
 def directed_attacker_ids(state, player_guid):
+    cached = indexed_attackers(state, player_guid)
+    if cached is not None:
+        active, removed = cached
+        return set(active - removed if (state.get('self') or {}).get('in_combat') is False else active)
     active = set()
+    removed = set()
     for event in state.get('event_log', []):
+        if event.get('kind') == 4:
+            removed.update(active.intersection(event.get('guids') or ()))
         if event.get('fields', {}).get('24') == 0:
             active.discard(event.get('guid'))
         attack = event.get('attack') or {}
@@ -15,9 +22,61 @@ def directed_attacker_ids(state, player_guid):
         elif (event.get('kind') in ('attack_start', 'attacker_state')
               and attack.get('target_guid') == player_guid):
             active.add(attacker)
+            removed.discard(attacker)
         elif event.get('kind') == 'attack_start':
             active.discard(attacker)
+    # Loss of visibility alone does not prove disengagement. Retire the old
+    # attack only once the player is explicitly out of combat as well.
+    if (state.get('self') or {}).get('in_combat') is False:
+        active.difference_update(removed)
     return active
+
+
+class IndexedView(dict):
+    """Decoder-owned append-only history. Metadata is not part of the wire/report schema."""
+
+
+def indexed_attackers(state, player_guid):
+    stamp = getattr(state, '_attacker_stamp', None)
+    if stamp is not None:
+        session, cursor, guid, log_id, length, active, removed = stamp
+        log = state.get('event_log')
+        if (state.get('session_id') == session and state.get('packets') == cursor and guid == player_guid
+                and id(log) == log_id and len(log) == length and not state.get('errors')):
+            return active, removed
+    return None
+
+
+class AttackerIndex:
+    def __init__(self, session, player):
+        self.session, self.player = session, player
+        self.active, self.removed = set(), set()
+        self.offset = 0
+
+    def publish(self, state):
+        assert state['session_id'] == self.session
+        log = state['event_log']
+        for event in log[self.offset:]:
+            kind = event.get('kind')
+            if kind == 4:
+                self.removed.update(self.active.intersection(event.get('guids') or ()))
+            if event.get('fields', {}).get('24') == 0:
+                self.active.discard(event.get('guid'))
+            attack = event.get('attack') or {}
+            who = attack.get('attacker_guid')
+            if not who or who == self.player:
+                continue
+            if kind == 'attack_stop' or (kind == 'attack_start' and attack.get('target_guid') != self.player):
+                self.active.discard(who)
+            elif kind in ('attack_start', 'attacker_state') and attack.get('target_guid') == self.player:
+                self.active.add(who)
+                self.removed.discard(who)
+        self.removed.intersection_update(self.active)
+        self.offset = len(log)
+        view = IndexedView(state)
+        view._attacker_stamp = (self.session, state['packets'], self.player, id(log), len(log),
+                                frozenset(self.active), frozenset(self.removed))
+        return view
 
 
 def active_attackers(state, player_guid):
@@ -27,15 +86,15 @@ def active_attackers(state, player_guid):
             and o.get('health', 0) > 0]
 
 
-def bounded_encounter(state, player_guid, target_guid, *, max_level_delta=2, max_attackers=2):
-    """Accept up to `max_attackers` ordinary fightable creatures (level <= self+max_level_delta, rank 0)."""
+def bounded_encounter(state, player_guid, target_guid, *, max_level_delta=2, max_attackers=2, multi_max_level_delta=None):
+    """Accept up to `max_attackers` ordinary fightable creatures (level <= self+delta, rank 0)."""
     ids = directed_attacker_ids(state, player_guid) | ({target_guid} if target_guid else set())
     if len(ids) <= 1:
         return True
     limit = max(1, int(max_attackers))
     if len(ids) > limit:
         return False
-    delta = int(max_level_delta)
+    delta = int(max_level_delta) if multi_max_level_delta is None else int(multi_max_level_delta)
     level = (state.get('self') or {}).get('level', 0)
     units = {o['guid']: o for o in state.get('visible_objects', [])}
     return all(

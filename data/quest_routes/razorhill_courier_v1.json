@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "map": 1,
+  "source": {
+    "document": "docs/195_上游复现优先与十至二十级路线准备_2026-11-12.md",
+    "quest_audit": "results/pure_network/docs195_quest_readonly_audit_20261112.json",
+    "route_validation": "Offline current production plan_leg and prepare_return; no game login. First leg uses archived ec actual corridor plus checked east connector; complete assembled path passed prepare_return in <=19.8-yard chunks. Runtime must revalidate and observe threats.",
+    "start": [-581.734, -4109.51, 43.6735],
+    "distance_yards": 3118.820241053402,
+    "boundary": "Courier only: accept1498 then stop; no1498 combat and no travel to Crossroads. 840/842 have zero direct money reward."
+  },
+  "steps": [
+    {
+      "kind": "travel",
+      "goal": [-400, -4700, 41.05847],
+      "corridor": "results/pure_network/courier_v1_huklah_east_road_20261112.json"
+    },
+    {
+      "kind": "travel",
+      "goal": [271.805, -4650.83, 11.7894],
+      "corridor": "results/pure_network/courier_v1_east_road_takrin_20261112.json"
+    },
+    {"kind": "accept", "quest": 840, "npc_entry": 3336, "goal": [271.805, -4650.83, 11.7894], "expected_item": 4992},
+    {
+      "kind": "travel",
+      "goal": [311.352, -4827.79, 9.66294],
+      "corridor": "results/pure_network/courier_v1_takrin_tarshaw_20261112.json"
+    },
+    {"kind": "accept", "quest": 1505, "npc_entry": 3169, "goal": [311.352, -4827.79, 9.66294]},
+    {
+      "kind": "travel",
+      "goal": [303.432, -3686.16, 27.1502],
+      "corridor": "results/pure_network/courier_v1_tarshaw_kargal_20261112.json"
+    },
+    {"kind": "turn_in", "quest": 840, "npc_entry": 3337, "goal": [303.432, -3686.16, 27.1502]},
+    {"kind": "accept", "quest": 842, "npc_entry": 3337, "goal": [303.432, -3686.16, 27.1502], "expected_item": 4995},
+    {
+      "kind": "travel",
+      "goal": [185.746, -3597.21, 27.3383],
+      "corridor": "results/pure_network/courier_v1_kargal_uzzek_20261112.json"
+    },
+    {"kind": "turn_in", "quest": 1505, "npc_entry": 5810, "goal": [185.746, -3597.21, 27.3383]},
+    {"kind": "accept", "quest": 1498, "npc_entry": 5810, "goal": [185.746, -3597.21, 27.3383]}
+  ]
+}

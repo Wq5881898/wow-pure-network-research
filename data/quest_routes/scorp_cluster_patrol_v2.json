@@ -1,0 +1,57 @@
+{
+ "version": 2,
+ "map": 1,
+ "entry": 3100,
+ "note": "Real spawn-cluster patrol for level 13: every leg was validated offline with nav + surface densify + bridge limits + reverse gate (l13_patrol_*_20261113.json). The cycle starts at A because the outbound corridor ends there.",
+ "legs": [
+  {
+   "destination": [371.599, -3984.99, 32.4619],
+   "corridor": "results/pure_network/l13_patrol_A_B_20261113.json",
+   "label": "A_to_B"
+  },
+  {
+   "destination": [322.829, -4036.32, 33.4008],
+   "corridor": "results/pure_network/l13_patrol_B_C_20261113.json",
+   "label": "B_to_C"
+  },
+  {
+   "destination": [323.819, -3985.72, 35.9289],
+   "corridor": "results/pure_network/l13_patrol_C_E_20261113.json",
+   "label": "C_to_E"
+  },
+  {
+   "destination": [311.612, -3954.06, 34.3623],
+   "corridor": "results/pure_network/l13_patrol_E_F_20261113.json",
+   "label": "E_to_F"
+  },
+  {
+   "destination": [350.821, -3925.56, 32.0908],
+   "corridor": "results/pure_network/l13_patrol_F_D_20261113.json",
+   "label": "F_to_D"
+  },
+  {
+   "destination": [356.249, -3882.48, 32.9627],
+   "corridor": "results/pure_network/l13_patrol_D_A_20261113.json",
+   "label": "D_to_A"
+  }
+ ],
+ "hunt_goal": [356.249, -3882.48, 32.9627],
+ "hunt_area_radius": 220,
+ "targets": {
+  "3100": [8, 9],
+  "3126": [7, 8]
+ },
+ "spawn_points": {
+  "A": [356.249, -3882.48, 32.9627],
+  "B": [371.599, -3984.99, 32.4619],
+  "C": [322.829, -4036.32, 33.4008],
+  "D": [350.821, -3925.56, 32.0908],
+  "E": [323.819, -3985.72, 35.9289],
+  "F": [311.612, -3954.06, 34.3623]
+ },
+ "source": {
+  "corridors": "results/pure_network/l13_patrol_{A_B,B_C,C_E,E_F,F_D,D_A}_20261113.json",
+  "validation": "one nav query per direction, surface densify, bridge limits, reverse reach; runtime re-checks combat state",
+  "boundary": "Offline geometry is not proof of a live safe path; the runner keeps its own recovery and stops on unknown state."
+ }
+}

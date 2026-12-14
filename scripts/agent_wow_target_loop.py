@@ -88,7 +88,7 @@ def short_step_toward(here, dest, maximum_step=12.0, inside=None):
 
 def choose_from_scan(view, player_level, player_guid='9', neighbor_xy=(),
                      crowd_radius=CROWD_RADIUS, max_crowd=MAX_CROWD, active_objectives=None,
-                     efficiency_first=False):
+                     efficiency_first=False, prefer_near_level=False):
     """Pick one scan row `(distance, unit, pos, source)`.
 
     Self-attackers win first, nearest GUID as tiebreak. Ordinary rows use the
@@ -108,8 +108,13 @@ def choose_from_scan(view, player_level, player_guid='9', neighbor_xy=(),
             continue
         others = [xy for xy in extras if distance2d(pos[:2], xy) > 0.05]
         crowd = crowd_count(pos[:2], others, crowd_radius)
-        ranking = (float(distance) + min(crowd, max_crowd) * CROWD_WEIGHT if efficiency_first else
-                   score(distance, crowd, unit.get('level', 0), player_level, max_crowd))
+        if efficiency_first:
+            ranking = float(distance) + min(crowd, max_crowd) * CROWD_WEIGHT
+            if prefer_near_level and player_level is not None:
+                level_gap = max(0, int(player_level) - int(unit.get('level', 0)))
+                ranking += level_gap * 8.0
+        else:
+            ranking = score(distance, crowd, unit.get('level', 0), player_level, max_crowd)
         key = (0 if efficiency_first else -(active_objectives or {}).get(unit.get('entry'), 0),
                ranking,
                str(unit['guid']))

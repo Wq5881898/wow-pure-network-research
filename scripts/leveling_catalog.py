@@ -34,7 +34,13 @@ def main():
         stage = {**stage, 'evidence': [
             {'path': path, 'available_locally': (ROOT / path).is_file()}
             for path in stage['evidence']]}
-    print(json.dumps({'profile': data['profile'], 'level': args.level, 'stage': stage}, ensure_ascii=False, indent=2))
+    result = {'profile': data['profile'], 'level': args.level, 'stage': stage}
+    if args.level <= 18 and data.get('bootstrap_manifest'):
+        path = data['bootstrap_manifest']
+        bootstrap = json.loads((ROOT / path).read_text(encoding='utf-8'))
+        result['bootstrap'] = {'manifest': path, 'planner': 'scripts/leveling_bootstrap.py',
+                               'band': next(b for b in bootstrap['bands'] if b['from'] <= args.level < b['to'])}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

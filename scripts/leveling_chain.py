@@ -57,6 +57,10 @@ def chain_state_path(char_guid):
     return CACHE / f'leveling_chain_guid{char_guid}_state.json'
 
 
+def chain_stop_after_segment_path(char_guid):
+    return CACHE / f'leveling_chain_guid{char_guid}.stop_after_segment'
+
+
 def pid_start_token(pid):
     """Return kernel process start-time token from /proc/<pid>/stat, or None if not alive."""
     if pid is None:
@@ -172,6 +176,11 @@ def preflight_stage(
     if '.cache/' in raw_text or '.cache\\' in raw_text:
         blockers.append('stage_contains_cache_reference')
     spec = json.loads(raw_text)
+    from agent_wow_jadefire_profiles import load_profiles
+    try:
+        load_profiles(spec)
+    except ValueError as exc:
+        blockers.append(f'invalid_jadefire_three_response:{exc}')
 
     guid = str(char_guid or spec.get('char_guid') or '9')
     eff_stage_id = stage_id or spec.get('stage_id')
@@ -235,6 +244,10 @@ def preflight_stage(
         blockers.append(f"active_game_processes:{[p['pid'] for p in procs]}")
 
     db = db_fn(guid)
+    from agent_wow_stage_identity import stage_identity_blockers
+    blockers.extend(stage_identity_blockers(spec, db))
+    if str(db.get('char_guid')) != guid:
+        blockers.append(f"db_character_guid_mismatch:{db.get('char_guid')}!={guid}")
     min_hp = int(spec.get('min_start_health', 1))
     min_dur = float(min_durability if min_durability is not None else spec.get('min_durability_ratio', 0.30))
     if db.get('online'):
@@ -286,6 +299,9 @@ def default_launch_segment(
     no_bounds_expansion=False,
     expand_all_bounds=False,
     bounds_expansion_dry_seconds=None,
+    bag_full_policy=None,
+    food_target_count=None,
+    food_min_trigger_count=None,
 ):
     """Invoke the fixed reusable entry scripts/leveling_rectangle.py start."""
     cmd = [
@@ -311,10 +327,333 @@ def default_launch_segment(
         cmd.append('--expand-all-bounds')
     if bounds_expansion_dry_seconds is not None:
         cmd.extend(['--bounds-expansion-dry-seconds', str(float(bounds_expansion_dry_seconds))])
+    if bag_full_policy is not None:
+        cmd.extend(['--bag-full-policy', str(bag_full_policy)])
+    if food_target_count is not None:
+        cmd.extend(['--food-target-count', str(int(food_target_count))])
+    if food_min_trigger_count is not None:
+        cmd.extend(['--food-min-trigger-count', str(int(food_min_trigger_count))])
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=45)
     if proc.returncode != 0:
         raise RuntimeError(f'launch failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}')
     return json.loads(proc.stdout)
+
+
+_HARD_NON_DEATH_FAULT_PREFIXES = (
+    'db_still_online',
+    'lingering_game_processes:',
+    'logout_unconfirmed:',
+    'run_id_mismatch:',
+    'char_guid_mismatch:',
+    'exceeded_stop_level:',
+    'below_start_level:',
+    'packet_decode_errors:',
+    'post_stop_level_attack_start:',
+    'db_stale:',
+)
+_DEATH_WORKER_KEYWORDS = ('corpse', 'ghost', 'dead', 'died', 'health')
+
+
+def is_recoverable_death_fault(post):
+    """Return True iff postcheck failed due to a normal death/ghost state safe for Detour corpse recovery."""
+    verdict = (post or {}).get('verdict') or {}
+    if verdict.get('decision') != 'stop_fault':
+        return False
+    faults = [str(f) for f in (verdict.get('faults') or [])]
+    db = (post or {}).get('db') or {}
+
+    if db.get('online'):
+        return False
+    db_flags = int(db.get('flags') or 0)
+    if db_flags & ~(0x10 | 0x20):
+        return False
+
+    death_close = 'logout_unconfirmed:closed_after=death_or_ghost,transport_closed=True'
+    # Death closes the transport without a normal logout. Only accept that
+    # exact terminal state with independent ghost and packet evidence.
+    verified_death_close = (
+        db.get('online') == 0 and bool(db_flags & 0x10)
+        and post.get('active_processes') == []
+        and any(f.startswith(('packet_player_zero_hp:', 'packet_player_ghost:')) for f in faults)
+    )
+    for fault in faults:
+        if fault == death_close and verified_death_close:
+            continue
+        if fault.startswith(_HARD_NON_DEATH_FAULT_PREFIXES):
+            return False
+        if fault.startswith('worker_error:'):
+            low = fault.lower()
+            if not any(kw in low for kw in _DEATH_WORKER_KEYWORDS):
+                return False
+
+    has_death_signal = bool(db_flags & 0x10)
+    for fault in faults:
+        low = fault.lower()
+        if (
+            'corpse recovery required' in low
+            or fault in ('death_reported', 'min_hp_zero_in_report')
+            or fault.startswith(('packet_player_zero_hp:', 'packet_player_ghost:'))
+        ):
+            has_death_signal = True
+        elif fault.startswith('db_nonzero_flags:'):
+            try:
+                val = int(fault.split(':', 1)[1].strip())
+                if val & ~(0x10 | 0x20):
+                    return False
+                if val & 0x10:
+                    has_death_signal = True
+            except ValueError:
+                return False
+    return has_death_signal
+
+
+def query_live_corpse(char_guid='9', *, timeout=15):
+    """Read-only MySQL query for the character's active corpse position."""
+    guid_text = str(char_guid).strip()
+    if not guid_text.isdigit():
+        raise ValueError(f'char_guid must be a positive integer, got {char_guid!r}')
+    guid_int = int(guid_text)
+    if os.name == 'nt':
+        from leveling_run import MYSQL, database_settings
+        host, port, user, password, char_db = database_settings()
+        sql = f"SELECT posX,posY,posZ,mapId FROM `{char_db}`.corpse WHERE guid={guid_int} LIMIT 1;"
+        proc = subprocess.run(
+            [MYSQL, '-h', host, '-P', port, '-u', user, '-N', '-B', '-e', sql],
+            cwd=str(ROOT),
+            env=dict(os.environ, MYSQL_PWD=password),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode:
+            raise RuntimeError(f'read-only corpse query failed (rc={proc.returncode})')
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if not lines:
+            return None
+        parts = lines[0].split('\t')
+        return {'position': [float(parts[0]), float(parts[1]), float(parts[2])], 'map': int(parts[3])}
+
+    win_py = os.environ.get('AGENT_WOW_WIN_PYTHON', '/mnt/c/APP/Python/python.exe')
+    q_code = (
+        "import json,sys; sys.path.insert(0,'scripts');"
+        "from leveling_chain import query_live_corpse;"
+        f"print(json.dumps(query_live_corpse({guid_int!r})))"
+    )
+    out = subprocess.check_output([win_py, '-B', '-c', q_code], cwd=str(ROOT), text=True, timeout=timeout)
+    return json.loads(out)
+
+
+def _query_detour_surface_path(start, end, map_id=1, *, timeout=25.0):
+    """Query a Detour surface path via region_nav_resident (fallback region_nav_review_candidate)."""
+    if math.dist(start[:3], end[:3]) <= 0.1:
+        return [[float(start[0]), float(start[1]), float(start[2])], [float(end[0]), float(end[1]), float(end[2])]]
+    mmaps = Path(os.environ.get('AGENT_WOW_MMAPS', DEFAULT_MMAPS))
+    res_nav = Path(os.environ.get('AGENT_WOW_RESIDENT_NAV', str(CACHE / 'region_nav_resident')))
+    fb_nav = Path(os.environ.get('AGENT_WOW_NAV', str(CACHE / 'region_nav_review_candidate')))
+    if res_nav.is_file():
+        cmd = [str(res_nav), '--server', str(mmaps), str(int(map_id))]
+        stdin_text = f"{start[0]} {start[1]} {start[2]} {end[0]} {end[1]} {end[2]}\nQUIT\n"
+        proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(f'detour nav failed (rc={proc.returncode}): {proc.stderr.strip()}')
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise RuntimeError('detour nav returned empty output')
+        data = json.loads(lines[0])
+    elif fb_nav.is_file():
+        cmd = [str(fb_nav), str(mmaps), str(int(map_id)), *map(str, start[:3]), *map(str, end[:3])]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(f'detour fallback nav failed (rc={proc.returncode}): {proc.stderr.strip()}')
+        data = json.loads(proc.stdout)
+    else:
+        raise RuntimeError('no Detour nav binary available for auto corpse recovery')
+
+    if data.get('status') != 'PASS':
+        raise RuntimeError(f"detour nav path rejected: {data.get('error') or data.get('status')}")
+    pts = data.get('surface_samples') or data.get('waypoints') or []
+    if len(pts) < 2:
+        raise RuntimeError('detour nav returned fewer than 2 points')
+    return [[float(p[0]), float(p[1]), float(p[2])] for p in pts]
+
+
+def _pick_corpse_reclaim_point(corpse_pos, retreat_path, spec):
+    """Choose a Detour point on retreat_path within reclaim range (<=32yd) maximizing static hostile clearance."""
+    anchor = retreat_path[-1][:3]
+    if math.dist(corpse_pos[:3], anchor) <= 1.0:
+        return [float(anchor[0]), float(anchor[1]), float(anchor[2])]
+
+    hostile_pts = []
+    wr_ref = (spec or {}).get('world_rows_file')
+    if wr_ref:
+        wr_path = Path(wr_ref) if Path(wr_ref).is_absolute() else (ROOT / wr_ref)
+        if wr_path.is_file():
+            try:
+                from agent_wow_surface_plan import hostile_entries_from_rows, load_world_rows
+                rows = load_world_rows(str(wr_path))
+                hostile_ids = hostile_entries_from_rows(rows)
+                for row in rows:
+                    if row.get('entry') in hostile_ids and row.get('position'):
+                        pos = row['position']
+                        if math.hypot(pos[0] - corpse_pos[0], pos[1] - corpse_pos[1]) <= 90.0:
+                            hostile_pts.append((float(pos[0]), float(pos[1])))
+            except Exception:
+                hostile_pts = []
+
+    candidates = [p[:3] for p in retreat_path if math.dist(p[:3], corpse_pos[:3]) <= 32.0]
+    if not candidates:
+        return [float(corpse_pos[0]), float(corpse_pos[1]), float(corpse_pos[2])]
+
+    def _score(pt):
+        if hostile_pts:
+            min_h = min(math.hypot(pt[0] - hx, pt[1] - hy) for hx, hy in hostile_pts)
+        else:
+            min_h = 999.0
+        # Prefer points with maximum static hostile clearance, breaking ties closer to anchor.
+        return (round(min_h, 2), -math.dist(pt, anchor))
+
+    best = max(candidates, key=_score)
+    return [float(best[0]), float(best[1]), float(best[2])]
+
+
+def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=None, spec=None,
+                           reclaim_via=None, ghost_via=()):
+    """Run Detour-only corpse recovery via scripts/corpse_recovery_run.py (never uses Spirit Healer)."""
+    plan = Path(plan_path)
+    if not plan.is_file() and (ROOT / plan).is_file():
+        plan = ROOT / plan
+    stage_spec = spec if isinstance(spec, dict) else json.loads(plan.read_text(encoding='utf-8'))
+    base = stage_spec.get('base') or {}
+    anchor = base.get('login_anchor') or stage_spec.get('login_anchor')
+    if not (isinstance(anchor, list) and len(anchor) >= 3):
+        return {'ok': False, 'run_id': recovery_run_id, 'error': 'missing_login_anchor'}
+    db = db_state if isinstance(db_state, dict) and db_state.get('position') else query_live_db(char_guid)
+    ghost_pos = db.get('position')
+    if not (isinstance(ghost_pos, list) and len(ghost_pos) >= 3):
+        return {'ok': False, 'run_id': recovery_run_id, 'error': 'missing_ghost_position'}
+
+    corpse = query_live_corpse(char_guid)
+    if not corpse or not corpse.get('position'):
+        return {'ok': False, 'run_id': recovery_run_id, 'error': 'corpse_not_found_in_db'}
+    map_id = int(stage_spec.get('map', db.get('map', 1)))
+    if int(corpse.get('map', map_id)) != map_id:
+        return {'ok': False, 'run_id': recovery_run_id, 'error': f"corpse_map_mismatch:{corpse.get('map')}!={map_id}"}
+
+    corpse_pos = corpse['position']
+    if (reclaim_via is None and stage_spec.get('jadefire_continuous') is True
+            and stage_spec.get('stage_id') == '54_56_felwood_jadefire_run'
+            and map_id == 1 and math.dist(anchor, [6547.33, -1046.21, 444.035]) <= .15):
+        north = [6520, -784, 475.38364]
+        if math.dist(ghost_pos, [5935.47, -1217.75, 383.202]) <= 2:
+            if math.dist(corpse_pos, anchor) <= 12:
+                reclaim_via, ghost_via = [[6540, -1065, 442.30228]], [north]
+            elif math.dist(corpse_pos, north) <= 36:
+                reclaim_via = [north, [6475, -955, 432.275], [6499, -994, 431.23257],
+                               [6508, -1012, 426.69489], [6510.01123, -1032.63782, 431.38745]]
+    if reclaim_via is None:
+        retreat_from_corpse = _query_detour_surface_path(corpse_pos, anchor, map_id=map_id)
+        reclaim_pt = _pick_corpse_reclaim_point(corpse_pos, retreat_from_corpse, stage_spec)
+        retreat_path = _query_detour_surface_path(reclaim_pt, anchor, map_id=map_id)
+    else:
+        reclaim_pt, *stops = reclaim_via
+        if math.dist(corpse_pos, reclaim_pt) > 36:
+            return {'ok': False, 'run_id': recovery_run_id, 'error': 'reviewed_reclaim_outside_buffered_range'}
+        retreat_path = [reclaim_pt]
+        for stop in [*stops, anchor]:
+            path = _query_detour_surface_path(retreat_path[-1], stop, map_id=map_id)
+            if math.dist(path[0], retreat_path[-1]) > .55 or math.dist(path[-1], stop) > .55:
+                raise ValueError('reviewed corpse retreat endpoint moved')
+            retreat_path.extend([*path[1:-1], stop])
+    if ghost_via or reclaim_via is not None:
+        prefix_path = [ghost_pos]
+        for stop in [*ghost_via, reclaim_pt]:
+            path = _query_detour_surface_path(prefix_path[-1], stop, map_id=map_id)
+            if math.dist(path[0], prefix_path[-1]) > .8 or math.dist(path[-1], stop) > .15:
+                raise ValueError('reviewed ghost path endpoint moved')
+            prefix_path.extend([*path[1:-1], stop])
+    else:
+        prefix_path = _query_detour_surface_path(ghost_pos, reclaim_pt, map_id=map_id)
+    tail_path = list(reversed(retreat_path))
+    road_path = [reclaim_pt]
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    prefix_rel = f'.cache/auto_corpse_{recovery_run_id}_prefix.json'
+    road_rel = f'.cache/auto_corpse_{recovery_run_id}_road.json'
+    tail_rel = f'.cache/auto_corpse_{recovery_run_id}_tail.json'
+    _write_json_atomic(ROOT / prefix_rel, {'path': prefix_path})
+    _write_json_atomic(ROOT / road_rel, {'path': road_path})
+    _write_json_atomic(ROOT / tail_rel, {'path': tail_path})
+
+    cmd = [
+        sys.executable, '-B', str(ROOT / 'scripts/corpse_recovery_run.py'),
+        '--run-id', str(recovery_run_id),
+        '--prefix', prefix_rel,
+        '--road', road_rel,
+        '--tail', tail_rel,
+        '--char-guid', str(char_guid),
+        '--follow-corridor',
+        '--wait-full-hp',
+    ]
+    recovery_env = dict(os.environ, AGENT_WOW_LOCAL_REALM_ID='1',
+                        AGENT_WOW_LOCAL_REALM_ADDRESS='127.0.0.1:8085')
+    recovery_env.setdefault('AGENT_WOW_CLI', DEFAULT_CLI)
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=600, env=recovery_env)
+    report_path = RESULTS / f'corpse_recovery_{recovery_run_id}.json'
+    report = _read_json_safe(report_path) if report_path.is_file() else {}
+    ok = (
+        proc.returncode == 0
+        and report.get('status') == 'recovered_and_safe'
+        and report.get('revived') is True
+        and not report.get('error')
+    )
+    return {
+        'ok': ok,
+        'run_id': recovery_run_id,
+        'returncode': proc.returncode,
+        'report_path': str(report_path),
+        'corridors': {'prefix': prefix_rel, 'road': road_rel, 'tail': tail_rel},
+        'status': report.get('status'),
+        'revived': report.get('revived'),
+        'corpse': report.get('corpse') or corpse,
+        'reclaim_point': report.get('reclaim_point') or reclaim_pt,
+        'after': report.get('after'),
+        'error': report.get('error') or (proc.stderr.strip() if proc.returncode != 0 else None),
+    }
+
+
+def default_town_service(
+    plan_path,
+    town_run_id,
+    *,
+    char_guid,
+    spec=None,
+    food_target_count=None,
+    food_min_trigger_count=None,
+):
+    """Run standalone forced town repair & gray sell via scripts/agent_wow_town_service.py --force."""
+    cmd = [
+        sys.executable, '-B', str(ROOT / 'scripts/agent_wow_town_service.py'),
+        str(plan_path), str(town_run_id),
+        '--char-guid', str(char_guid),
+        '--force',
+    ]
+    if food_target_count is not None:
+        cmd.extend(['--food-target-count', str(int(food_target_count))])
+    if food_min_trigger_count is not None:
+        cmd.extend(['--food-min-trigger-count', str(int(food_min_trigger_count))])
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=360)
+    report_path = RESULTS / f'town_service_{town_run_id}.json'
+    report = _read_json_safe(report_path) if report_path.is_file() else {}
+    ok = proc.returncode == 0 and bool(report.get('safe65')) and not report.get('error')
+    return {
+        'ok': ok,
+        'run_id': town_run_id,
+        'returncode': proc.returncode,
+        'report_path': str(report_path),
+        'status': report.get('status'),
+        'safe65': report.get('safe65'),
+        'error': report.get('error') or (proc.stderr.strip() if proc.returncode != 0 else None),
+    }
 
 
 class ChainSupervisor:
@@ -336,17 +675,24 @@ class ChainSupervisor:
         no_bounds_expansion=False,
         expand_all_bounds=False,
         bounds_expansion_dry_seconds=None,
+        bag_full_policy=None,
+        food_target_count=None,
+        food_min_trigger_count=None,
         stall_seconds=600.0,
         poll_seconds=30.0,
         cooldown_seconds=5.0,
         min_durability=None,
         max_zero_progress=2,
+        max_auto_corpse_recoveries=1,
         skip_packet_audit=False,
         state_file=None,
+        stop_after_segment_file=None,
         journal_file=None,
         results_dir=RESULTS,
         launch_fn=default_launch_segment,
         postcheck_fn=run_postcheck,
+        corpse_recover_fn=default_corpse_recover,
+        town_service_fn=default_town_service,
         db_fn=query_live_db,
         ps_fn=list_active_game_processes,
         pid_alive_fn=is_pid_alive,
@@ -378,18 +724,50 @@ class ChainSupervisor:
         self.bounds_expansion_dry_seconds = (
             float(bounds_expansion_dry_seconds) if bounds_expansion_dry_seconds is not None else None
         )
+        if bag_full_policy is not None:
+            norm_bfp = str(bag_full_policy).strip().lower()
+            if norm_bfp not in ('xp', 'economy'):
+                raise ValueError(f"invalid bag_full_policy {bag_full_policy!r}; expected 'xp' or 'economy'")
+            self.bag_full_policy = norm_bfp
+        else:
+            self.bag_full_policy = None
+        if food_target_count is not None or food_min_trigger_count is not None:
+            from agent_wow_consumables import apply_food_resupply_overrides
+            eff_cons = apply_food_resupply_overrides(
+                self.spec.get('consumables'),
+                food_target_count=food_target_count,
+                food_min_trigger_count=food_min_trigger_count,
+            )
+            eff_resup = eff_cons.get('resupply') or {}
+            self.food_target_count = int(food_target_count) if food_target_count is not None else None
+            self.food_min_trigger_count = (
+                int(food_min_trigger_count)
+                if food_min_trigger_count is not None
+                else int(eff_resup['food_min_trigger_count'])
+            )
+        else:
+            self.food_target_count = None
+            self.food_min_trigger_count = None
         self.stall_seconds = float(stall_seconds)
         self.poll_seconds = max(0.05, float(poll_seconds))
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
         self.min_durability = min_durability
         self.max_zero_progress = max(1, int(max_zero_progress))
+        self.max_auto_corpse_recoveries = max(0, int(max_auto_corpse_recoveries))
         self.skip_packet_audit = bool(skip_packet_audit)
         self.results_dir = Path(results_dir)
         self.state_file = Path(state_file) if state_file else chain_state_path(self.char_guid)
+        self.stop_after_segment_file = (
+            Path(stop_after_segment_file)
+            if stop_after_segment_file
+            else chain_stop_after_segment_path(self.char_guid)
+        )
         self.journal_file = Path(journal_file) if journal_file else (self.results_dir / f'chain_{self.run_prefix}.jsonl')
 
         self.launch_fn = launch_fn
         self.postcheck_fn = postcheck_fn
+        self.corpse_recover_fn = corpse_recover_fn
+        self.town_service_fn = town_service_fn
         self.db_fn = db_fn
         self.ps_fn = ps_fn
         self.pid_alive_fn = pid_alive_fn
@@ -420,6 +798,23 @@ class ChainSupervisor:
     def _save_state(self, state):
         _write_json_atomic(self.state_file, state)
 
+    def _consume_stop_after_segment_marker(self):
+        """Return marker reason and unlink marker file if soft-stop after segment was armed."""
+        p = self.stop_after_segment_file
+        if not p or not p.is_file():
+            return None
+        try:
+            text = p.read_text(encoding='utf-8').strip()
+        except OSError:
+            text = ''
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        detail = text[:120] if text else 'stop_after_segment_marker'
+        self._log_event('soft_stop_marker_consumed', {'path': str(p), 'detail': detail})
+        return detail
+
     def _log_event(self, kind, payload):
         _append_jsonl(self.journal_file, {'epoch': round(self.clock_fn(), 3), 'event': kind, **payload})
 
@@ -448,8 +843,11 @@ class ChainSupervisor:
         started_at = self.clock_fn()
         baseline_hashes = self.hash_fn(self.plan_path)
         segments = []
+        corpse_recoveries = []
+        auto_corpse_recoveries = 0
         next_seq = 1
         consecutive_zero = 0
+        next_preflight_max_anchor_dist = 0.1
 
         state = {
             'chain_id': self.run_prefix,
@@ -463,6 +861,9 @@ class ChainSupervisor:
             'reason': None,
             'current_run': None,
             'worker_pid': None,
+            'auto_corpse_recoveries': auto_corpse_recoveries,
+            'max_auto_corpse_recoveries': self.max_auto_corpse_recoveries,
+            'corpse_recoveries': corpse_recoveries,
             'segments': segments,
             'totals': self._aggregate_segments(segments),
         }
@@ -496,11 +897,17 @@ class ChainSupervisor:
             'stage_id': self.stage_id,
             'char_guid': self.char_guid,
             'max_segments': self.max_segments,
+            'max_auto_corpse_recoveries': self.max_auto_corpse_recoveries,
         })
 
         for seg_idx in range(1, self.max_segments + 1):
             if self.stop_requested:
                 state.update(state='stopped_by_signal', reason='graceful_stop_before_launch')
+                break
+
+            soft_marker = self._consume_stop_after_segment_marker()
+            if soft_marker is not None:
+                state.update(state='stopped_after_segment', reason=soft_marker)
                 break
 
             if self.hash_fn(self.plan_path) != baseline_hashes:
@@ -515,11 +922,13 @@ class ChainSupervisor:
                 start_level=self.start_level,
                 stop_level=self.stop_level,
                 min_durability=self.min_durability,
+                max_anchor_dist=next_preflight_max_anchor_dist,
                 check_runtime_bins=self.check_runtime_bins,
                 check_locks=self.check_locks,
                 db_fn=self.db_fn,
                 ps_fn=self.ps_fn,
             )
+            next_preflight_max_anchor_dist = 0.1
             if not pre['ready']:
                 state.update(state='stopped_preflight', reason='; '.join(pre['blockers']), preflight=pre)
                 self._log_event('halt', {'state': state['state'], 'blockers': pre['blockers']})
@@ -543,6 +952,12 @@ class ChainSupervisor:
                 launch_kw['expand_all_bounds'] = True
             if self.bounds_expansion_dry_seconds is not None:
                 launch_kw['bounds_expansion_dry_seconds'] = self.bounds_expansion_dry_seconds
+            if self.bag_full_policy is not None:
+                launch_kw['bag_full_policy'] = self.bag_full_policy
+            if self.food_target_count is not None:
+                launch_kw['food_target_count'] = self.food_target_count
+            if self.food_min_trigger_count is not None:
+                launch_kw['food_min_trigger_count'] = self.food_min_trigger_count
             launch = self.launch_fn(self.plan_path, run_id, **launch_kw)
             worker_pid = int(launch['pid'])
             worker_token = self.pid_token_fn(worker_pid)
@@ -705,10 +1120,191 @@ class ChainSupervisor:
                 state.update(state='stopped_by_signal', reason='worker_stopped_cleanly_by_signal')
                 break
             if decision != 'ready':
-                state.update(state='stopped_fault', reason='; '.join(verdict['faults']))
-                break
+                if is_recoverable_death_fault(post):
+                    if auto_corpse_recoveries >= self.max_auto_corpse_recoveries:
+                        state.update(
+                            state='stopped_fault',
+                            reason=(
+                                f'auto_corpse_recovery_limit_reached({auto_corpse_recoveries}/{self.max_auto_corpse_recoveries}): '
+                                + '; '.join(verdict['faults'])
+                            ),
+                        )
+                        self._log_event('halt', {
+                            'state': state['state'],
+                            'reason': state['reason'],
+                            'run_id': run_id,
+                            'auto_corpse_recoveries': auto_corpse_recoveries,
+                            'max_auto_corpse_recoveries': self.max_auto_corpse_recoveries,
+                        })
+                        break
+
+                    rec_attempt = auto_corpse_recoveries + 1
+                    rec_started = round(self.clock_fn(), 3)
+                    corpse_run_id = f'{run_id}_corpse_r{rec_attempt}'
+                    town_run_id = f'{run_id}_town_r{rec_attempt}'
+                    rec_record = {
+                        'attempt': rec_attempt,
+                        'segment_index': seg_idx,
+                        'failed_run_id': run_id,
+                        'started_at': rec_started,
+                        'corpse_run_id': corpse_run_id,
+                        'town_run_id': town_run_id,
+                        'trigger_faults': list(verdict['faults']),
+                        'status': 'running',
+                    }
+                    state.update(state='auto_corpse_recovery', reason=f'attempt_{rec_attempt}')
+                    self._save_state(state)
+                    self._log_event('auto_corpse_recovery_start', rec_record)
+
+                    try:
+                        rec_res = self.corpse_recover_fn(
+                            self.plan_path,
+                            corpse_run_id,
+                            char_guid=self.char_guid,
+                            db_state=post.get('db'),
+                            spec=self.spec,
+                        )
+                    except Exception as exc:
+                        rec_res = {'ok': False, 'run_id': corpse_run_id, 'error': f'{type(exc).__name__}: {exc}'}
+                    rec_record['corpse_recovery'] = rec_res
+                    if not (isinstance(rec_res, dict) and rec_res.get('ok')):
+                        err = (rec_res or {}).get('error') or 'corpse_recovery_failed'
+                        rec_record.update(status='failed_corpse_recovery', error=err, finished_at=round(self.clock_fn(), 3))
+                        corpse_recoveries.append(rec_record)
+                        seg_record['auto_corpse_recovery'] = rec_record
+                        state.update(
+                            state='stopped_fault',
+                            reason=f'auto_corpse_recovery_failed: {err}',
+                            corpse_recoveries=corpse_recoveries,
+                        )
+                        self._log_event('auto_corpse_recovery_failed', rec_record)
+                        break
+
+                    for _ in range(10):
+                        if not self.ps_fn():
+                            break
+                        self.sleep_fn(min(1.0, self.poll_seconds))
+
+                    skip_corpse_town = (self.spec.get('jadefire_continuous') is True
+                                         and self.stage_id == '54_56_felwood_jadefire_run'
+                                         and not self.spec.get('town_service'))
+                    resume_durability = (float(self.min_durability if self.min_durability is not None
+                                               else self.spec.get('min_durability_ratio', 0.30))
+                                         if skip_corpse_town else 1.0)
+                    try:
+                        town_kw = {
+                            'char_guid': self.char_guid,
+                            'spec': self.spec,
+                        }
+                        if self.food_target_count is not None:
+                            town_kw['food_target_count'] = self.food_target_count
+                        if self.food_min_trigger_count is not None:
+                            town_kw['food_min_trigger_count'] = self.food_min_trigger_count
+                        town_res = {'ok': True, 'status': 'no_local_vendor'} if skip_corpse_town else self.town_service_fn(
+                            self.plan_path,
+                            town_run_id,
+                            **town_kw,
+                        )
+                    except Exception as exc:
+                        town_res = {'ok': False, 'run_id': town_run_id, 'error': f'{type(exc).__name__}: {exc}'}
+                    rec_record['town_service'] = town_res
+                    if not (isinstance(town_res, dict) and town_res.get('ok')):
+                        err = (town_res or {}).get('error') or 'town_service_failed'
+                        rec_record.update(status='failed_town_service', error=err, finished_at=round(self.clock_fn(), 3))
+                        corpse_recoveries.append(rec_record)
+                        seg_record['auto_corpse_recovery'] = rec_record
+                        state.update(
+                            state='stopped_fault',
+                            reason=f'auto_corpse_town_service_failed: {err}',
+                            corpse_recoveries=corpse_recoveries,
+                        )
+                        self._log_event('auto_corpse_recovery_failed', rec_record)
+                        break
+
+                    for _ in range(10):
+                        if not self.ps_fn():
+                            break
+                        self.sleep_fn(min(1.0, self.poll_seconds))
+
+                    verify_pre = preflight_stage(
+                        self.plan_path,
+                        char_guid=self.char_guid,
+                        stage_id=self.stage_id,
+                        start_level=self.start_level,
+                        stop_level=self.stop_level,
+                        min_durability=resume_durability,
+                        max_anchor_dist=0.5,
+                        check_runtime_bins=self.check_runtime_bins,
+                        check_locks=self.check_locks,
+                        db_fn=self.db_fn,
+                        ps_fn=self.ps_fn,
+                    )
+                    db_after = verify_pre.get('db') or {}
+                    verify_errors = []
+                    if db_after.get('online'):
+                        verify_errors.append('db_online')
+                    if int(db_after.get('flags') or 0) & ~0x20:
+                        verify_errors.append(f"db_flags_nonzero:{db_after.get('flags')}")
+                    min_hp = int(self.spec.get('min_start_health', 1))
+                    if int(db_after.get('health') or 0) < min_hp:
+                        verify_errors.append(f"health_below_min:{db_after.get('health')}<{min_hp}")
+                    expected_max_hp = ((rec_res.get('after') or {}).get('max_health') or db_after.get('max_health'))
+                    if expected_max_hp is not None and int(db_after.get('health') or 0) < int(expected_max_hp):
+                        verify_errors.append(f"not_full_hp:{db_after.get('health')}<{expected_max_hp}")
+                    if float(db_after.get('durability_ratio', 0.0)) < resume_durability - 1e-6:
+                        reason = 'durability_below_gate' if skip_corpse_town else 'durability_not_full'
+                        verify_errors.append(f"{reason}:{db_after.get('durability_ratio')}")
+                    adist = verify_pre.get('anchor_distance')
+                    if adist is None or float(adist) >= 0.5:
+                        verify_errors.append(f"anchor_dist_out_of_range:{adist}")
+
+                    stop_level_reached_after_rec = False
+                    for blk in verify_pre.get('blockers') or []:
+                        if str(blk).startswith('already_at_or_above_stop_level:'):
+                            stop_level_reached_after_rec = True
+                        elif blk not in verify_errors:
+                            verify_errors.append(str(blk))
+
+                    rec_record['verify_preflight'] = verify_pre
+                    rec_record['db_after'] = db_after
+                    rec_record['anchor_distance'] = adist
+                    rec_record['finished_at'] = round(self.clock_fn(), 3)
+
+                    if verify_errors:
+                        err = '; '.join(verify_errors)
+                        rec_record.update(status='failed_verification', error=err)
+                        corpse_recoveries.append(rec_record)
+                        seg_record['auto_corpse_recovery'] = rec_record
+                        state.update(
+                            state='stopped_fault',
+                            reason=f'auto_corpse_recovery_verify_failed: {err}',
+                            corpse_recoveries=corpse_recoveries,
+                        )
+                        self._log_event('auto_corpse_recovery_failed', rec_record)
+                        break
+
+                    auto_corpse_recoveries += 1
+                    rec_record['status'] = 'recovered'
+                    corpse_recoveries.append(rec_record)
+                    seg_record['auto_corpse_recovery'] = rec_record
+                    state.update(
+                        auto_corpse_recoveries=auto_corpse_recoveries,
+                        corpse_recoveries=corpse_recoveries,
+                    )
+                    self._log_event('auto_corpse_recovery_succeeded', rec_record)
+                    next_preflight_max_anchor_dist = 0.5
+                    if stop_level_reached_after_rec:
+                        state.update(state='done', reason='stop_level_reached_after_corpse_recovery')
+                        break
+                else:
+                    state.update(state='stopped_fault', reason='; '.join(verdict['faults']))
+                    break
             if self.stop_requested:
                 state.update(state='stopped_by_signal', reason='graceful_stop_after_segment')
+                break
+            soft_marker = self._consume_stop_after_segment_marker()
+            if soft_marker is not None:
+                state.update(state='stopped_after_segment', reason=soft_marker)
                 break
 
             if int(summary.get('xp_net') or 0) <= 0 and int(summary.get('kills') or 0) <= 0:
@@ -742,8 +1338,9 @@ class ChainSupervisor:
 
 def inspect_status(char_guid='9', state_file=None):
     path = Path(state_file) if state_file else chain_state_path(char_guid)
+    armed = chain_stop_after_segment_path(char_guid).is_file()
     if not path.is_file():
-        return {'status': 'no_chain_state', 'state_file': str(path)}
+        return {'status': 'no_chain_state', 'state_file': str(path), 'stop_after_segment_armed': armed}
     data = _read_json_safe(path)
     sup_pid = data.get('supervisor_pid')
     sup_tok = data.get('supervisor_token')
@@ -752,7 +1349,16 @@ def inspect_status(char_guid='9', state_file=None):
     if os.name != 'nt':
         data['supervisor_alive'] = is_pid_alive(sup_pid, sup_tok) if sup_pid else False
         data['worker_alive'] = is_pid_alive(wrk_pid, wrk_tok) if wrk_pid else False
+    data['stop_after_segment_armed'] = armed
     return data
+
+
+def arm_stop_after_segment(char_guid='9', *, reason='stop_after_segment_marker', marker_file=None):
+    """Create the graceful soft-stop marker so the chain halts cleanly after the active segment."""
+    p = Path(marker_file) if marker_file else chain_stop_after_segment_path(char_guid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(str(reason or 'stop_after_segment_marker').strip() + '\n', encoding='utf-8')
+    return {'stopped': True, 'mode': 'after_segment', 'char_guid': str(char_guid), 'marker_file': str(p)}
 
 
 def send_stop(char_guid='9', state_file=None):
@@ -832,11 +1438,20 @@ def main():
     p_run.add_argument('--no-bounds-expansion', action='store_true')
     p_run.add_argument('--expand-all-bounds', action='store_true')
     p_run.add_argument('--bounds-expansion-dry-seconds', type=float, default=None)
+    p_run.add_argument('--bag-full-policy', choices=['xp', 'economy'], default=None, help="Override stage bag_full_policy ('xp' or 'economy')")
+    p_run.add_argument('--food-target-count', type=int, default=None, help='Override stage consumables.resupply.food_target_count (target carried food count leaving town)')
+    p_run.add_argument('--food-min-trigger-count', type=int, default=None, help='Override stage consumables.resupply.food_min_trigger_count (resupply trigger threshold; must be <= food_target_count)')
     p_run.add_argument('--stall-seconds', type=float, default=600.0)
     p_run.add_argument('--poll-seconds', type=float, default=30.0)
     p_run.add_argument('--cooldown-seconds', type=float, default=5.0)
     p_run.add_argument('--min-durability', type=float, default=None)
     p_run.add_argument('--max-zero-progress', type=int, default=2)
+    p_run.add_argument(
+        '--max-auto-corpse-recoveries',
+        type=int,
+        default=1,
+        help='Maximum automatic Detour corpse recoveries per chain before halting (default: 1; 0 disables)',
+    )
     p_run.add_argument('--skip-packet-audit', action='store_true')
     p_run.add_argument('--dry-run', action='store_true', help='Validate preflight and print planned launch without starting any session')
     p_run.add_argument('--json', action='store_true')
@@ -850,6 +1465,8 @@ def main():
     p_stop = sub.add_parser('stop', help='Send graceful SIGINT to active chain supervisor/worker')
     p_stop.add_argument('--char-guid', default='9')
     p_stop.add_argument('--state-file', type=Path, default=None)
+    p_stop.add_argument('--after-segment', action='store_true', help='Write soft-stop marker file so chain stops cleanly after the active segment finishes')
+    p_stop.add_argument('--reason', default='stop_after_segment_marker', help='Optional reason written into the soft-stop marker file')
 
     args = parser.parse_args()
 
@@ -872,34 +1489,45 @@ def main():
         return
 
     if args.command == 'stop':
-        res = send_stop(args.char_guid, args.state_file)
+        res = (
+            arm_stop_after_segment(args.char_guid, reason=args.reason)
+            if args.after_segment
+            else send_stop(args.char_guid, args.state_file)
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         raise SystemExit(0 if res.get('stopped') else 1)
 
     if args.command == 'run':
         if not args.dry_run and (os.name == 'nt' or fcntl is None):
             parser.error('`run` must execute inside WoWLab WSL (use --dry-run on Windows)')
-        supervisor = ChainSupervisor(
-            args.plan,
-            char_guid=args.char_guid,
-            stage_id=args.stage_id,
-            start_level=args.start_level,
-            stop_level=args.stop_level,
-            run_prefix=args.run_prefix,
-            max_segments=args.max_segments,
-            field_seconds=args.field_seconds,
-            max_kills=args.max_kills,
-            spawn_memory_file=args.spawn_memory_file,
-            no_bounds_expansion=args.no_bounds_expansion,
-            expand_all_bounds=args.expand_all_bounds,
-            bounds_expansion_dry_seconds=args.bounds_expansion_dry_seconds,
-            stall_seconds=args.stall_seconds,
-            poll_seconds=args.poll_seconds,
-            cooldown_seconds=args.cooldown_seconds,
-            min_durability=args.min_durability,
-            max_zero_progress=args.max_zero_progress,
-            skip_packet_audit=args.skip_packet_audit,
-        )
+        try:
+            supervisor = ChainSupervisor(
+                args.plan,
+                char_guid=args.char_guid,
+                stage_id=args.stage_id,
+                start_level=args.start_level,
+                stop_level=args.stop_level,
+                run_prefix=args.run_prefix,
+                max_segments=args.max_segments,
+                field_seconds=args.field_seconds,
+                max_kills=args.max_kills,
+                spawn_memory_file=args.spawn_memory_file,
+                no_bounds_expansion=args.no_bounds_expansion,
+                expand_all_bounds=args.expand_all_bounds,
+                bounds_expansion_dry_seconds=args.bounds_expansion_dry_seconds,
+                bag_full_policy=args.bag_full_policy,
+                food_target_count=args.food_target_count,
+                food_min_trigger_count=args.food_min_trigger_count,
+                stall_seconds=args.stall_seconds,
+                poll_seconds=args.poll_seconds,
+                cooldown_seconds=args.cooldown_seconds,
+                min_durability=args.min_durability,
+                max_zero_progress=args.max_zero_progress,
+                max_auto_corpse_recoveries=args.max_auto_corpse_recoveries,
+                skip_packet_audit=args.skip_packet_audit,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.dry_run:
             result = supervisor.run(dry_run=True)
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -926,7 +1554,7 @@ def main():
             lock_file.close()
 
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        raise SystemExit(0 if result['state'] in ('done', 'max_segments_reached', 'stopped_by_signal') else 2 if result['state'] == 'stopped_repair_needed' else 1)
+        raise SystemExit(0 if result['state'] in ('done', 'max_segments_reached', 'stopped_by_signal', 'stopped_after_segment') else 2 if result['state'] == 'stopped_repair_needed' else 1)
 
 
 if __name__ == '__main__':

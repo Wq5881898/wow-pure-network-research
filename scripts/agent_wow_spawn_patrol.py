@@ -468,6 +468,20 @@ class SpawnPatrolMemory:
         """Return the next navigation target dict, or None if no valid point exists."""
         self.mark_nearby_visited(here, now)
 
+        if getattr(self, 'sweep_ids', None):
+            # Keep the same destination across combat interruptions. Only advance
+            # on arrival or a real, temporary path block; never score by proximity.
+            for _ in self.sweep_ids:
+                sid = self.sweep_ids[self.sweep_cursor]
+                spot = self._spot_by_id(sid)
+                key = f'spot:{sid}'
+                if (spot and self.inside(spot['nav_pos']) and not self._is_blocked(key, now)
+                        and _dist2d(here, spot['nav_pos']) > self.arrival_radius):
+                    return dict(kind='patrol', key=key, spot_id=sid, point=list(spot['nav_pos']),
+                                spot_center=list(spot['pos']), mode='patrol', arrival_radius=self.arrival_radius)
+                self.sweep_cursor = (self.sweep_cursor + 1) % len(self.sweep_ids)
+            return None
+
         # Phase 1: Explore until `min_patrol_spots` distinct coordinates are learned.
         if self.mode == 'explore':
             fp = self._pick_frontier(here, now)
@@ -668,6 +682,7 @@ class SpawnPatrolMemory:
             'arrival_radius': self.arrival_radius,
             'respawn_estimate_seconds': self.respawn_estimate_seconds,
             'tour': list(self.tour),
+            **({'sweep_ids': list(self.sweep_ids)} if getattr(self, 'sweep_ids', None) else {}),
             'tour_yards': round(self.tour_length(), 1),
             'mode_transitions': list(self.mode_transitions),
             'spots': [dict(s) for s in self.spots],
@@ -705,6 +720,11 @@ class SpawnPatrolMemory:
             })
         if mem.spots:
             mem._replan_tour()
+        if data.get('sweep_ids'):
+            mem.sweep_ids = tuple(data['sweep_ids'])
+            if set(mem.sweep_ids) != {s['id'] for s in mem.spots}.intersection(mem.sweep_ids) or len(set(mem.sweep_ids)) != len(mem.sweep_ids):
+                raise ValueError('invalid sweep waypoint IDs')
+            mem.sweep_cursor = 0
         if len(mem._active_spots()) >= mem.min_patrol_spots:
             mem.mode = 'patrol'
         return mem

@@ -193,7 +193,7 @@ def _preflight_db_and_ps(char_guid, expected_anchor=None):
         [win_py, '-B', db_gate, '--char-guid', str(char_guid)], text=True, timeout=15
     ))
     ps = subprocess.check_output(['ps', '-eo', 'args'], text=True)
-    if (db['online'] or db['flags'] or db['health'] <= 0
+    if (db['online'] or (int(db.get('flags') or 0) & ~32) != 0 or db['health'] <= 0
             or 'agent-wow-cli' in ps or 'netprobe_idle.py _hold' in ps
             or 'leveling_rectangle.py _worker' in ps):
         raise SystemExit(f'unsafe preflight for training: db={db}')

@@ -37,12 +37,12 @@ class ObservedNav:
     def reset(self):
         self.started=self.clock();self.count=0;self._last_health=None
 
-    def close(self):
+    def close(self, *, force=False):
         proc=self._proc;self._proc=None
         if proc is None:
             return
         try:
-            if proc.poll() is None and proc.stdin is not None:
+            if not force and proc.poll() is None and proc.stdin is not None:
                 proc.stdin.write('QUIT\n')
                 proc.stdin.flush()
                 proc.wait(timeout=1.0)
@@ -52,7 +52,7 @@ class ObservedNav:
             if proc.poll() is None:
                 try:proc.kill()
                 except Exception:pass
-                try:proc.wait(timeout=1.0)
+                try:proc.wait(timeout=0.5)
                 except Exception:pass
             for stream in (proc.stdin,proc.stdout,proc.stderr):
                 if stream is not None:
@@ -75,15 +75,15 @@ class ObservedNav:
             proc.stdin.write(command_line+'\n')
             proc.stdin.flush()
         except Exception as exc:
-            self.close()
+            self.close(force=True)
             raise RuntimeError(f'nav server write failed: {exc}') from exc
         ready,_,_=select.select([proc.stdout],[],[],max(0.01,float(timeout)))
         if not ready:
-            self.close()
+            self.close(force=True)
             raise subprocess.TimeoutExpired(self.executable,timeout)
         line=proc.stdout.readline()
         if not line:
-            self.close()
+            self.close(force=True)
             raise RuntimeError('nav server exited unexpectedly')
         return json.loads(line)
 

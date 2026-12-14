@@ -102,11 +102,14 @@ def summarize_trial_report(report, *, stage_id=None, char_guid=None, task_type=N
     kills = [u for u in units if u.get('terminal') == 'dead' or u.get('result') == 'target_dead']
     gray_kills = [
         u for u in kills
-        if (u.get('after', {}).get('xp', 0) - u.get('before', {}).get('xp', 0)) == 0
-        and u.get('after', {}).get('level') == u.get('before', {}).get('level')
+        if ((u.get('after') or {}).get('xp') or 0) - ((u.get('before') or {}).get('xp') or 0) == 0
+        and (u.get('after') or {}).get('level') == (u.get('before') or {}).get('level')
     ]
     effective_kills = len(kills) - len(gray_kills)
     combat_s = round(sum(float(u.get('duration', 0.0)) for u in units), 2)
+    if tc.get('bow_pull'):
+        from agent_wow_bow_pull import bow_combat_seconds
+        combat_s = bow_combat_seconds(report)
     gray_combat_s = round(sum(float(u.get('duration', 0.0)) for u in gray_kills), 2)
 
     waits = report.get('waits') or []
@@ -147,6 +150,7 @@ def summarize_trial_report(report, *, stage_id=None, char_guid=None, task_type=N
                 max(0, int(u.get('after', {}).get('xp', 0)) - int(u.get('before', {}).get('xp', 0)))
                 for u in units
                 if u.get('after', {}).get('level') == u.get('before', {}).get('level')
+                and u.get('after', {}).get('xp') is not None and u.get('before', {}).get('xp') is not None
             )
             xp_net = unit_xp + int(xp_end)
     else:

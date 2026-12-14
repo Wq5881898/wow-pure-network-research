@@ -7,10 +7,14 @@ compose:
 grpc:
   descriptor_set: module.pb
 rpc:
+  taxi_status_query: /research.bridge.v1.Bridge/TaxiStatusQuery
+  taxi_query_nodes: /research.bridge.v1.Bridge/TaxiQueryNodes
+  enable_taxi: /research.bridge.v1.Bridge/EnableTaxi
   mail_list: /research.bridge.v1.Bridge/MailList
   mail_take_item: /research.bridge.v1.Bridge/MailTakeItem
   mail_take_money: /research.bridge.v1.Bridge/MailTakeMoney
   cast_warrior_spell: /research.bridge.v1.Bridge/CastWarriorSpell
+  dismount: /research.bridge.v1.Bridge/Dismount
   learn_talent: /research.bridge.v1.Bridge/LearnTalent
   use_food: /research.bridge.v1.Bridge/UseFood
   stop_food: /research.bridge.v1.Bridge/StopFood
@@ -20,6 +24,8 @@ rpc:
   trainer_list: /research.bridge.v1.Bridge/TrainerList
   trainer_buy: /research.bridge.v1.Bridge/TrainerBuy
   equip_item: /research.bridge.v1.Bridge/EquipItem
+  set_ammo: /research.bridge.v1.Bridge/SetAmmo
+  stop_shoot: /research.bridge.v1.Bridge/StopShoot
   repair_item: /research.bridge.v1.Bridge/RepairItem
   vendor_inventory: /research.bridge.v1.Bridge/VendorInventory
   sell_item: /research.bridge.v1.Bridge/SellItem
@@ -45,6 +51,9 @@ rpc:
   query_creature: /research.bridge.v1.Bridge/QueryCreature
   poll: /research.bridge.v1.Bridge/Poll
 packets:
+  SMSG_TAXINODE_STATUS: /research.bridge.v1.Bridge/OnPacket
+  SMSG_NEW_TAXI_PATH: /research.bridge.v1.Bridge/OnPacket
+  SMSG_SHOWTAXINODES: /research.bridge.v1.Bridge/OnPacket
   SMSG_MAIL_LIST_RESULT: /research.bridge.v1.Bridge/OnPacket
   SMSG_SEND_MAIL_RESULT: /research.bridge.v1.Bridge/OnPacket
   SMSG_BUY_ITEM: /research.bridge.v1.Bridge/OnPacket
@@ -73,6 +82,7 @@ packets:
   SMSG_DEATH_RELEASE_LOC: /research.bridge.v1.Bridge/OnPacket
   SMSG_CORPSE_RECLAIM_DELAY: /research.bridge.v1.Bridge/OnPacket
   MSG_MOVE_TELEPORT_ACK: /research.bridge.v1.Bridge/OnPacket
+  SMSG_FORCE_RUN_SPEED_CHANGE: /research.bridge.v1.Bridge/OnPacket
   SMSG_QUESTUPDATE_ADD_KILL: /research.bridge.v1.Bridge/OnPacket
   SMSG_QUESTUPDATE_COMPLETE: /research.bridge.v1.Bridge/OnPacket
   SMSG_GOSSIP_MESSAGE: /research.bridge.v1.Bridge/OnPacket

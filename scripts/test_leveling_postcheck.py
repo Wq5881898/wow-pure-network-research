@@ -74,6 +74,24 @@ def _clean_db(**overrides):
 
 
 class PostcheckVerdictTests(unittest.TestCase):
+    def test_wrong_character_save_cannot_verify_offline(self):
+        verdict = pc.evaluate_postcheck(_clean_report(char_guid='42'), spec=_clean_spec(), db=_clean_db(),
+                                        expected_char_guid='42')
+        self.assertEqual(verdict['decision'], 'stop_fault')
+        self.assertFalse(verdict['safe_offline'])
+        self.assertIn('db_character_guid_mismatch:9!=42', verdict['faults'])
+
+    def test_jadefire_response_success_still_requires_safe_offline(self):
+        stage = '54_56_felwood_jadefire_run'
+        profile = 'mixed_arms_burst'
+        spec = {**_clean_spec(), 'stage_id': stage, 'jadefire_three_response': {'profiles': [profile]}}
+        rep = _clean_report(stage_id=stage, field_stop='three_killed',
+                            jadefire_three_response={'profile': profile, 'status': 'three_killed'})
+        self.assertEqual(pc.evaluate_postcheck(rep, spec=spec, db=_clean_db())['decision'], 'ready')
+        self.assertEqual(pc.evaluate_postcheck(rep, spec=spec, db=_clean_db(online=1))['decision'], 'stop_fault')
+        spec['jadefire_three_response'] = {'profiles': ['double_betrayer_retreat']}
+        self.assertEqual(pc.evaluate_postcheck(rep, spec=spec, db=_clean_db())['decision'], 'stop_fault')
+
     def test_clean_ready_verdict_and_long_gap_attribution(self):
         rep = _clean_report()
         verdict = pc.evaluate_postcheck(
@@ -174,7 +192,7 @@ class PostcheckVerdictTests(unittest.TestCase):
             'base': {'login_anchor': [55.2, -2695.7, 92.3], 'goal': [787.0, -1819.0, 91.90552]},
         }
         db = {
-            'epoch': 205.0, 'level': 19, 'xp': 33, 'health': 433, 'online': 0,
+            'epoch': 205.0, 'char_guid': '9', 'level': 19, 'xp': 33, 'health': 433, 'online': 0,
             'flags': 0, 'durability_ratio': 0.95, 'position': [787.0, -1819.0, 91.90552],
         }
         verdict = pc.evaluate_postcheck(report, spec=spec, db=db, active_processes=[])
@@ -197,7 +215,7 @@ class PostcheckVerdictTests(unittest.TestCase):
             'base': {'login_anchor': [787.0, -1819.0, 91.90552], 'goal': [710.0, -1820.0, 91.89944]},
         }
         db = {
-            'epoch': 905.0, 'level': 19, 'xp': 3398, 'health': 433, 'online': 0,
+            'epoch': 905.0, 'char_guid': '9', 'level': 19, 'xp': 3398, 'health': 433, 'online': 0,
             'flags': 0, 'durability_ratio': 0.90, 'position': [787.0, -1819.0, 91.90552],
         }
         verdict = pc.evaluate_postcheck(report, spec=spec, db=db, active_processes=[])
@@ -230,7 +248,7 @@ class PostcheckVerdictTests(unittest.TestCase):
             'base': {'login_anchor': [787.0, -1819.0, 91.90552], 'goal': [710.0, -1820.0, 91.89944]},
         }
         db = {
-            'epoch': 865.0, 'level': 19, 'xp': 1210, 'health': 459, 'online': 0,
+            'epoch': 865.0, 'char_guid': '9', 'level': 19, 'xp': 1210, 'health': 459, 'online': 0,
             'flags': 0, 'durability_ratio': 0.80, 'position': [787.0, -1819.0, 91.90552],
         }
         verdict = pc.evaluate_postcheck(report, spec=spec, db=db, active_processes=[])
@@ -264,6 +282,33 @@ class PostcheckVerdictTests(unittest.TestCase):
         self.assertTrue(diag['bounds_expansion']['enabled'])
         self.assertEqual(diag['bounds_expansion']['active_rects'], 2)
         self.assertEqual(diag['bounds_expansion']['events'][0]['seeded_spawns'], 7)
+
+    def test_bag_full_economy_return_is_retryable_ready(self):
+        self.assertIn('bag_full_economy_return', pc.RETRYABLE_FIELD_STOPS)
+        self.assertIn('consumables_exhausted', pc.RETRYABLE_FIELD_STOPS)
+        report = {
+            'run': 'bag_full_eco_test', 'char_guid': '9', 'stage_id': '48_51_azshara_bearshead_ne',
+            'started': 100.0, 'field_start': 140.0, 'field_end': 900.0, 'finished': 1040.0, 'safe65': True,
+            'field_stop': 'bag_full_economy_return', 'kills': 35,
+            'trial_config': {'bag_full_policy': 'economy', 'auto_loot': True, 'auto_town_service': True},
+            'initial': {'level': 50, 'xp': 1000}, 'final': {'level': 50, 'xp': 19500},
+            'session_ending': {'closed_after': 'logout', 'transport_closed': True},
+            'town_service': {'status': 'completed', 'sales': [{'entry': 1234, 'count': 5}], 'returned_to_anchor': True},
+            'moves': [], 'units': [], 'waits': [], 'nav': [], 'locks': [],
+        }
+        spec = {
+            'start_level': 48, 'stop_level': 51,
+            'min_start_health': 1250, 'min_durability_ratio': 0.3,
+            'base': {'login_anchor': [3598.0, -4395.0, 115.33008], 'goal': [3848.0, -5145.0, 135.75999]},
+        }
+        db = {
+            'epoch': 1045.0, 'char_guid': '9', 'level': 50, 'xp': 19500, 'health': 3000, 'online': 0,
+            'flags': 0, 'durability_ratio': 1.0, 'position': [3598.0, -4395.0, 115.33008],
+        }
+        verdict = pc.evaluate_postcheck(report, spec=spec, db=db, active_processes=[])
+        self.assertEqual(verdict['decision'], 'ready')
+        self.assertTrue(verdict['safe_offline'])
+        self.assertEqual(verdict['faults'], [])
 
 
 if __name__ == '__main__':

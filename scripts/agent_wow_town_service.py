@@ -28,7 +28,39 @@ from agent_wow_rectangle_return import return_chunks
 
 DEFAULT_GRAY_PRICE_FILE = ROOT / 'data/gray_item_prices.json'
 DEFAULT_WHITE_TRASH_FILE = ROOT / 'data/white_vendor_trash_prices.json'
+DEFAULT_VENDOR_SELL_CATALOG_FILE = ROOT / 'data/vendor_sell_catalog.json'
+DEFAULT_HEALING_POTIONS_FILE = ROOT / 'data/healing_potions_catalog.json'
 HEARTHSTONE_ENTRY = 6948
+
+SELL_PROFILES = {
+    'conservative': {
+        'sell_white_materials': False,
+        'sell_white_gear': False,
+        'sell_unequipped_bags': False,
+        'sell_green_gear': False,
+        'sell_green_misc': False,
+        'keep_highest_healing_potion': True,
+    },
+    'aggressive_leveling': {
+        'sell_white_materials': True,
+        'sell_white_gear': True,
+        'sell_unequipped_bags': True,
+        'sell_green_gear': True,
+        'sell_green_misc': False,
+        'keep_highest_healing_potion': True,
+    },
+    'aggressive_leveling_full': {
+        'sell_white_materials': True,
+        'sell_white_gear': True,
+        'sell_unequipped_bags': True,
+        'sell_green_gear': True,
+        'sell_green_misc': True,
+        'keep_highest_healing_potion': True,
+    },
+}
+
+_VENDOR_SELL_CATALOG_CACHE = {}
+_HEALING_POTIONS_CACHE = {}
 
 # Verified against local AzerothCore src/server/game/Entities/Item/Item.h (InventoryResult):
 # EQUIP_ERR_BAG_FULL=4, EQUIP_ERR_INVENTORY_FULL=50, EQUIP_ERR_BAG_FULL3=53,
@@ -67,6 +99,172 @@ def load_white_trash_prices(path=None):
     """Load offline-exported safe white trade/misc vendor trash prices {entry: copper}."""
     p = Path(path) if path is not None else DEFAULT_WHITE_TRASH_FILE
     return load_gray_prices(p)
+
+
+def load_vendor_sell_catalog(path=None):
+    """Load bucketed vendor-sell catalog and hard-protected entry sets."""
+    p = Path(path) if path is not None else DEFAULT_VENDOR_SELL_CATALOG_FILE
+    if not p.is_file() and not p.is_absolute():
+        p = ROOT / p
+    key = str(p.resolve()) if p.exists() else str(p)
+    if key in _VENDOR_SELL_CATALOG_CACHE:
+        return _VENDOR_SELL_CATALOG_CACHE[key]
+    if not p.is_file():
+        return {
+            'protected_mounts': set(),
+            'protected_quest': set(),
+            'protected_high_quality': set(),
+            'protected_projectiles': set(),
+            'buckets': {},
+        }
+    raw = json.loads(p.read_text(encoding='utf-8'))
+    buckets = {}
+    for bname, bmap in (raw.get('buckets') or {}).items():
+        if not isinstance(bmap, dict):
+            continue
+        clean = {}
+        for k, v in bmap.items():
+            try:
+                ek, ev = int(k), int(v)
+            except (TypeError, ValueError):
+                continue
+            if ek > 0 and ev > 0:
+                clean[ek] = ev
+        buckets[bname] = clean
+    out = {
+        'protected_mounts': {int(x) for x in (raw.get('protected_mounts') or ()) if int(x) > 0},
+        'protected_quest': {int(x) for x in (raw.get('protected_quest') or ()) if int(x) > 0},
+        'protected_high_quality': {int(x) for x in (raw.get('protected_high_quality') or ()) if int(x) > 0},
+        'protected_projectiles': {int(x) for x in (raw.get('protected_projectiles') or ()) if int(x) > 0},
+        'buckets': buckets,
+    }
+    _VENDOR_SELL_CATALOG_CACHE[key] = out
+    return out
+
+
+def load_healing_potions_catalog(path=None):
+    """Load offline-exported standard healing potions catalog {entry: meta}."""
+    p = Path(path) if path is not None else DEFAULT_HEALING_POTIONS_FILE
+    if not p.is_file() and not p.is_absolute():
+        p = ROOT / p
+    key = str(p.resolve()) if p.exists() else str(p)
+    if key in _HEALING_POTIONS_CACHE:
+        return _HEALING_POTIONS_CACHE[key]
+    if not p.is_file():
+        return {}
+    raw = json.loads(p.read_text(encoding='utf-8'))
+    items_raw = raw.get('items') if isinstance(raw, dict) and 'items' in raw else raw
+    out = {}
+    if isinstance(items_raw, dict):
+        for k, v in items_raw.items():
+            try:
+                entry = int(k)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(v, dict) and int(v.get('spell_id') or 0) > 0:
+                out[entry] = dict(v, entry=entry)
+    _HEALING_POTIONS_CACHE[key] = out
+    return out
+
+
+def resolve_sell_policy(service_cfg=None, *, profile_override=None, overrides=None):
+    """Resolve declarative sell_profile + per-flag overrides into a normalized sell policy."""
+    cfg = service_cfg if isinstance(service_cfg, dict) else {}
+    raw_policy = cfg.get('sell_policy') if isinstance(cfg.get('sell_policy'), dict) else {}
+    profile = str(profile_override or cfg.get('sell_profile') or raw_policy.get('profile') or 'conservative').strip()
+    if profile not in SELL_PROFILES:
+        profile = 'conservative'
+    policy = dict(SELL_PROFILES[profile])
+    policy['profile'] = profile
+    keep_ids = set()
+    for src in (cfg, raw_policy, overrides or {}):
+        if not isinstance(src, dict):
+            continue
+        for flag in (
+            'sell_white_materials',
+            'sell_white_gear',
+            'sell_unequipped_bags',
+            'sell_green_gear',
+            'sell_green_misc',
+            'keep_highest_healing_potion',
+        ):
+            if flag in src and src[flag] is not None:
+                policy[flag] = bool(src[flag])
+        if 'keep_item_ids' in src and src['keep_item_ids']:
+            for item_id in src['keep_item_ids']:
+                try:
+                    val = int(item_id)
+                    if val > 0:
+                        keep_ids.add(val)
+                except (TypeError, ValueError):
+                    continue
+    policy['keep_item_ids'] = keep_ids
+    return policy
+
+
+def highest_carried_healing_potion_entry(state, self_guid, healing_potions_catalog, *, player_level=None):
+    """Return the item entry of the highest-tier usable healing potion currently carried, or None."""
+    if not healing_potions_catalog:
+        return None
+    g = str(self_guid)
+    me = (state or {}).get('self') or {}
+    lv = int(player_level if player_level is not None else (me.get('level') or 0))
+    slots, _ = carried_item_slots(state, g)
+    by_guid = {str(o.get('guid')): o for o in (state or {}).get('visible_objects', [])}
+    best_entry = None
+    best_key = None
+    for _, _, item_guid in slots:
+        obj = by_guid.get(item_guid)
+        if not obj or obj.get('type_id') != 1:
+            continue
+        if str(obj.get('owner_guid')) != g:
+            continue
+        if obj.get('stack_transmitted') is not True:
+            continue
+        count = obj.get('stack_count')
+        entry = obj.get('entry')
+        if not isinstance(count, int) or count <= 0 or entry not in healing_potions_catalog:
+            continue
+        meta = healing_potions_catalog[entry]
+        req_lv = int(meta.get('required_level') or 0)
+        if lv > 0 and req_lv > lv:
+            continue
+        key = (int(meta.get('max_heal') or 0), req_lv, int(meta.get('item_level') or 0), int(entry))
+        if best_key is None or key > best_key:
+            best_key = key
+            best_entry = int(entry)
+    return best_entry
+
+
+def _equipped_bag_guids(state, self_guid):
+    fields, _ = _rebuild_live_fields(state)
+    me = fields.get(str(self_guid), {})
+    guids = set()
+    for bag in range(19, 23):
+        bg = _guid_pair(me, 324 + 2 * bag)
+        if bg:
+            guids.add(bg)
+    return guids, fields
+
+
+def _is_empty_unequipped_container(state, self_guid, item_guid, obj, *, equipped_bags, fields):
+    """Triple-verify that a carried TYPEID_CONTAINER (type_id=2) is unequipped, owned by self, and completely empty."""
+    if not obj or obj.get('type_id') != 2:
+        return False
+    g = str(self_guid)
+    ig = str(item_guid)
+    if ig in equipped_bags:
+        return False
+    if str(obj.get('owner_guid')) != g:
+        return False
+    bf = fields.get(ig, {})
+    slots = bf.get('64')
+    if not isinstance(slots, int) or not (1 <= slots <= 36):
+        return False
+    for idx in range(slots):
+        if _guid_pair(bf, 66 + 2 * idx) is not None:
+            return False
+    return True
 
 
 def parse_vendor_inventory(raw):
@@ -220,20 +418,38 @@ def find_sellable_items(
     explicit_sell_prices=None,
     protected_entries=None,
     respect_quests=True,
+    sell_policy=None,
+    vendor_sell_catalog=None,
+    healing_potions_catalog=None,
 ):
-    """Identify sellable bag stacks matching verified gray/white/explicit prices.
+    """Identify sellable bag stacks matching verified gray/white/policy/explicit prices.
 
-    Equipped items, bags, Hearthstone (6948), and explicitly protected entries
-    (such as usable food/drink) are always excluded.
+    Hard-protected items (equipped gear/bags, Hearthstone 6948, ammunition, mounts, quest items,
+    Quality>=3 blues/purples, usable food/drink, keep_item_ids, and highest carried
+    healing potion when enabled) are NEVER sold.
     """
     g = str(self_guid)
-    protected = {HEARTHSTONE_ENTRY}
+    policy = resolve_sell_policy(overrides=sell_policy) if isinstance(sell_policy, dict) else resolve_sell_policy()
+    cat = load_vendor_sell_catalog() if vendor_sell_catalog is None else vendor_sell_catalog
+    pot_cat = load_healing_potions_catalog() if healing_potions_catalog is None else healing_potions_catalog
+
+    protected = {HEARTHSTONE_ENTRY, 11285}  # Reviewed Jagged Arrow, even with a missing/older catalog.
     if protected_entries:
         for e in protected_entries:
             try:
                 protected.add(int(e))
             except (TypeError, ValueError):
                 continue
+    if isinstance(cat, dict):
+        protected.update(cat.get('protected_mounts') or ())
+        protected.update(cat.get('protected_quest') or ())
+        protected.update(cat.get('protected_high_quality') or ())
+        protected.update(cat.get('protected_projectiles') or ())
+    protected.update(policy.get('keep_item_ids') or ())
+    if policy.get('keep_highest_healing_potion', True) and pot_cat:
+        best_pot = highest_carried_healing_potion_entry(state, g, pot_cat)
+        if best_pot is not None:
+            protected.add(best_pot)
 
     eff_prices = {
         int(k): int(v)
@@ -250,6 +466,21 @@ def find_sellable_items(
                     continue
                 if ek > 0 and ev > 0 and ek not in protected:
                     eff_prices[ek] = ev
+
+    buckets = (cat.get('buckets') or {}) if isinstance(cat, dict) else {}
+    bucket_flags = (
+        ('sell_white_materials', 'white_materials'),
+        ('sell_white_gear', 'white_gear'),
+        ('sell_unequipped_bags', 'unequipped_bags'),
+        ('sell_green_gear', 'green_gear'),
+        ('sell_green_misc', 'green_misc'),
+    )
+    for flag, bname in bucket_flags:
+        if policy.get(flag) and buckets.get(bname):
+            for ek, ev in buckets[bname].items():
+                if ek > 0 and ev > 0 and ek not in protected:
+                    eff_prices[ek] = ev
+
     if explicit_sell_prices:
         for k, v in explicit_sell_prices.items():
             try:
@@ -261,29 +492,50 @@ def find_sellable_items(
 
     slots, _ = carried_item_slots(state, g)
     by_guid = {str(o.get('guid')): o for o in (state or {}).get('visible_objects', [])}
+    equipped_bags, live_fields = _equipped_bag_guids(state, g)
+    allow_empty_bags = bool(policy.get('sell_unequipped_bags'))
     out = []
     for bag, slot, item_guid in slots:
         obj = by_guid.get(item_guid)
-        if not obj or obj.get('type_id') != 1:
+        if not obj:
             continue
-        if str(obj.get('owner_guid')) != g:
-            continue
-        if obj.get('stack_transmitted') is not True:
-            continue
-        count = obj.get('stack_count')
+        tid = obj.get('type_id')
         entry = obj.get('entry')
-        if not isinstance(count, int) or count <= 0 or entry not in eff_prices:
+        if entry not in eff_prices:
             continue
-        price = eff_prices[entry]
-        out.append({
-            'bag': bag,
-            'slot': slot,
-            'guid': item_guid,
-            'entry': int(entry),
-            'count': int(count),
-            'price_each': int(price),
-            'total_price': int(count) * int(price),
-        })
+        if tid == 1:
+            if str(obj.get('owner_guid')) != g:
+                continue
+            if obj.get('stack_transmitted') is not True:
+                continue
+            count = obj.get('stack_count')
+            if not isinstance(count, int) or count <= 0:
+                continue
+            price = eff_prices[entry]
+            out.append({
+                'bag': bag,
+                'slot': slot,
+                'guid': item_guid,
+                'entry': int(entry),
+                'count': int(count),
+                'price_each': int(price),
+                'total_price': int(count) * int(price),
+            })
+        elif tid == 2 and allow_empty_bags:
+            if _is_empty_unequipped_container(
+                state, g, item_guid, obj, equipped_bags=equipped_bags, fields=live_fields
+            ):
+                price = eff_prices[entry]
+                out.append({
+                    'bag': bag,
+                    'slot': slot,
+                    'guid': item_guid,
+                    'entry': int(entry),
+                    'count': 1,
+                    'price_each': int(price),
+                    'total_price': int(price),
+                    'is_container': True,
+                })
     return out
 
 
@@ -496,6 +748,7 @@ def needs_consumables_resupply(state, self_guid, consumables_cfg, consumables_ca
         'need_drink': need_drink,
         'food_count': food_count,
         'food_target': food_target,
+        'food_min_trigger': food_min,
         'drink_count': drink_count,
         'drink_target': drink_target if mana_user else 0,
         'mana_class': mana_user,
@@ -514,6 +767,9 @@ def needs_town_service(
     explicit_sell_prices=None,
     consumables_cfg=None,
     consumables_catalog=None,
+    sell_policy=None,
+    vendor_sell_catalog=None,
+    healing_potions_catalog=None,
 ):
     """Decide whether an anchor->vendor sell/repair/resupply round-trip is warranted."""
     if not service_cfg:
@@ -525,6 +781,7 @@ def needs_town_service(
     can_repair = bool(service_cfg.get('can_repair', True))
     need_repair = can_repair and min_dur < repair_below
 
+    eff_policy = resolve_sell_policy(service_cfg, overrides=sell_policy)
     protected = set(consumables_catalog.keys()) if consumables_catalog else set()
     sellables = find_sellable_items(
         state, g, gray_prices,
@@ -533,6 +790,9 @@ def needs_town_service(
         explicit_sell_prices=explicit_sell_prices,
         protected_entries=protected,
         respect_quests=bool(service_cfg.get('respect_quests', True)),
+        sell_policy=eff_policy,
+        vendor_sell_catalog=vendor_sell_catalog,
+        healing_potions_catalog=healing_potions_catalog,
     )
     min_stacks = int(service_cfg.get('sell_min_stacks', 1))
     need_sell = (len(sellables) >= min_stacks) or (bool(bags_full) and len(sellables) > 0)
@@ -617,10 +877,23 @@ def _walk_town_path(
     return math.dist(backend.submitted_position[:3], dest_xyz[:3]) <= 0.2, traversed, 'arrived'
 
 
-def _select_vendor_consumable_offer(offers, catalog, *, want_kind, player_level, class_id=None):
-    """Pick the highest restoration-rate usable vendor offer matching want_kind ('food' or 'drink')."""
+def _select_vendor_consumable_offer(
+    offers,
+    catalog,
+    *,
+    want_kind,
+    player_level,
+    class_id=None,
+    preferred_item_id=None,
+):
+    """Pick the highest restoration-rate usable vendor offer matching want_kind ('food' or 'drink').
+
+    If `preferred_item_id` is configured on the vendor and is valid/usable at `player_level`,
+    prefer it directly; otherwise fall back to the highest restoration-rate usable offer.
+    """
     from agent_wow_consumables import _class_allowed
 
+    pref_id = int(preferred_item_id) if preferred_item_id else None
     best = None
     best_key = None
     for off in offers:
@@ -649,6 +922,8 @@ def _select_vendor_consumable_offer(offers, catalog, *, want_kind, player_level,
             rate = float(meta['mana_per_sec'])
         else:
             continue
+        if pref_id is not None and entry == pref_id:
+            return dict(off, meta=meta)
         key = (rate, int(meta.get('required_level') or 0), int(meta.get('item_level') or 0), -int(off['price']))
         if best_key is None or key > best_key:
             best_key = key
@@ -668,6 +943,8 @@ def _buy_consumables_from_vendor(
     save_fn,
     clock=time.monotonic,
     sleep=time.sleep,
+    preferred_food_item_id=None,
+    preferred_drink_item_id=None,
 ):
     """Buy highest-rate usable food (and drink for mana classes) up to target_count."""
     from agent_wow_consumables import count_usable_consumables, is_mana_class
@@ -676,6 +953,8 @@ def _buy_consumables_from_vendor(
     g = str(self_guid)
     min_reserve = int(resupply.get('min_copper_reserve', 50000))
     reserve_slots = int(resupply.get('reserve_bag_slots', 4))
+    emergency_food = max(0, int(resupply.get('emergency_food_count', 20)))
+    emergency_drink = max(0, int(resupply.get('emergency_drink_count', 20)))
     purchases = report.setdefault('purchases', [])
 
     state = backend.drain()
@@ -686,16 +965,20 @@ def _buy_consumables_from_vendor(
     food_target = int(resupply.get('food_target_count', 40))
     food_now = count_usable_consumables(state, g, catalog, kind='food')
     if food_target > food_now:
-        plans.append(('food', food_target))
+        plans.append(('food', food_target, preferred_food_item_id, emergency_food))
     if is_mana_class(me):
         drink_target = int(resupply.get('drink_target_count', 40))
         drink_now = count_usable_consumables(state, g, catalog, kind='drink')
         if drink_target > drink_now:
-            plans.append(('drink', drink_target))
+            plans.append(('drink', drink_target, preferred_drink_item_id, emergency_drink))
 
     warning = None
-    for want_kind, target_count in plans:
-        offer = _select_vendor_consumable_offer(offers, catalog, want_kind=want_kind, player_level=lv, class_id=cid)
+    for want_kind, target_count, pref_id, emergency_floor in plans:
+        offer = _select_vendor_consumable_offer(
+            offers, catalog,
+            want_kind=want_kind, player_level=lv, class_id=cid,
+            preferred_item_id=pref_id,
+        )
         if not offer:
             warning = warning or f'no_vendor_{want_kind}_offer'
             continue
@@ -724,7 +1007,8 @@ def _buy_consumables_from_vendor(
                 for _, _, ig in carried
                 if (by_guid.get(ig) or {}).get('entry') == entry
             )
-            if partial_room < buy_count and free_slots <= reserve_slots:
+            eff_reserve = 0 if cur_count < emergency_floor else reserve_slots
+            if partial_room < buy_count and free_slots <= eff_reserve:
                 warning = warning or 'buy_bag_reserve_reached'
                 break
 
@@ -794,6 +1078,72 @@ def _buy_consumables_from_vendor(
     return warning
 
 
+ARROW_ENTRY = 11285
+
+
+def arrow_count(state, self_guid):
+    carried, _ = carried_item_slots(state, str(self_guid))
+    guids = {guid for _, _, guid in carried}
+    return sum(int(o.get('stack_count') or 0) for o in state.get('visible_objects', ())
+               if o.get('guid') in guids and o.get('entry') == ARROW_ENTRY
+               and str(o.get('owner_guid')) == str(self_guid) and o.get('stack_transmitted') is True)
+
+
+def equip_arrows(backend, self_guid, *, clock=time.monotonic, sleep=time.sleep):
+    state = backend.drain()
+    if not _is_safe_idle(state, self_guid) or not arrow_count(state, self_guid):
+        return 'arrows_missing_or_unsafe'
+    if state['self'].get('ammo_id') == ARROW_ENTRY:
+        return None
+    reply = backend.rpc('bridge.set_ammo', {'item': ARROW_ENTRY})
+    if 'error' in reply:
+        return 'set_ammo_rpc_rejected'
+    until = clock() + 4.0
+    while clock() < until:
+        state = backend.drain()
+        if not _is_safe_idle(state, self_guid):
+            return 'unsafe_while_equipping_arrows'
+        if state['self'].get('ammo_id') == ARROW_ENTRY:
+            return None
+        sleep(.12)
+    return 'equipped_ammo_unconfirmed'
+
+
+def _stock_arrows(backend, guid, offers, self_guid, target, report, *, clock, sleep):
+    offer = next((o for o in offers if o['item'] == ARROW_ENTRY and not o['extended']
+                  and o['stock'] != 0 and o['price'] > 0), None)
+    for _ in range(25):
+        state = backend.drain()
+        count = arrow_count(state, self_guid)
+        if count >= target:
+            return equip_arrows(backend, self_guid, clock=clock, sleep=sleep)
+        if offer is None:
+            return 'no_reviewed_arrow_offer'
+        money = read_coinage(state, self_guid)
+        if not _is_safe_idle(state, self_guid) or money is None or money - offer['price'] < 50000:
+            return 'arrow_buy_unsafe_or_copper_reserve'
+        row = {'kind': 'ammo', 'item': ARROW_ENTRY, 'count_before': count, 'confirmed': False}
+        report['purchases'].append(row)
+        reply = backend.rpc('bridge.buy_item', {'vendorGuid': guid, 'item': ARROW_ENTRY,
+                                               'vendorSlot': offer['slot'], 'count': 1})
+        if 'error' in reply:
+            return 'arrow_buy_rpc_rejected'
+        until = clock() + 4.0
+        while clock() < until:
+            state = backend.drain()
+            if not _is_safe_idle(state, self_guid):
+                return 'unsafe_while_buying_arrows'
+            after = arrow_count(state, self_guid)
+            if after >= count + offer['buy_count'] and read_coinage(state, self_guid) == money - offer['price']:
+                row.update(confirmed=True, count_after=after)
+                report['copper_spent'] += offer['price']
+                break
+            sleep(.12)
+        else:
+            return 'arrow_buy_unconfirmed_no_retry'
+    return 'arrow_buy_budget_exhausted'
+
+
 def run_town_service(
     backend,
     service_cfg,
@@ -805,6 +1155,9 @@ def run_town_service(
     explicit_sell_prices=None,
     consumables_cfg=None,
     consumables_catalog=None,
+    sell_policy=None,
+    vendor_sell_catalog=None,
+    healing_potions_catalog=None,
     assess_path_fn=None,
     record_move_fn=None,
     checkpoint_fn=None,
@@ -813,6 +1166,7 @@ def run_town_service(
     force=False,
     force_resupply=False,
     bags_full=False,
+    arrow_target=0,
     run_id='town',
 ):
     """Execute anchor -> vendor -> sell + repair -> optional supply_vendor resupply -> anchor."""
@@ -855,6 +1209,8 @@ def run_town_service(
     if math.dist(here, anchor_xyz) > 0.25:
         return finish('skipped_not_at_anchor', anchor_dist=round(math.dist(here, anchor_xyz), 3))
 
+    eff_policy = resolve_sell_policy(service_cfg, overrides=sell_policy)
+    report['sell_profile'] = eff_policy['profile']
     needed, need_detail = needs_town_service(
         state, g, service_cfg, prices,
         bags_full=bags_full,
@@ -862,9 +1218,13 @@ def run_town_service(
         explicit_sell_prices=explicit_sell_prices,
         consumables_cfg=consumables_cfg,
         consumables_catalog=consumables_catalog,
+        sell_policy=eff_policy,
+        vendor_sell_catalog=vendor_sell_catalog,
+        healing_potions_catalog=healing_potions_catalog,
     )
     report['trigger'] = need_detail
-    if not force and not force_resupply and not needed:
+    need_arrows = arrow_target > 0 and (arrow_count(state, g) < arrow_target or state['self'].get('ammo_id') != ARROW_ENTRY)
+    if not force and not force_resupply and not needed and not need_arrows:
         return finish('skipped_not_needed', returned_to_anchor=True)
 
     money_start = read_coinage(state, g)
@@ -934,7 +1294,7 @@ def run_town_service(
         if not inv_confirmed:
             return finish('aborted_vendor_inventory_unconfirmed')
 
-        # 1. Sell verified gray junk (+ white trash / stage extras / explicit cleanup) FIRST to earn copper & free slots.
+        # 1. Sell verified gray junk (+ configured sell_profile buckets / white trash / explicit cleanup) FIRST.
         protected = set(consumables_catalog.keys()) if consumables_catalog else set()
         sell_items = find_sellable_items(
             state, g, prices,
@@ -943,6 +1303,9 @@ def run_town_service(
             explicit_sell_prices=explicit_sell_prices,
             protected_entries=protected,
             respect_quests=bool(service_cfg.get('respect_quests', True)),
+            sell_policy=eff_policy,
+            vendor_sell_catalog=vendor_sell_catalog,
+            healing_potions_catalog=healing_potions_catalog,
         )
         report['sell_candidates'] = len(sell_items)
         sell_stopped_reason = None
@@ -1060,7 +1423,8 @@ def run_town_service(
         resupply_warning = None
         state = backend.drain()
         need_resup_now, _ = needs_consumables_resupply(state, g, consumables_cfg, consumables_catalog)
-        if (need_resup_now or force_resupply) and consumables_cfg and consumables_cfg.get('enabled') and consumables_catalog:
+        do_food = (need_resup_now or force_resupply) and consumables_cfg and consumables_cfg.get('enabled') and consumables_catalog
+        if do_food or need_arrows:
             sup_cfg = service_cfg.get('supply_vendor')
             sup_vendor_guid = str(vendor['guid'])
             sup_offers = main_offers
@@ -1116,13 +1480,26 @@ def run_town_service(
                         resupply_warning = f'supply_vendor_not_unique:{len(sv_list)}'
                 else:
                     resupply_warning = f'aborted_walk_to_supply_vendor:{reason_sup}'
-            if not resupply_warning and sup_offers:
+            vendor_warning = resupply_warning
+            if do_food and not vendor_warning and sup_offers:
+                pref_food = (sup_cfg or {}).get('food_item_id') or service_cfg.get('food_item_id')
+                pref_drink = (sup_cfg or {}).get('drink_item_id') or service_cfg.get('drink_item_id')
                 resupply_warning = _buy_consumables_from_vendor(
                     backend, sup_vendor_guid, sup_offers,
                     self_guid=g, consumables_cfg=consumables_cfg,
                     catalog=consumables_catalog, report=report,
                     save_fn=save, clock=clock, sleep=sleep,
+                    preferred_food_item_id=pref_food,
+                    preferred_drink_item_id=pref_drink,
                 )
+            if need_arrows:
+                if sup_offers and not vendor_warning:
+                    arrow_warning = _stock_arrows(backend, sup_vendor_guid, sup_offers, g, arrow_target,
+                                                  report, clock=clock, sleep=sleep)
+                else:
+                    arrow_warning = vendor_warning or 'arrow_vendor_unconfirmed'
+                report['arrow_warning'] = arrow_warning
+                resupply_warning = resupply_warning or arrow_warning
         if resupply_warning:
             report['resupply_warning'] = resupply_warning
 
@@ -1162,8 +1539,16 @@ def main():
     parser.add_argument('--char-guid', default=None)
     parser.add_argument('--force', action='store_true', help='Visit vendor even if below sell/repair thresholds')
     parser.add_argument('--resupply', action='store_true', help='Force consumables resupply visit')
+    parser.add_argument('--arrow-target', type=int, choices=range(1, 1001), metavar='1..1000', default=0,
+                        help='Restock and equip Jagged Arrows at the configured supply vendor')
+    parser.add_argument('--food-target-count', type=int, default=None,
+                        help='Override consumables.resupply.food_target_count (target carried food count)')
+    parser.add_argument('--food-min-trigger-count', type=int, default=None,
+                        help='Override consumables.resupply.food_min_trigger_count (resupply trigger threshold; must be <= food_target_count)')
+    parser.add_argument('--sell-profile', choices=sorted(SELL_PROFILES.keys()), default=None,
+                        help='Override stage town_service.sell_profile (conservative / aggressive_leveling / aggressive_leveling_full)')
     parser.add_argument('--sell-all-non-protected', action='store_true',
-                        help='One-shot cleanup: sell all SellPrice>0 bag items except Hearthstone and usable consumables')
+                        help='One-shot cleanup: sell all SellPrice>0 bag items except hard-protected items (Hearthstone, mounts, blues/purples, quests, consumables, highest healing potion)')
     args = parser.parse_args()
 
     if os.name == 'nt':
@@ -1180,6 +1565,13 @@ def main():
     report_path = ROOT / f'results/pure_network/town_service_{args.run_id}.json'
     if report_path.exists():
         raise SystemExit(f'report already exists: {report_path}')
+
+    import fcntl
+    owner_lock = (ROOT / '.cache/level15_chain.lock').open('a+')
+    try:
+        fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        parser.error('game session owner lock is already held')
 
     # Pre-run DB & process ownership check (same discipline as leveling_rectangle.py start).
     win_py = os.environ.get('AGENT_WOW_WIN_PYTHON', '/mnt/c/APP/Python/python.exe')
@@ -1211,8 +1603,18 @@ def main():
     hostile = hostile_entries_from_rows(world_rows)
     gray_prices = load_gray_prices(spec.get('gray_price_file'))
     white_trash_prices = load_white_trash_prices(spec.get('white_vendor_trash_file')) if spec.get('white_vendor_trash_file') else None
-    from agent_wow_consumables import load_consumables_catalog, resolve_consumables_config
-    consumables_cfg = resolve_consumables_config(spec.get('consumables'))
+    from agent_wow_consumables import apply_food_resupply_overrides, load_consumables_catalog, resolve_consumables_config
+    raw_consumables = spec.get('consumables')
+    if args.food_target_count is not None or args.food_min_trigger_count is not None:
+        try:
+            raw_consumables = apply_food_resupply_overrides(
+                raw_consumables,
+                food_target_count=args.food_target_count,
+                food_min_trigger_count=args.food_min_trigger_count,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    consumables_cfg = resolve_consumables_config(raw_consumables)
     if args.resupply:
         consumables_cfg['enabled'] = True
         consumables_cfg.setdefault('resupply', {})['enabled'] = True
@@ -1229,7 +1631,7 @@ def main():
             f"sql=f'SELECT DISTINCT ii.itemEntry,t.SellPrice FROM `{{cdb}}`.character_inventory ci "
             f"JOIN `{{cdb}}`.item_instance ii ON ci.item=ii.guid "
             f"JOIN `{{wdb}}`.item_template t ON t.entry=ii.itemEntry "
-            f"WHERE ci.guid={int(char_guid)} AND NOT (ci.bag=0 AND ci.slot<23) AND t.SellPrice>0;';"
+            f"WHERE ci.guid={int(char_guid)} AND NOT (ci.bag=0 AND ci.slot<23) AND t.SellPrice>0 AND t.class<>6;';"
             "out=subprocess.check_output([MYSQL,'-h',h,'-P',p,'-u',u,'-N','-B','-e',sql],env=dict(os.environ,MYSQL_PWD=pw),text=True);"
             "print(json.dumps({int(l.split()[0]):int(l.split()[1]) for l in out.splitlines() if l.strip()}))"
         )
@@ -1274,16 +1676,23 @@ def main():
             explicit_sell_prices=explicit_sell_prices,
             consumables_cfg=consumables_cfg,
             consumables_catalog=consumables_catalog,
+            sell_policy=resolve_sell_policy(service_cfg, profile_override=args.sell_profile),
             assess_path_fn=assess_path,
             record_move_fn=report['moves'].append,
             checkpoint_fn=save,
             force=args.force,
             force_resupply=args.resupply,
+            arrow_target=args.arrow_target,
             run_id=args.run_id,
         )
         report['town_service'] = svc
         if not svc.get('returned_to_anchor') or math.dist(b.submitted_position[:3], anchor[:3]) > 0.2:
             raise RuntimeError(f"did not return cleanly to anchor: {svc.get('return_warning')}")
+        if args.arrow_target:
+            state = b.drain()
+            report['ammo_after'] = {'entry': state['self'].get('ammo_id'), 'count': arrow_count(state, char_guid)}
+            if report['ammo_after']['entry'] != ARROW_ENTRY or report['ammo_after']['count'] < args.arrow_target:
+                report['arrow_verification_failure'] = svc.get('arrow_warning') or 'stock_or_equipment_unconfirmed'
 
         # Wait full HP and safe65 at anchor before logout.
         heal_until = time.monotonic() + 60.0
@@ -1309,9 +1718,11 @@ def main():
         save()
 
     print(json.dumps({
-        k: report.get(k) for k in ('run_id', 'status', 'error', 'safe65', 'town_service')
+        k: report.get(k) for k in ('run_id', 'status', 'error', 'safe65', 'ammo_after', 'arrow_verification_failure', 'town_service')
     }, ensure_ascii=False, indent=2))
-    raise SystemExit(0 if report.get('safe65') and not report.get('error') else 1)
+    ending = report.get('session_ending') or {}
+    raise SystemExit(0 if report.get('safe65') and not report.get('error') and not report.get('arrow_verification_failure')
+                     and ending.get('closed_after') == 'logout' and ending.get('transport_closed') else 1)
 
 
 if __name__ == '__main__':

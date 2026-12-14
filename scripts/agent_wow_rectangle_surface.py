@@ -19,6 +19,15 @@ def surface_prefix(path, origin, budget):
     return prefix
 
 
+def melee_surface_prefix(path, origin, target, budget):
+    """Stop at the first grounded contact sample, or don't approach at all."""
+    prefix = surface_prefix(path, origin, budget)
+    for index, point in enumerate(prefix):
+        if math.dist(tuple(point[axis] for axis in 'xyz'), target) <= 5.0:
+            return prefix[:index + 1]
+    return []
+
+
 class ProjectionFailures:
     def __init__(self):
         self._keys = set()

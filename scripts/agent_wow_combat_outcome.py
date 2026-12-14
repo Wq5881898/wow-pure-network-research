@@ -7,6 +7,8 @@ selection in an earlier encounter with the same respawned GUID.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from bisect import bisect_right
+from agent_wow_attackers import indexed_attackers
 
 
 @dataclass(frozen=True)
@@ -49,9 +51,12 @@ class CombatOutcome:
         reasons = []
         target = next((o for o in state.get('visible_objects', [])
                        if o['guid'] == self.target_guid), None)
+        indexed = indexed_attackers(state, me.get('guid', '9'))
+        log = state.get('event_log', [])
         if fresh:
             # Raw transmitted fields, not summary creation-default health=0.
-            for event in state.get('event_log', []):
+            suffix = bisect_right(log, self.baseline, key=lambda e: e['sequence']) if indexed is not None else 0
+            for event in (log[suffix:] if indexed is not None else log):
                 seq = event['sequence']
                 if not self.baseline < seq <= cursor:
                     continue
@@ -70,8 +75,8 @@ class CombatOutcome:
         # never suppresses the extra-attacker or actual100 protection.
         # Do not lose a directed second attacker just because its object has
         # dropped out of visibility. Only an explicit stop/death clears it.
-        attackers = set()
-        for event in sorted(state.get('event_log', []), key=lambda e: e['sequence']):
+        attackers = set(indexed[0]) if indexed is not None else set()
+        for event in (() if indexed is not None else sorted(log, key=lambda e: e['sequence'])):
             if event['sequence'] > cursor:
                 continue
             attack = event.get('attack') or {}

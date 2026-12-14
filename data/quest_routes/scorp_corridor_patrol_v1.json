@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "map": 1,
+  "entry": 3126,
+  "note": "Corridor-reusing patrol: the runner follows the prevalidated ground path instead of re-running nav per leg. Cycle starts at C because the character starts near C.",
+  "legs": [
+    {"destination": [371.599, -3984.99, 32.4619], "corridor": "results/pure_network/fc_scorp_C_B_20261112.json", "label": "C_to_B"},
+    {"destination": [356.249, -3882.48, 32.9627], "corridor": "results/pure_network/fc_scorp_B_A_20261112.json", "label": "B_to_A"},
+    {"destination": [371.599, -3984.99, 32.4619], "corridor": "results/pure_network/fc_scorp_A_B_20261112.json", "label": "A_to_B"},
+    {"destination": [322.829, -4036.32, 33.4008], "corridor": "results/pure_network/fc_scorp_B_C_20261112.json", "label": "B_to_C"},
+    {"destination": [371.599, -3984.99, 32.4619], "corridor": "results/pure_network/fc_scorp_C_B_20261112.json", "label": "C_to_B"},
+    {"destination": [356.249, -3882.48, 32.9627], "corridor": "results/pure_network/fc_scorp_B_A_20261112.json", "label": "B_to_A"}
+  ],
+  "hunt_goal": [356.249, -3882.48, 32.9627],
+  "hunt_area_radius": 220,
+  "return_goal": [303.432, -3686.16, 27.4999],
+  "escape_anchors": [[303.432, -3686.16, 27.4999]],
+  "targets": {"3126": [7, 8], "3100": [8, 8]},
+  "source": {
+    "corridors": "results/pure_network/fc_scorp_{outbound,A_B,B_C,C_B,B_A}_20261112.json",
+    "validation": "each corridor passed guarded nav plus prepare_return offline; runtime re-checks combat state",
+    "boundary": "Offline geometry is not proof of a live safe path; the runner keeps its own recovery and stops on unknown state."
+  }
+}

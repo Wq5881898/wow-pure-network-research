@@ -41,6 +41,9 @@ DEFAULT_CONSUMABLES_CONFIG = {
     'max_consumes_per_recovery': 2,
     'stand_confirm_timeout_seconds': 0.25,
     'allow_dual_consumable': True,
+    'emergency_potion_enabled': True,
+    'emergency_potion_hp_ratio': 0.05,
+    'emergency_potion_cooldown_seconds': 62.0,
     'resupply': {
         'enabled': False,
         'food_target_count': 100,
@@ -49,6 +52,9 @@ DEFAULT_CONSUMABLES_CONFIG = {
         'drink_min_trigger_count': 25,
         'reserve_bag_slots': 4,
         'min_copper_reserve': 50000,
+        'field_return_food_count': 0,
+        'emergency_food_count': 20,
+        'emergency_drink_count': 20,
     },
 }
 
@@ -78,6 +84,105 @@ def load_consumables_catalog(path=None):
                 out[entry] = dict(v, entry=entry)
     _CATALOG_CACHE[key] = out
     return out
+
+
+def _parse_non_negative_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f'{name} must be a non-negative integer, got {value!r}')
+    return int(value)
+
+
+def default_food_min_trigger_count(food_target_count):
+    """Compute a linked resupply trigger threshold for a given food_target_count.
+
+    Keeps a 1-stack (20) buffer for large targets (>=80: 100->80, 160->140, 200->180)
+    and 75% (at least 1) for smaller positive targets, or 0 when target is 0.
+    """
+    target = _parse_non_negative_int(food_target_count, 'food_target_count')
+    if target == 0:
+        return 0
+    return min(target, max(1, target - 20, (target * 3) // 4))
+
+
+def validate_food_resupply_counts(resupply):
+    """Validate food_target_count / food_min_trigger_count in a consumables.resupply dict."""
+    issues = []
+    if not isinstance(resupply, dict):
+        return ['consumables.resupply must be an object']
+    target_val = None
+    min_val = None
+    if 'food_target_count' in resupply:
+        raw_t = resupply['food_target_count']
+        if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t < 0:
+            issues.append(f'consumables.resupply.food_target_count must be a non-negative integer: {raw_t!r}')
+        else:
+            target_val = int(raw_t)
+    if 'food_min_trigger_count' in resupply:
+        raw_m = resupply['food_min_trigger_count']
+        if isinstance(raw_m, bool) or not isinstance(raw_m, int) or raw_m < 0:
+            issues.append(f'consumables.resupply.food_min_trigger_count must be a non-negative integer: {raw_m!r}')
+        else:
+            min_val = int(raw_m)
+    if min_val is not None:
+        eff_target = (
+            target_val
+            if target_val is not None
+            else int(DEFAULT_CONSUMABLES_CONFIG['resupply']['food_target_count'])
+        )
+        if min_val > eff_target:
+            issues.append(
+                f'consumables.resupply.food_min_trigger_count ({min_val}) must be <= food_target_count ({eff_target})'
+            )
+    return issues
+
+
+def apply_food_resupply_overrides(raw_cfg=None, *, food_target_count=None, food_min_trigger_count=None):
+    """Return a copy of consumables config with validated food resupply overrides applied.
+
+    When only food_target_count is overridden, food_min_trigger_count is automatically linked
+    so it never exceeds food_target_count and lifts low stage triggers to a top-up-on-return floor.
+    """
+    cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    resupply = dict(cfg.get('resupply') or {}) if isinstance(cfg.get('resupply'), dict) else {}
+    target = (
+        _parse_non_negative_int(food_target_count, 'food_target_count')
+        if food_target_count is not None
+        else None
+    )
+    min_trig = (
+        _parse_non_negative_int(food_min_trigger_count, 'food_min_trigger_count')
+        if food_min_trigger_count is not None
+        else None
+    )
+
+    default_resupply = DEFAULT_CONSUMABLES_CONFIG['resupply']
+    existing_target = resupply.get('food_target_count', default_resupply['food_target_count'])
+    existing_min = resupply.get('food_min_trigger_count', default_resupply['food_min_trigger_count'])
+
+    if target is not None and min_trig is not None:
+        if min_trig > target:
+            raise ValueError(
+                f'food_min_trigger_count ({min_trig}) must be <= food_target_count ({target})'
+            )
+        resupply['food_target_count'] = target
+        resupply['food_min_trigger_count'] = min_trig
+    elif target is not None:
+        resupply['food_target_count'] = target
+        linked_default = default_food_min_trigger_count(target)
+        if not isinstance(existing_min, bool) and isinstance(existing_min, int) and 0 <= existing_min <= target:
+            resupply['food_min_trigger_count'] = max(int(existing_min), linked_default)
+        else:
+            resupply['food_min_trigger_count'] = linked_default
+    elif min_trig is not None:
+        eff_target = _parse_non_negative_int(existing_target, 'food_target_count')
+        if min_trig > eff_target:
+            raise ValueError(
+                f'food_min_trigger_count ({min_trig}) must be <= food_target_count ({eff_target})'
+            )
+        resupply['food_min_trigger_count'] = min_trig
+
+    cfg['resupply'] = resupply
+    return cfg
 
 
 def resolve_consumables_config(raw_cfg=None, *, enabled_override=None):
@@ -197,6 +302,45 @@ def count_usable_consumables(state, self_guid, catalog, *, kind='food', player_l
     return sum(r['count'] for r in items)
 
 
+def needs_field_consumables_return(
+    state,
+    self_guid,
+    consumables_cfg,
+    catalog,
+    *,
+    initial_food_count=None,
+    kills=0,
+    has_funds=True,
+    player_level=None,
+    class_id=None,
+):
+    """Return (True, detail) when field grinding should safely return to camp to resupply exhausted food/drink."""
+    if not isinstance(consumables_cfg, dict) or not consumables_cfg.get('enabled'):
+        return False, {'enabled': False}
+    resupply = consumables_cfg.get('resupply') or {}
+    if not resupply.get('enabled'):
+        return False, {'enabled': False}
+    if not has_funds:
+        return False, {'enabled': True, 'has_funds': False}
+    food_trigger = int(resupply.get('field_return_food_count', 0))
+    if food_trigger < 0:
+        return False, {'enabled': True, 'disabled_by_threshold': True}
+    food_count = count_usable_consumables(
+        state, self_guid, catalog or {}, kind='food', player_level=player_level, class_id=class_id,
+    )
+    food_exhausted = food_count <= food_trigger
+    progressed = (initial_food_count is None) or (int(initial_food_count) > food_trigger) or (int(kills) >= 1)
+    should_return = bool(food_exhausted and progressed)
+    return should_return, {
+        'enabled': True,
+        'food_count': food_count,
+        'field_return_food_count': food_trigger,
+        'initial_food_count': initial_food_count,
+        'kills': int(kills),
+        'has_funds': bool(has_funds),
+    }
+
+
 def select_best_consumable(state, self_guid, catalog, *, want_kind='food', player_level=None, class_id=None):
     """Choose highest-rate / highest-level usable item; break ties by smallest stack first."""
     items = scan_carried_consumables(state, self_guid, catalog, player_level=player_level, class_id=class_id)
@@ -212,6 +356,60 @@ def select_best_consumable(state, self_guid, catalog, *, want_kind='food', playe
     else:
         return None
     return min(pool, key=key) if pool else None
+
+
+def select_best_healing_potion(state, self_guid, healing_potions_catalog, *, player_level=None, class_id=None):
+    """Choose highest-heal / highest-level usable healing potion in bags; tie-break by smallest stack."""
+    if not healing_potions_catalog:
+        return None
+    from agent_wow_town_service import carried_item_slots
+
+    g = str(self_guid)
+    me = (state or {}).get('self') or {}
+    lv = int(player_level if player_level is not None else (me.get('level') or 0))
+    if lv <= 0:
+        return None
+    cid = int(class_id if class_id is not None else (me.get('class_id') or (((me.get('bytes0') or 0) >> 8) & 0xFF)))
+
+    slots, _ = carried_item_slots(state, g)
+    by_guid = {str(o.get('guid')): o for o in (state or {}).get('visible_objects', [])}
+    pool = []
+    for bag, slot, item_guid in slots:
+        obj = by_guid.get(item_guid)
+        if not obj or obj.get('type_id') != 1:
+            continue
+        if str(obj.get('owner_guid')) != g:
+            continue
+        if obj.get('stack_transmitted') is not True:
+            continue
+        count = obj.get('stack_count')
+        entry = obj.get('entry')
+        if not isinstance(count, int) or count <= 0 or entry not in healing_potions_catalog:
+            continue
+        meta = healing_potions_catalog[entry]
+        if int(meta.get('required_level') or 0) > lv:
+            continue
+        if not _class_allowed(meta, cid):
+            continue
+        pool.append({
+            'bag': int(bag),
+            'slot': int(slot),
+            'item_guid': str(item_guid),
+            'entry': int(entry),
+            'count': int(count),
+            'name': meta.get('name', str(entry)),
+            'spell_id': int(meta['spell_id']),
+            'required_level': int(meta.get('required_level') or 0),
+            'item_level': int(meta.get('item_level') or 0),
+            'min_heal': int(meta.get('min_heal') or 0),
+            'max_heal': int(meta.get('max_heal') or 0),
+        })
+    if not pool:
+        return None
+    return min(
+        pool,
+        key=lambda r: (-r['max_heal'], -r['required_level'], -r['item_level'], r['count'], r['bag'], r['slot']),
+    )
 
 
 def nearby_hostile_threat(state, here, hostile_entries, *, radius=14.0):
@@ -245,14 +443,20 @@ class ConsumablesController:
         self_guid='9',
         config=None,
         catalog=None,
+        healing_potions_catalog=None,
         hostile_entries=None,
         clock=time.monotonic,
         sleep=time.sleep,
     ):
+        from agent_wow_town_service import load_healing_potions_catalog
+
         self.backend = backend
         self.self_guid = str(self_guid)
         self.cfg = resolve_consumables_config(config)
         self.catalog = load_consumables_catalog() if catalog is None else catalog
+        self.healing_potions_catalog = (
+            load_healing_potions_catalog() if healing_potions_catalog is None else healing_potions_catalog
+        )
         self.hostile_entries = set(hostile_entries or ())
         self.clock = clock
         self.sleep = sleep
@@ -264,6 +468,7 @@ class ConsumablesController:
         self._cast_count = 0
         self._active_auras = {}  # slot -> {'spell': int, 'expires': float}
         self._last_cast_failure_seq = 0
+        self._last_emergency_potion_at = -1e9
 
         self.stats = {
             'enabled': bool(self.cfg['enabled']),
@@ -271,6 +476,8 @@ class ConsumablesController:
             'eats_confirmed': 0,
             'drinks_dispatched': 0,
             'drinks_confirmed': 0,
+            'potions_dispatched': 0,
+            'potions_by_entry': {},
             'early_stands_reached_target': 0,
             'emergency_stands_threat': 0,
             'emergency_stands_combat': 0,
@@ -326,7 +533,7 @@ class ConsumablesController:
         now = self.clock()
         return any(v['spell'] in self._drink_spells and v['expires'] > now for v in self._active_auras.values())
 
-    def targets_satisfied(self, state, *, target_hp_ratio):
+    def targets_satisfied(self, state, *, target_hp_ratio, target_mana_ratio=None):
         me = (state or {}).get('self') or {}
         max_hp = int(me.get('max_health') or 0)
         hp = int(me.get('health') or 0)
@@ -337,7 +544,7 @@ class ConsumablesController:
             return False
         if self.enabled and is_mana_class(me):
             mana, max_mana = current_mana_pair(me)
-            stop_mana = float(self.cfg.get('stop_mana_ratio', 0.85))
+            stop_mana = float(self.cfg.get('stop_mana_ratio', 0.85) if target_mana_ratio is None else target_mana_ratio)
             if max_mana > 0 and mana < max_mana * stop_mana:
                 return False
         return True
@@ -389,19 +596,76 @@ class ConsumablesController:
             self.stats['drinks_dispatched'] += 1
         return True, seq_before, reply
 
-    def new_recovery_session(self, *, target_hp_ratio):
-        return _RecoverySession(self, target_hp_ratio=target_hp_ratio)
+    def maybe_use_emergency_potion(self, state, *, reason='combat_emergency'):
+        """Drink the highest-tier usable healing potion when alive and HP <= emergency_potion_hp_ratio (default 5%)."""
+        if not self.cfg.get('emergency_potion_enabled', True) or not self.healing_potions_catalog:
+            return None
+        me = (state or {}).get('self') or {}
+        if me.get('ghost'):
+            return None
+        hp = int(me.get('health') or 0)
+        max_hp = int(me.get('max_health') or 0)
+        threshold = float(self.cfg.get('emergency_potion_hp_ratio', 0.05))
+        if hp <= 0 or max_hp <= 0 or threshold <= 0.0 or hp > max_hp * threshold:
+            return None
+        if state.get('errors') or not (state.get('transport_poll') or {}).get('caught_up'):
+            return None
+        now = self.clock()
+        cd = float(self.cfg.get('emergency_potion_cooldown_seconds', 62.0))
+        if now - self._last_emergency_potion_at < cd:
+            return None
+        pot = select_best_healing_potion(state, self.self_guid, self.healing_potions_catalog)
+        if pot is None:
+            return None
+        self._cast_count = (self._cast_count + 1) % 256
+        if self._cast_count == 0:
+            self._cast_count = 1
+        try:
+            reply = self.backend.rpc('bridge.use_food', {
+                'bag': int(pot['bag']),
+                'slot': int(pot['slot']),
+                'castCount': int(self._cast_count),
+                'entry': int(pot['entry']),
+                'itemGuid': str(pot['item_guid']),
+            })
+        except Exception as exc:
+            return {'dispatched': False, 'error': repr(exc), 'entry': pot['entry'], 'reason': reason}
+        if isinstance(reply, dict) and 'error' in reply:
+            return {'dispatched': False, 'reply': reply, 'entry': pot['entry'], 'reason': reason}
+        self._last_emergency_potion_at = now
+        ek = str(pot['entry'])
+        self.stats['potions_dispatched'] += 1
+        self.stats['potions_by_entry'][ek] = self.stats['potions_by_entry'].get(ek, 0) + 1
+        return {
+            'dispatched': True,
+            'entry': pot['entry'],
+            'name': pot['name'],
+            'spell_id': pot['spell_id'],
+            'hp': hp,
+            'max_hp': max_hp,
+            'hp_ratio': round(hp / max_hp, 4),
+            'reason': reason,
+            'reply': reply,
+        }
+
+    def new_recovery_session(self, *, target_hp_ratio, allow_walk_regen=False):
+        return _RecoverySession(self, target_hp_ratio=target_hp_ratio, allow_walk_regen=allow_walk_regen)
 
     def summary(self):
-        return dict(self.stats, by_entry=dict(self.stats['by_entry']))
+        return dict(
+            self.stats,
+            by_entry=dict(self.stats['by_entry']),
+            potions_by_entry=dict(self.stats['potions_by_entry']),
+        )
 
 
 class _RecoverySession:
     """Per-wait_recovery state machine preventing spam eats and guaranteeing stand-up."""
 
-    def __init__(self, ctrl: ConsumablesController, *, target_hp_ratio: float):
+    def __init__(self, ctrl: ConsumablesController, *, target_hp_ratio: float, allow_walk_regen: bool = False):
         self.ctrl = ctrl
         self.target_hp_ratio = float(target_hp_ratio)
+        self.allow_walk_regen = bool(allow_walk_regen)
         self.seated_by_us = False
         self.consumes_this_round = 0
         self.latched_failed = False
@@ -409,7 +673,44 @@ class _RecoverySession:
         self.last_dispatch_at = -1e9
         self.hp_at_seat = None
         self.mana_at_seat = None
+        self._started_food = False
+        self._started_drink = False
+        self._saw_food_aura = False
+        self._saw_drink_aura = False
         self.events = []
+
+    def _eat_threshold_ratio(self):
+        if self.target_hp_ratio >= 0.99:
+            # Anchor full-HP settle: eat whenever missing enough HP so we don't wait 30s standing
+            return 0.99
+        return min(float(self.ctrl.cfg.get('eat_below_hp_ratio', 0.72)), self.target_hp_ratio)
+
+    def _effective_stop_hp_ratio(self):
+        cfg_stop = self.ctrl.cfg.get('stop_hp_ratio')
+        if cfg_stop is not None:
+            return min(1.0, max(float(cfg_stop), self.target_hp_ratio))
+        if self.allow_walk_regen and self.target_hp_ratio < 0.99:
+            eat_ratio = self._eat_threshold_ratio()
+            return min(1.0, max(self.target_hp_ratio, round(eat_ratio + 0.10, 4)))
+        return self.target_hp_ratio
+
+    def _is_actively_eating(self, state):
+        if self.in_flight is not None and self.in_flight['kind'] in ('food', 'both'):
+            return True
+        if self.ctrl.has_active_food_aura():
+            return True
+        if self.seated_by_us and self._started_food and not self._saw_food_aura:
+            return current_stand_state((state or {}).get('self')) == UNIT_STAND_STATE_SIT
+        return False
+
+    def _is_actively_drinking(self, state):
+        if self.in_flight is not None and self.in_flight['kind'] in ('drink', 'both'):
+            return True
+        if self.ctrl.has_active_drink_aura():
+            return True
+        if self.seated_by_us and self._started_drink and not self._saw_drink_aura:
+            return current_stand_state((state or {}).get('self')) == UNIT_STAND_STATE_SIT
+        return False
 
     def poll_interval(self):
         if self.seated_by_us or self.in_flight is not None:
@@ -491,9 +792,33 @@ class _RecoverySession:
         """
         self.ctrl.update(state)
         self._check_in_flight(state)
+        if self.ctrl.has_active_food_aura():
+            self._saw_food_aura = True
+        if self.ctrl.has_active_drink_aura():
+            self._saw_drink_aura = True
 
         # 1. Check if recovery targets are now met -> stand up immediately!
-        if self.ctrl.targets_satisfied(state, target_hp_ratio=self.target_hp_ratio):
+        # Hysteresis:
+        #   - When allow_walk_regen is enabled (post-kill / field-leash recovery, non-anchor):
+        #     if not actively eating/drinking, hp >= eat_below_hp_ratio (and mana >= drink_below_mana_ratio)
+        #     immediately returns True (0s standing dead-zone wait; regenerate while moving to next spawn).
+        #     Once eating/drinking starts, stay seated until stop_hp_ratio / stop_mana_ratio, then stand immediately.
+        #   - In strict mode (anchor 1.0 settle or pre-pull safety gate):
+        #     always require target_hp_ratio (or stop_hp_ratio while actively eating).
+        eat_ratio = self._eat_threshold_ratio()
+        stop_hp = self._effective_stop_hp_ratio()
+        drink_ratio = float(self.ctrl.cfg.get('drink_below_mana_ratio', 0.65))
+        stop_mana = float(self.ctrl.cfg.get('stop_mana_ratio', 0.85))
+        active_food = self._is_actively_eating(state)
+        active_drink = self._is_actively_drinking(state)
+        if self.allow_walk_regen and self.ctrl.enabled and self.target_hp_ratio < 0.99:
+            req_hp = stop_hp if active_food else eat_ratio
+            req_mana = stop_mana if active_drink else drink_ratio
+        else:
+            req_hp = stop_hp if active_food else self.target_hp_ratio
+            req_mana = stop_mana
+
+        if self.ctrl.targets_satisfied(state, target_hp_ratio=req_hp, target_mana_ratio=req_mana):
             self._finish_seated(state, reason='reached_target', confirm=True)
             return True
 
@@ -518,30 +843,40 @@ class _RecoverySession:
         if max_hp <= 0:
             return False
 
-        # Determine HP & Mana needs
-        eat_ratio = min(float(self.ctrl.cfg.get('eat_below_hp_ratio', 0.72)), self.target_hp_ratio)
+        # Determine HP & Mana needs.
+        # For field recovery (<0.99), dropping below eat_below_hp_ratio / drink_below_mana_ratio
+        # is the single authoritative trigger (no secondary min_missing_hp/mana block creating a dead zone).
+        # For anchor full-HP settle (>=0.99), retain min_missing_hp_for_food to avoid wasting food on tiny scratches.
         if self.target_hp_ratio >= 0.99:
-            # Anchor full-HP settle: eat whenever missing enough HP so we don't wait 30s standing
-            eat_ratio = 0.99
-        missing_hp = max(0, int(math.ceil(max_hp * self.target_hp_ratio)) - hp)
-        need_food = (
-            not self.ctrl.has_active_food_aura()
-            and hp < max_hp * eat_ratio
-            and missing_hp >= int(self.ctrl.cfg.get('min_missing_hp_for_food', 120))
-        )
+            missing_hp = max(0, int(math.ceil(max_hp * self.target_hp_ratio)) - hp)
+            need_food = (
+                not self.ctrl.has_active_food_aura()
+                and hp < max_hp * eat_ratio
+                and missing_hp >= int(self.ctrl.cfg.get('min_missing_hp_for_food', 120))
+            )
+        else:
+            need_food = (
+                not self.ctrl.has_active_food_aura()
+                and hp < max_hp * eat_ratio
+            )
 
         need_drink = False
         if is_mana_class(me):
             mana, max_mana = current_mana_pair(me)
-            drink_ratio = float(self.ctrl.cfg.get('drink_below_mana_ratio', 0.65))
-            stop_mana = float(self.ctrl.cfg.get('stop_mana_ratio', 0.85))
-            missing_mana = max(0, int(math.ceil(max_mana * stop_mana)) - mana)
-            need_drink = (
-                max_mana > 0
-                and not self.ctrl.has_active_drink_aura()
-                and mana < max_mana * drink_ratio
-                and missing_mana >= int(self.ctrl.cfg.get('min_missing_mana_for_drink', 180))
-            )
+            if self.target_hp_ratio >= 0.99:
+                missing_mana = max(0, int(math.ceil(max_mana * stop_mana)) - mana)
+                need_drink = (
+                    max_mana > 0
+                    and not self.ctrl.has_active_drink_aura()
+                    and mana < max_mana * drink_ratio
+                    and missing_mana >= int(self.ctrl.cfg.get('min_missing_mana_for_drink', 180))
+                )
+            else:
+                need_drink = (
+                    max_mana > 0
+                    and not self.ctrl.has_active_drink_aura()
+                    and mana < max_mana * drink_ratio
+                )
 
         if not need_food and not need_drink:
             return False
@@ -582,6 +917,10 @@ class _RecoverySession:
             return False
 
         self.consumes_this_round += 1
+        if chosen['kind'] in ('food', 'both'):
+            self._started_food = True
+        if chosen['kind'] in ('drink', 'both'):
+            self._started_drink = True
         self.in_flight = {
             'kind': chosen['kind'],
             'entry': chosen['entry'],

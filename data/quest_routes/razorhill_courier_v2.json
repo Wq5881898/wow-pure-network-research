@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "map": 1,
+  "source": {
+    "base_plan": "data/quest_routes/razorhill_courier_v1.json",
+    "revision": "v2 content; version1 schema",
+    "resume_start_step": 5,
+    "required_start": [311.352, -4827.79, 9.91759],
+    "required_active_quests": [840, 1505],
+    "required_item": 4992,
+    "clearance_audit": "results/pure_network/courier_v2_northclear_all_hostiles_20261112.json",
+    "boundary": "OFFLINE ONLY. Use --start-step 5 after independent state/owner verification. No repeat accept840/1505. No1498 combat. Static clearance does not prove live patrol safety; defender remains unchanged."
+  },
+  "steps": [
+    {"kind":"travel","goal":[-400,-4700,41.05847],"corridor":"results/pure_network/courier_v1_huklah_east_road_20261112.json"},
+    {"kind":"travel","goal":[271.805,-4650.83,11.7894],"corridor":"results/pure_network/courier_v1_east_road_takrin_20261112.json"},
+    {"kind":"accept","quest":840,"npc_entry":3336,"goal":[271.805,-4650.83,11.7894],"expected_item":4992},
+    {"kind":"travel","goal":[311.352,-4827.79,9.66294],"corridor":"results/pure_network/courier_v1_takrin_tarshaw_20261112.json"},
+    {"kind":"accept","quest":1505,"npc_entry":3169,"goal":[311.352,-4827.79,9.66294]},
+    {"kind":"travel","goal":[303.432,-3686.16,27.1502],"corridor":"results/pure_network/courier_v2_tarshaw_kargal_northclear_20261112.json"},
+    {"kind":"turn_in","quest":840,"npc_entry":3337,"goal":[303.432,-3686.16,27.1502]},
+    {"kind":"accept","quest":842,"npc_entry":3337,"goal":[303.432,-3686.16,27.1502],"expected_item":4995},
+    {"kind":"travel","goal":[185.746,-3597.21,27.3383],"corridor":"results/pure_network/courier_v1_kargal_uzzek_20261112.json"},
+    {"kind":"turn_in","quest":1505,"npc_entry":5810,"goal":[185.746,-3597.21,27.3383]},
+    {"kind":"accept","quest":1498,"npc_entry":5810,"goal":[185.746,-3597.21,27.3383]}
+  ]
+}

@@ -243,6 +243,20 @@ def apply_runtime_options(spec, worker_P, args):
         worker_P['auto_town_service'] = False
     elif getattr(args, 'auto_town_service', False) or defaults.get('auto_town_service'):
         worker_P['auto_town_service'] = True
+    cli_bag_full_policy = getattr(args, 'bag_full_policy', None)
+    if cli_bag_full_policy is not None:
+        raw_bag_full_policy = cli_bag_full_policy
+    elif 'bag_full_policy' in defaults and defaults['bag_full_policy'] is not None:
+        raw_bag_full_policy = defaults['bag_full_policy']
+    else:
+        raw_bag_full_policy = worker_P.get('bag_full_policy')
+    if raw_bag_full_policy is None or (isinstance(raw_bag_full_policy, str) and not raw_bag_full_policy.strip()):
+        worker_P['bag_full_policy'] = 'xp'
+    else:
+        norm_bfp = str(raw_bag_full_policy).strip().lower()
+        if norm_bfp not in ('xp', 'economy'):
+            raise ValueError(f"invalid bag_full_policy {raw_bag_full_policy!r}; expected 'xp' or 'economy'")
+        worker_P['bag_full_policy'] = norm_bfp
     if getattr(args, 'no_in_session_resume', False):
         worker_P['in_session_resume'] = False
         worker_P['field_leash_resume'] = False
@@ -268,6 +282,15 @@ def apply_runtime_options(spec, worker_P, args):
         c_cfg = dict(worker_P.get('consumables') or {})
         c_cfg['enabled'] = True
         worker_P['consumables'] = c_cfg
+    food_target_override = getattr(args, 'food_target_count', None)
+    food_min_override = getattr(args, 'food_min_trigger_count', None)
+    if food_target_override is not None or food_min_override is not None:
+        from agent_wow_consumables import apply_food_resupply_overrides
+        worker_P['consumables'] = apply_food_resupply_overrides(
+            worker_P.get('consumables'),
+            food_target_count=food_target_override,
+            food_min_trigger_count=food_min_override,
+        )
     return worker_P
 
 
@@ -294,6 +317,7 @@ def main():
     a.add_argument('--no-auto-loot', action='store_true', help='disable post-kill corpse looting even if enabled in stage defaults')
     a.add_argument('--auto-town-service', action='store_true', help='enable end-of-segment anchor->vendor gray sell & gear repair')
     a.add_argument('--no-auto-town-service', action='store_true', help='disable end-of-segment vendor sell & gear repair even if enabled in stage defaults')
+    a.add_argument('--bag-full-policy', choices=['xp', 'economy'], default=None, help="bag-full strategy: 'xp' stops looting and keeps hunting until food/segment end; 'economy' returns to town after combat to sell and resume")
     a.add_argument('--no-in-session-resume', action='store_true', help='disable bounded in-session anchor retreat & resume (end segment on retreat)')
     a.add_argument('--max-session-resumes', type=int, default=None, help='max in-session anchor retreat & resume cycles per segment (default 3)')
     a.add_argument('--no-bounds-expansion', action='store_true', help='disable automatic bounds expansion even if configured in stage JSON')
@@ -301,6 +325,8 @@ def main():
     a.add_argument('--bounds-expansion-dry-seconds', type=float, default=None, help='override dry seconds before triggering configured bounds expansion')
     a.add_argument('--enable-consumables', action='store_true', help='force-enable food/drink recovery controller')
     a.add_argument('--disable-consumables', action='store_true', help='force-disable food/drink recovery controller (rollback to standing regen)')
+    a.add_argument('--food-target-count', type=int, default=None, help='override consumables.resupply.food_target_count (target carried food count leaving town)')
+    a.add_argument('--food-min-trigger-count', type=int, default=None, help='override consumables.resupply.food_min_trigger_count (resupply trigger threshold; must be <= food_target_count)')
     a.add_argument('--no-stage-defaults', action='store_true', help='ignore default_flags and spawn_memory_file declared inside the stage JSON')
     a.add_argument('plan', type=Path)
     a.add_argument('value')
@@ -312,6 +338,16 @@ def main():
     spec=json.loads(args.plan.read_text(encoding='utf-8'))
     if args.action=='prepare':
         prepare(spec,Path(args.value)); return
+    if args.food_target_count is not None or args.food_min_trigger_count is not None:
+        from agent_wow_consumables import apply_food_resupply_overrides
+        try:
+            apply_food_resupply_overrides(
+                spec.get('consumables'),
+                food_target_count=args.food_target_count,
+                food_min_trigger_count=args.food_min_trigger_count,
+            )
+        except ValueError as exc:
+            a.error(str(exc))
     start_lv=int(args.start_level if args.start_level is not None else spec.get('start_level',0))
     stop_lv=int(args.stop_level if args.stop_level is not None else spec.get('stop_level',0))
     if start_lv < 1 or stop_lv <= start_lv:
@@ -329,6 +365,11 @@ def main():
     win_py=os.environ.get('AGENT_WOW_WIN_PYTHON','/mnt/c/APP/Python/python.exe')
     db_gate=r'C:\APP\opencode\project\wow pure network\scripts\agent_wow_db_gate.py'
     db=json.loads(subprocess.check_output([win_py,'-B',db_gate,'--char-guid',char_guid],text=True,timeout=15))
+    from agent_wow_stage_identity import stage_identity_blockers
+    if str(db.get('char_guid')) != char_guid:
+        a.error('DB snapshot belongs to a different character')
+    if identity_errors := stage_identity_blockers(spec, db):
+        a.error('; '.join(identity_errors))
     ps=subprocess.check_output(['ps','-eo','args'],text=True)
     min_hp=int(spec.get('min_start_health',1))
     min_dur=float(spec.get('min_durability_ratio',0.3))
@@ -380,6 +421,8 @@ def main():
         trial.append('--auto-town-service')
     if args.no_auto_town_service:
         trial.append('--no-auto-town-service')
+    if args.bag_full_policy is not None:
+        trial.extend(['--bag-full-policy', str(args.bag_full_policy)])
     if args.no_in_session_resume:
         trial.append('--no-in-session-resume')
     if args.max_session_resumes is not None:
@@ -394,6 +437,10 @@ def main():
         trial.append('--enable-consumables')
     if args.disable_consumables:
         trial.append('--disable-consumables')
+    if args.food_target_count is not None:
+        trial.extend(['--food-target-count', str(args.food_target_count)])
+    if args.food_min_trigger_count is not None:
+        trial.extend(['--food-min-trigger-count', str(args.food_min_trigger_count)])
     if args.no_stage_defaults:
         trial.append('--no-stage-defaults')
     p=subprocess.Popen([sys.executable,'-B',__file__,'_worker',str(args.plan),args.value,*trial], env=env,

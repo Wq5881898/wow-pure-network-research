@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "map": 1,
+  "source": "Valley of Trials birth -> Gornek turn-in 788 & accept 2383 -> Frang 3153 turn-in 2383 -> birth",
+  "escape_safe_anchors": [
+    [
+      -618.518,
+      -4251.67,
+      38.718
+    ]
+  ],
+  "steps": [
+    {
+      "kind": "travel",
+      "goal": [
+        -601.5,
+        -4188.0,
+        41.18079
+      ],
+      "corridor": "data/quest_routes/corridors/vot_birth_to_gornek.json"
+    },
+    {
+      "kind": "turn_in",
+      "quest": 788,
+      "npc_entry": 3143
+    },
+    {
+      "kind": "accept",
+      "quest": 2383,
+      "npc_entry": 3143,
+      "expected_item": 12635
+    },
+    {
+      "kind": "travel",
+      "goal": [
+        -637.5,
+        -4231.0,
+        38.5969
+      ],
+      "corridor": "data/quest_routes/corridors/vot_gornek_to_frang.json"
+    },
+    {
+      "kind": "turn_in",
+      "quest": 2383,
+      "npc_entry": 3153
+    },
+    {
+      "kind": "travel",
+      "goal": [
+        -618.518,
+        -4251.67,
+        38.718
+      ],
+      "corridor": "data/quest_routes/corridors/vot_frang_to_birth.json"
+    }
+  ]
+}

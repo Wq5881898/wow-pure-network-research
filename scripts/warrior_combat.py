@@ -16,11 +16,11 @@ from warrior_shout import aura_records
 # Spell IDs (WotLK 3.3.5a Spell.dbc verified against local server)
 BATTLE_STANCE = 2457
 FORM_BATTLE_STANCE = 17
-BATTLE_SHOUT_RANKS = (11549, 6192, 5242, 6673)
-HEROIC_STRIKE_RANKS = (11565, 11564, 1608, 285, 284, 78)
+BATTLE_SHOUT_RANKS = (11550, 11549, 6192, 5242, 6673)
+HEROIC_STRIKE_RANKS = (11566, 11565, 11564, 1608, 285, 284, 78)
 REND_RANKS = (11572, 6548, 6547, 6546, 772)
-EXECUTE_RANKS = (20660, 20658, 5308)
-MORTAL_STRIKE_RANKS = (12294,)
+EXECUTE_RANKS = (20661, 20660, 20658, 5308)
+MORTAL_STRIKE_RANKS = (21552, 21551, 12294)
 VICTORY_RUSH = 34428
 VICTORIOUS_AURA = 32216
 TASTE_FOR_BLOOD_AURA = 60503
@@ -29,11 +29,19 @@ EXECUTE = 5308
 BLOODRAGE = 2687
 BLOOD_FURY = 20572
 HAMSTRING = 1715
+RETALIATION = 20230
+RETALIATION_COOLDOWN_SECONDS = 300.0
+SWEEPING_STRIKES = 12328
+CLEAVE_RANKS = (11608, 7369, 845)
+THUNDER_CLAP_RANKS = (11580, 8205, 8204, 8198, 6343)
 IMP_HS_TALENT_SPELLS = {12282: 10, 12663: 20, 12664: 30}  # rage*10 reduction
 
 DEFAULT_EXECUTE_HP = 80
 DEFAULT_EXECUTE_RATIO = 0.25
 EXECUTE_MIN_TARGET_HP = 35
+DEFAULT_OFFENSIVE_HAMSTRING_RATIO = 0.32
+HUMANOID_CREATURE_TYPE = 7
+DEFAULT_FLEE_PRONE_ENTRIES = frozenset({6193, 7107, 7111})  # 6193 Spitelash Screamer, 7107/7111 Jadefire satyrs (flee at low HP)
 
 
 def decode_initial_spells(raw):
@@ -44,6 +52,21 @@ def decode_initial_spells(raw):
     if len(raw) < 3 + count * 6:
         return set()
     return {struct.unpack_from('<I', raw, 3 + i * 6)[0] for i in range(count)}
+
+
+def decode_initial_spell_cooldowns(raw):
+    """Remaining cooldowns in SMSG_INITIAL_SPELLS; None means incomplete evidence."""
+    if len(raw) < 3:
+        return None
+    offset = 3 + struct.unpack_from('<H', raw, 1)[0] * 6
+    if len(raw) < offset + 2:
+        return None
+    count = struct.unpack_from('<H', raw, offset)[0]
+    offset += 2
+    if len(raw) != offset + count * 16:
+        return None
+    return {spell: (math.inf if category_ms & 0x80000000 else max(spell_ms, category_ms) / 1000)
+            for spell, _, _, spell_ms, category_ms in struct.iter_unpack('<IHHII', raw[offset:])}
 
 
 def decode_learned_spell(raw):
@@ -141,9 +164,12 @@ def commit_to_kill_allowed(state, target, health_floor, *,
     target_hp = int(target_hp)
     target_max = int(target.get('max_health') or 0)
     if len(attackers) >= 2:
-        strict_exec = (target_hp <= execute_hp) or (
-            target_max > 0 and target_hp <= target_max * min(0.20, execute_ratio)
+        units_by_guid = {o['guid']: o for o in (state or {}).get('visible_objects', ())}
+        any_elite = any(int((units_by_guid.get(g) or {}).get('rank') or 0) > 0 for g in attackers)
+        in_exec_2v1 = (target_hp <= execute_hp) or (
+            target_max > 0 and target_hp <= target_max * execute_ratio
         )
+        hp_adv_2v1 = target_hp < self_hp
         survivable_2v1 = self_hp > max(120, int(round(max_hp * 0.12)))
         detail = {
             'self_hp': self_hp,
@@ -152,10 +178,15 @@ def commit_to_kill_allowed(state, target, health_floor, *,
             'target_max_hp': target_max,
             'health_floor': health_floor,
             'attackers': sorted(attackers),
-            'in_execute': strict_exec,
+            'in_execute': in_exec_2v1,
+            'hp_advantage': hp_adv_2v1,
+            'any_elite': any_elite,
         }
-        if strict_exec and survivable_2v1:
-            return True, {**detail, 'reason': 'multi_attacker_execute_finish'}
+        if not any_elite and survivable_2v1:
+            if in_exec_2v1:
+                return True, {**detail, 'reason': 'multi_attacker_execute_finish'}
+            if hp_adv_2v1:
+                return True, {**detail, 'reason': 'multi_attacker_hp_advantage_finish'}
         return False, {**detail, 'reason': 'multi_attacker_no_commit'}
     in_execute = (target_hp <= execute_hp) or (
         target_max > 0 and target_hp <= target_max * execute_ratio
@@ -226,7 +257,9 @@ class WarriorCombat:
                  self_guid='9', use_blood_fury=True, use_bloodrage=True,
                  use_heroic_strike=True, use_rend=True, use_battle_shout=True,
                  use_victory_rush=True, use_overpower=True, use_execute=True,
-                 use_retreat_hamstring=True):
+                 use_retreat_hamstring=True, use_offensive_hamstring=True,
+                 offensive_hamstring_ratio=DEFAULT_OFFENSIVE_HAMSTRING_RATIO,
+                 flee_prone_entries=None, creature_types=None):
         self.backend = backend
         self.clock = clock
         self.self_guid = str(self_guid)
@@ -240,6 +273,12 @@ class WarriorCombat:
         self.use_overpower = use_overpower
         self.use_execute = use_execute
         self.use_retreat_hamstring = use_retreat_hamstring
+        self.use_offensive_hamstring = use_offensive_hamstring
+        self.offensive_hamstring_ratio = float(offensive_hamstring_ratio)
+        self.flee_prone_entries = set(
+            DEFAULT_FLEE_PRONE_ENTRIES if flee_prone_entries is None else flee_prone_entries
+        )
+        self.creature_types = {int(k): int(v) for k, v in (creature_types or {}).items() if v is not None}
 
         self.cursor = 0
         self.counter = 0
@@ -250,9 +289,13 @@ class WarriorCombat:
         self.bloodrage_cd_until = 0.0
         self.hs_queued = False
         self.hs_queued_at = -100.0
+        self.hs_backoff_until = 0.0
+        self._cast_fail_dedup = {}  # (spell, cast_count) -> mono_time
         self.overpower_target = None
         self.overpower_until = 0.0
         self.last_cast_by_spell = {}
+        self.retaliation_ready_at = None
+        self.retaliation_confirmations = 0
         self.last_hamstring_attempt = {}  # target_guid -> mono_time
         self.last_incoming_melee = {}  # attacker_guid -> mono_time
         self.last_incoming_spell_cast = {}  # attacker_guid -> mono_time
@@ -266,8 +309,28 @@ class WarriorCombat:
             'go_misses': {},
             'cast_failed': {},
             'retreat_hamstrings': 0,
+            'offensive_hamstrings': 0,
         }
         self.records = []
+
+    def _is_flee_prone_target(self, target):
+        if not isinstance(target, dict):
+            return False
+        if target.get('flee_prone') is True:
+            return True
+        if target.get('creature_type') == HUMANOID_CREATURE_TYPE:
+            return True
+        entry = target.get('entry')
+        if entry is not None:
+            try:
+                entry_id = int(entry)
+            except (TypeError, ValueError):
+                return False
+            if entry_id in self.flee_prone_entries:
+                return True
+            if self.creature_types.get(entry_id) == HUMANOID_CREATURE_TYPE:
+                return True
+        return False
 
     def _bump(self, bucket, spell):
         key = str(spell)
@@ -353,6 +416,9 @@ class WarriorCombat:
                 continue
             if op == 0x12a:
                 self.learned_spells.update(decode_initial_spells(raw))
+                cooldowns = decode_initial_spell_cooldowns(raw)
+                if cooldowns is not None:
+                    self.retaliation_ready_at = now + cooldowns.get(RETALIATION, 0)
             elif op == 0x12b:
                 sid = decode_learned_spell(raw)
                 if sid:
@@ -380,16 +446,19 @@ class WarriorCombat:
                 if op == 0x131:
                     continue
                 if op == 0x132:
+                    if spell == RETALIATION:
+                        self.retaliation_ready_at = now + RETALIATION_COOLDOWN_SECONDS
+                        self.retaliation_confirmations += 1
                     if spell == BLOOD_FURY:
                         self.blood_fury_cd_until = now + 120.0
                     elif spell == BLOODRAGE:
                         self.bloodrage_cd_until = now + 60.0
-                    if spell in HEROIC_STRIKE_RANKS:
+                    if spell in HEROIC_STRIKE_RANKS + CLEAVE_RANKS:
                         self.hs_queued = False
                     if spell == OVERPOWER:
                         self.overpower_until = 0.0
                     if (self.pending_rage_spend > 0
-                            and spell not in HEROIC_STRIKE_RANKS
+                            and spell not in HEROIC_STRIKE_RANKS + CLEAVE_RANKS
                             and spell not in (BLOOD_FURY, BLOODRAGE)):
                         self.pending_rage_seen_go = True
                     if dec.get('misses'):
@@ -397,17 +466,30 @@ class WarriorCombat:
                     else:
                         self._bump('go_hits', spell)
                 elif op in (0x130, 0x133):
-                    self._bump('cast_failed', spell)
-                    if spell in HEROIC_STRIKE_RANKS:
+                    cc = dec.get('cast_count')
+                    dedup_key = (spell, cc) if cc is not None else None
+                    prev_fail_at = self._cast_fail_dedup.get(dedup_key) if dedup_key is not None else None
+                    if not (op == 0x133 and prev_fail_at is not None and (now - prev_fail_at) <= 1.0):
+                        self._bump('cast_failed', spell)
+                    if dedup_key is not None and op == 0x130:
+                        self._cast_fail_dedup[dedup_key] = now
+                        if len(self._cast_fail_dedup) > 64:
+                            cutoff = now - 5.0
+                            self._cast_fail_dedup = {k: v for k, v in self._cast_fail_dedup.items() if v >= cutoff}
+                    if spell in HEROIC_STRIKE_RANKS + CLEAVE_RANKS:
                         self.hs_queued = False
+                        if op == 0x130 and dec.get('reason') == 108:
+                            self.hs_backoff_until = max(self.hs_backoff_until, now + 1.0)
                     elif spell == BLOOD_FURY and dec.get('reason') == 67:
                         # SPELL_FAILED_NOT_READY: back off Blood Fury check
                         self.blood_fury_cd_until = max(self.blood_fury_cd_until, now + 15.0)
                     elif spell == BLOODRAGE and dec.get('reason') == 67:
                         self.bloodrage_cd_until = max(self.bloodrage_cd_until, now + 15.0)
+                    elif spell == RETALIATION and dec.get('reason') == 67:
+                        self.retaliation_ready_at = None
                     elif spell == OVERPOWER:
                         self.overpower_until = 0.0
-                    if op == 0x130 and spell not in HEROIC_STRIKE_RANKS and spell not in (BLOOD_FURY, BLOODRAGE):
+                    if op == 0x130 and spell not in HEROIC_STRIKE_RANKS + CLEAVE_RANKS and spell not in (BLOOD_FURY, BLOODRAGE):
                         self.pending_rage_spend = 0
                         self.pending_rage_seen_go = False
                         if dec.get('reason') != 67:
@@ -427,6 +509,12 @@ class WarriorCombat:
 
     def has_battle_shout(self, now=None, margin=10.0):
         return self.has_aura(self.self_guid, BATTLE_SHOUT_RANKS, now, margin=margin)
+
+    def jadefire_retaliation_ready(self):
+        now = self.clock()
+        return (RETALIATION in self.learned_spells and self.retaliation_ready_at is not None
+                and now >= self.retaliation_ready_at
+                and now - self.last_cast_by_spell.get(RETALIATION, -math.inf) >= RETALIATION_COOLDOWN_SECONDS)
 
     def has_victorious(self, now=None):
         return self.has_aura(self.self_guid, VICTORIOUS_AURA, now, margin=0.2)
@@ -492,7 +580,7 @@ class WarriorCombat:
         raw_rage = int(powers[1]) if len(powers) > 1 else 0
         return max(0, raw_rage - self.pending_rage_spend)
 
-    def tick_combat(self, state, target, distance):
+    def tick_combat(self, state, target, distance, *, jadefire_melees=0, jadefire_retaliation=None):
         """Called every ~200ms during an active melee fight."""
         self.update(state)
         me = (state or {}).get('self') or {}
@@ -536,7 +624,7 @@ class WarriorCombat:
                 and self_hp >= max(300, int(self_max * 0.70))):
             dispatched.append(self._dispatch(BLOODRAGE, 0, gcd=False, reason='bloodrage_opener'))
 
-        # 2. GCD priority: Victory Rush -> Execute (<20% HP) -> Battle Shout -> Overpower -> Rend -> Mortal Strike
+        # 2. GCD priority: Victory Rush -> Execute (<20% HP) -> Offensive Hamstring (<=25% flee-prone) -> Battle Shout -> Overpower -> Rend -> Mortal Strike
         bs_spell = self._highest(BATTLE_SHOUT_RANKS) if self.use_battle_shout else None
         rend_spell = self._highest(REND_RANKS) if self.use_rend else None
         hs_spell = self._highest(HEROIC_STRIKE_RANKS) if self.use_heroic_strike else None
@@ -557,8 +645,49 @@ class WarriorCombat:
             and t_max > 0 and t_hp * 100 < t_max * 20
             and t_hp >= EXECUTE_MIN_TARGET_HP
         )
+        need_offensive_hamstring = bool(
+            self.use_offensive_hamstring
+            and HAMSTRING in self.learned_spells
+            and t_max > 0
+            and t_hp <= t_max * self.offensive_hamstring_ratio
+            and t_hp >= EXECUTE_MIN_TARGET_HP
+            and self._is_flee_prone_target(target)
+            and not self.has_hamstring(t_guid, now)
+            and now - self.last_hamstring_attempt.get(t_guid, -100) >= 3.0
+        )
+
+        # Opt-in camp burst: both melee attackers must already be in front and
+        # within reach. Save the rage for Sweeping Strikes rather than spending
+        # it on another queued swing just before reaching 30 rage.
+        pack_melee = jadefire_melees >= 2 and self.shapeshift == FORM_BATTLE_STANCE
+        sweep = (pack_melee and SWEEPING_STRIKES in self.learned_spells
+                 and now - self.last_cast_by_spell.get(SWEEPING_STRIKES, -100) >= 30)
+        if jadefire_retaliation is None:
+            retaliate = (pack_melee and RETALIATION in self.learned_spells
+                         and now - self.last_cast_by_spell.get(RETALIATION, -math.inf) >= RETALIATION_COOLDOWN_SECONDS
+                         and (self.retaliation_ready_at is None or now >= self.retaliation_ready_at))
+        else:
+            retaliate = (jadefire_retaliation and self.shapeshift == FORM_BATTLE_STANCE
+                         and self.jadefire_retaliation_ready())
+        clap = self._highest(THUNDER_CLAP_RANKS) if pack_melee else None
+        if pack_melee:
+            cleave = self._highest(CLEAVE_RANKS)
+            if cleave:
+                hs_spell, hs_cost = cleave, 200
 
         if now >= self.gcd_until:
+            if retaliate:
+                dispatched.append(self._dispatch(RETALIATION, 0, gcd=True, reason='jadefire_retaliation'))
+                return dispatched
+            if sweep and rage >= 300 and not self.hs_queued:
+                dispatched.append(self._dispatch(SWEEPING_STRIKES, 0, gcd=True,
+                                                 reason='jadefire_sweeping_strikes', rage_cost=300))
+                return dispatched
+            if (clap and not sweep and rage >= 200 and not self.hs_queued
+                    and now - self.last_cast_by_spell.get(RETALIATION, -400) >= 12
+                    and now - self.last_cast_by_spell.get(clap, -100) >= 26):
+                dispatched.append(self._dispatch(clap, 0, gcd=True, reason='jadefire_thunder_clap', rage_cost=200))
+                return dispatched
             if (self.use_victory_rush and VICTORY_RUSH in self.learned_spells
                     and self.has_victorious(now)
                     and now - self.last_cast_by_spell.get(VICTORY_RUSH, -100) >= 1.5):
@@ -569,6 +698,13 @@ class WarriorCombat:
                 dispatched.append(self._dispatch(exec_spell, t_guid, gcd=True, reason='execute_finisher', rage_cost=exec_spend))
                 rage = max(0, rage - exec_spend)
                 need_execute = False
+            elif (need_offensive_hamstring and rage >= 100
+                  and (not self.hs_queued or rage >= 100 + hs_cost)):
+                self.last_hamstring_attempt[t_guid] = now
+                self.stats['offensive_hamstrings'] += 1
+                dispatched.append(self._dispatch(HAMSTRING, t_guid, gcd=True, reason='offensive_hamstring', rage_cost=100))
+                rage -= 100
+                need_offensive_hamstring = False
             elif (need_bs and rage >= 100
                   and (not self.hs_queued or rage >= 100 + hs_cost)
                   and now - self.last_cast_by_spell.get(bs_spell, -100) >= 4.0):
@@ -579,10 +715,12 @@ class WarriorCombat:
                   and self.shapeshift in (None, 17)
                   and op_ready
                   and rage >= 50
+                  and (not self.hs_queued or rage >= 50 + hs_cost)
                   and now - self.last_cast_by_spell.get(OVERPOWER, -100) >= 1.5):
                 dispatched.append(self._dispatch(OVERPOWER, t_guid, gcd=True, reason='overpower_proc', rage_cost=50))
                 rage -= 50
-            elif (need_rend and rage >= 100
+                op_ready = False
+            elif (need_rend and not (sweep and rage < 400) and rage >= 100
                   and (not self.hs_queued or rage >= 100 + hs_cost)
                   and now - self.last_cast_by_spell.get(rend_spell, -100) >= 3.0):
                 dispatched.append(self._dispatch(rend_spell, t_guid, gcd=True, reason='rend_apply', rage_cost=100))
@@ -596,16 +734,28 @@ class WarriorCombat:
 
         # 3. Off-GCD: Heroic Strike (next melee swing queue)
         if hs_spell:
-            # Reserve rage for Execute (<20% target) or Battle Shout/Rend on a non-dying mob
+            # Reserve rage for Execute (<20% target), offensive Hamstring (<=25% flee-prone), Overpower proc, or Battle Shout/Rend on a non-dying mob
+            need_op = bool(
+                self.use_overpower and OVERPOWER in self.learned_spells
+                and self.shapeshift in (None, 17) and op_ready
+            )
             if need_execute:
                 reserve = 150
+            elif need_offensive_hamstring:
+                reserve = 100
             elif (need_bs or need_rend) and t_hp > 110:
                 reserve = 100
+            elif need_op:
+                reserve = 50
             else:
                 reserve = 0
+            if sweep:
+                reserve = max(reserve, 300)
             if (not self.hs_queued and rage >= hs_cost + reserve
+                    and now >= self.hs_backoff_until
                     and now - self.hs_queued_at >= 0.5):
-                dispatched.append(self._dispatch(hs_spell, t_guid, gcd=False, reason='heroic_strike'))
+                dispatched.append(self._dispatch(hs_spell, t_guid, gcd=False,
+                    reason='jadefire_cleave' if hs_spell in CLEAVE_RANKS else 'heroic_strike'))
                 self.hs_queued = True
                 self.hs_queued_at = now
 
