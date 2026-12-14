@@ -44,17 +44,30 @@ type bridge struct {
  // the sequence at the start of the current action
  startSeq uint64
   hit chan uint64
+  runSpeed float32
+  pathSwimming bool // Protected by action; persists across bounded path calls.
 }
 
-func movementPayload(guid uint64, flags, clock uint32,p [4]float32)[]byte{
+func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fallTimeMs uint32, zspeed, sinAngle, cosAngle, xyspeed float32) []byte {
  mask:=byte(0);raw:=[]byte{}
  for i:=0;i<8;i++{v:=byte(guid>>(8*i));if v!=0{mask|=1<<i;raw=append(raw,v)}}
  out:=append([]byte{mask},raw...)
  out=binary.LittleEndian.AppendUint32(out,flags);out=binary.LittleEndian.AppendUint16(out,0)
  out=binary.LittleEndian.AppendUint32(out,clock)
-  for _,v:=range p{out=binary.LittleEndian.AppendUint32(out,math.Float32bits(v))}
-  if flags&(0x00200000|0x02000000)!=0{out=binary.LittleEndian.AppendUint32(out,0)} // pitch required while swimming/flying
-  return binary.LittleEndian.AppendUint32(out,0)
+ for _,v:=range p{out=binary.LittleEndian.AppendUint32(out,math.Float32bits(v))}
+ if flags&(0x00200000|0x02000000)!=0{out=binary.LittleEndian.AppendUint32(out,0)} // pitch required while swimming/flying
+ out=binary.LittleEndian.AppendUint32(out,fallTimeMs)
+ if flags&0x00001000!=0{ // MOVEMENTFLAG_FALLING (WorldSession.cpp:1030-1036)
+  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(zspeed))
+  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(sinAngle))
+  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(cosAngle))
+  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(xyspeed))
+ }
+ return out
+}
+
+func movementPayload(guid uint64, flags, clock uint32,p [4]float32)[]byte{
+ return movementPayloadWithFall(guid,flags,clock,p,0,0,0,0,0)
 }
 
 func(b *bridge) Step(ctx context.Context,r *api.StepRequest)(*api.StepResponse,error){
@@ -90,6 +103,23 @@ func(b *bridge) OnPacket(_ context.Context,p *mod.WorldPacket)(*emptypb.Empty,er
    attacker,target,valid:=hitGUIDs(p.Payload)
    self,_:=strconv.ParseUint(b.guid,10,64)
    if valid&&attacker==self{select{case b.hit<-target:default:}}
+ }
+ if p.Opcode==0x0e2 {
+  if guid,counter,speed,ok:=parseForceRunSpeedChange(p.Payload); ok {
+   self,_:=strconv.ParseUint(b.guid,10,64)
+   if guid==self && speed>=0.5 && speed<=21.0 {
+    b.runSpeed=speed
+    pos:=b.position
+    if !b.positioned && b.serverPositionValid { pos=b.serverPosition }
+    if b.session!=nil {
+     go func(g uint64,cnt uint32,sp float32,pt [4]float32){
+      ackCtx,cancel:=context.WithTimeout(context.Background(),3*time.Second); defer cancel()
+      clock,err:=b.session.GetClock(ackCtx,&emptypb.Empty{}); if err!=nil { return }
+      _,_=b.session.SendPacket(ackCtx,&mod.SendPacketRequest{Opcode:0x0e3,Payload:forceRunSpeedAckPayload(g,cnt,clock.ClientTimeMs,pt,sp)})
+     }(guid,counter,speed,pos)
+    }
+   }
+  }
  }
  if p.Opcode==0x236 && len(p.Payload)==20{for i:=0;i<4;i++{b.position[i]=math.Float32frombits(binary.LittleEndian.Uint32(p.Payload[4+i*4:]))};b.positioned=true;b.serverPosition=b.position;b.serverPositionSeq=b.sequence;b.serverPositionValid=true}
  b.sequence++

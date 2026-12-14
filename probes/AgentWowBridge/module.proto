@@ -8,7 +8,7 @@ message CreatureQueryRequest { uint32 entry = 1; uint64 guid = 2; }
 message StepRequest { float distance = 1; }
 message StepResponse { repeated float submitted_position = 1; uint32 elapsed_ms = 2; }
 message Waypoint { float x = 1; float y = 2; float z = 3; }
-message PathRequest { repeated Waypoint points = 1; bool run = 2; bool swim = 3; }
+message PathRequest { repeated Waypoint points = 1; bool run = 2; bool swim = 3; repeated bool swim_segments = 4; repeated bool fall_segments = 5; bool jump_start = 6; }
 message AttackRequest { uint64 guid = 1; }
 message FaceRequest { float angle = 1; }
 message LootRequest { uint64 guid = 1; }
@@ -18,6 +18,7 @@ message SellRequest { uint64 vendor_guid = 1; uint64 item_guid = 2; uint32 count
 message BuyRequest { uint64 vendor_guid = 1; uint32 item = 2; uint32 vendor_slot = 3; uint32 count = 4; }
 message RepairRequest { uint64 vendor_guid = 1; uint64 item_guid = 2; }
 message EquipRequest { uint64 item_guid = 1; uint32 slot = 2; }
+message AmmoRequest { uint32 item = 1; }
 message TrainRequest { uint64 guid = 1; uint32 spell = 2; }
 message ShoutRequest { uint32 cast_count = 1; }
 message HamstringRequest { uint64 guid = 1; uint32 cast_count = 2; }
@@ -37,10 +38,14 @@ message PollResponse {
  uint64 dropped = 7;
 }
 service Bridge {
+  rpc TaxiStatusQuery(LootRequest) returns (google.protobuf.Empty);
+  rpc TaxiQueryNodes(LootRequest) returns (google.protobuf.Empty);
+  rpc EnableTaxi(LootRequest) returns (google.protobuf.Empty);
   rpc MailList(LootRequest) returns (google.protobuf.Empty);
   rpc MailTakeItem(MailTakeItemRequest) returns (google.protobuf.Empty);
   rpc MailTakeMoney(MailTakeMoneyRequest) returns (google.protobuf.Empty);
   rpc CastWarriorSpell(WarriorSpellRequest) returns (google.protobuf.Empty);
+  rpc Dismount(google.protobuf.Empty) returns (google.protobuf.Empty);
   rpc LearnTalent(LearnTalentRequest) returns (google.protobuf.Empty);
   rpc UseFood(FoodRequest) returns (google.protobuf.Empty);
   rpc StopFood(google.protobuf.Empty) returns (google.protobuf.Empty);
@@ -49,7 +54,9 @@ service Bridge {
  rpc BattleShout(ShoutRequest) returns (google.protobuf.Empty);
  rpc TrainerList(LootRequest) returns (google.protobuf.Empty);
  rpc TrainerBuy(TrainRequest) returns (google.protobuf.Empty);
- rpc EquipItem(EquipRequest) returns (google.protobuf.Empty);
+  rpc EquipItem(EquipRequest) returns (google.protobuf.Empty);
+  rpc SetAmmo(AmmoRequest) returns (google.protobuf.Empty);
+  rpc StopShoot(google.protobuf.Empty) returns (google.protobuf.Empty);
  rpc RepairItem(RepairRequest) returns (google.protobuf.Empty);
  rpc VendorInventory(LootRequest) returns (google.protobuf.Empty);
  rpc SellItem(SellRequest) returns (google.protobuf.Empty);

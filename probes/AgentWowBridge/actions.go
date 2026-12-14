@@ -14,65 +14,179 @@ import (
  "google.golang.org/protobuf/types/known/emptypb"
 )
 
-func validatePath(start [4]float32,points []*api.Waypoint)(float64,error){
+func validatePathWithVertical(start [4]float32,points []*api.Waypoint,allowVertical bool)(float64,error){
  if len(points)==0||len(points)>128{return 0,fmt.Errorf("path requires 1..128 points")}
- total:=0.;prev:=start
+ total:=0.;total3D:=0.;prev:=start
  for _,p:=range points{
   if p==nil{return 0,fmt.Errorf("nil waypoint")}
   for _,v:=range []float32{p.X,p.Y,p.Z}{if math.IsNaN(float64(v))||math.IsInf(float64(v),0){return 0,fmt.Errorf("nonfinite waypoint")}}
   dx,dy,dz:=float64(p.X-prev[0]),float64(p.Y-prev[1]),float64(p.Z-prev[2])
   d:=math.Hypot(dx,dy)
   if d>15||math.Abs(dz)>3{return 0,fmt.Errorf("segment exceeds 15 yards or 3-yard height change")}
-  total+=d;prev=[4]float32{p.X,p.Y,p.Z,0}
+  total+=d;total3D+=math.Sqrt(dx*dx+dy*dy+dz*dz);prev=[4]float32{p.X,p.Y,p.Z,0}
  }
- if total<.05||total>50{return 0,fmt.Errorf("path length must be .05..50 yards")}
+ check:=total
+ if allowVertical{check=total3D}
+ if check<.05||total>50||total3D>60{return 0,fmt.Errorf("path length must be .05..50 yards")}
  return total,nil
 }
 
-func(b *bridge) movePacket(ctx context.Context,op,flags uint32,p [4]float32)error{
+func validatePath(start [4]float32,points []*api.Waypoint)(float64,error){
+ return validatePathWithVertical(start,points,false)
+}
+
+func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]float32,fallTimeMs uint32,zspeed,sinA,cosA,xySpeed float32)error{
  guid,err:=strconv.ParseUint(b.guid,10,64);if err!=nil{return err}
  clock,err:=b.session.GetClock(ctx,&emptypb.Empty{});if err!=nil{return err}
- _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:movementPayload(guid,flags,clock.ClientTimeMs,p)})
+ _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:movementPayloadWithFall(guid,flags,clock.ClientTimeMs,p,fallTimeMs,zspeed,sinA,cosA,xySpeed)})
  return err
+}
+
+func(b *bridge) movePacket(ctx context.Context,op,flags uint32,p [4]float32)error{
+ return b.movePacketWithFall(ctx,op,flags,p,0,0,0,0,0)
 }
 
 func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api.StepResponse,err error){
  b.action.Lock();defer b.action.Unlock()
+ if r==nil{return nil,status.Error(codes.InvalidArgument,"path required")}
+ if len(r.SwimSegments)!=0 && (r.Swim || len(r.SwimSegments)!=len(r.Points)){
+  return nil,status.Error(codes.InvalidArgument,"swim_segments requires one mode per waypoint and no global swim flag")
+ }
+ if len(r.FallSegments)!=0 && len(r.FallSegments)!=len(r.Points){
+  return nil,status.Error(codes.InvalidArgument,"fall_segments requires one flag per waypoint")
+ }
  b.mu.Lock();p:=b.position;ready:=b.positioned;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
- if _,e:=validatePath(p,r.Points);e!=nil{return nil,status.Error(codes.InvalidArgument,e.Error())}
+ if _,e:=validatePathWithVertical(p,r.Points,r.JumpStart || len(r.FallSegments)!=0);e!=nil{return nil,status.Error(codes.InvalidArgument,e.Error())}
  b.mu.Lock();b.positioned=false;b.startSeq=b.sequence;b.mu.Unlock()
  begun:=time.Now()
- flags:=uint32(0x101);stopFlags:=uint32(0x100);speed:=2.5
-  if r.Run{flags=1;stopFlags=0;speed=7}
-  if r.Swim{
-   flags=0x00200001;stopFlags=0x00200000;speed=4.722222
-   if err=b.movePacket(ctx,0xca,flags,p);err!=nil{return nil,err}
+ landFlags:=uint32(0x101);landStop:=uint32(0x100)
+ if r.Run{landFlags=1;landStop=0}
+ // A bounded best-effort STOP (and FALL_LAND if still airborne) is attempted even on caller cancellation/errors.
+ pathFalling:=false
+ var fallStart time.Time
+ var fallStepCount int
+ var fallZSpeed,fallSin,fallCos,fallXY float32
+ defer func(){
+  stop,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
+  if pathFalling && !b.pathSwimming{
+   ft:=uint32(time.Since(fallStart)/time.Millisecond)
+   _ = b.movePacketWithFall(stop,0xc9,landStop,p,ft,0,0,0,0)
+   pathFalling=false
   }
- // A bounded best-effort STOP is attempted even on caller cancellation/errors.
- defer func(){stop,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel();e:=b.movePacket(stop,0xb7,stopFlags,p);if err==nil&&e!=nil{err=e}}()
+  f:=landStop;if b.pathSwimming{f=0x00200000}
+  e:=b.movePacket(stop,0xb7,f,p);if err==nil&&e!=nil{err=e}
+ }()
  moving:=false
- for _,target:=range r.Points{
+ prevYaw:=p[3]
+ lastMoveSend:=time.Time{}
+ const groundHeartbeatInterval=250*time.Millisecond
+ for i,target:=range r.Points{
   start:=p
   dx,dy:=float64(target.X-p[0]),float64(target.Y-p[1])
+  dz:=float64(target.Z-p[2])
   distance:=math.Hypot(dx,dy)
-  if distance<.001{continue}
-  p[3]=float32(math.Atan2(dy,dx));if p[3]<0{p[3]+=2*math.Pi}
-  if !moving{if err=b.movePacket(ctx,0xb5,flags,p);err!=nil{return nil,err};moving=true}
-  duration:=time.Duration(distance/speed*float64(time.Second))
+  if distance<.001 && math.Abs(dz)<.001{continue}
+  if distance>=.001{p[3]=float32(math.Atan2(dy,dx));if p[3]<0{p[3]+=2*math.Pi}}
+  yawDelta:=math.Abs(float64(p[3]-prevYaw))
+  if yawDelta>math.Pi{yawDelta=2*math.Pi-yawDelta}
+  swim:=r.Swim
+  if len(r.SwimSegments)!=0{swim=r.SwimSegments[i]}
+  fall:=false
+  if len(r.FallSegments)!=0{fall=r.FallSegments[i]}
+  flags:=landFlags
+  segSpeed:=2.5
+  if swim{flags=0x00200001;segSpeed=4.722222}else if r.Run{segSpeed=b.currentRunSpeed()}
+  if swim!=b.pathSwimming{
+   if swim && pathFalling{pathFalling=false}
+   op:=uint32(0xcb);if swim{op=0xca}
+   if err=b.movePacket(ctx,op,flags,p);err!=nil{return nil,err}
+   b.pathSwimming=swim
+  }
+  if fall && !pathFalling && !swim{
+   pathFalling=true;fallStart=time.Now();fallStepCount=0
+   fallZSpeed=0
+   fallSin=float32(math.Sin(float64(p[3])));fallCos=float32(math.Cos(float64(p[3])));fallXY=float32(segSpeed)
+   if distance<.001{fallXY=0}
+   if r.JumpStart && i==0{
+    fallZSpeed=-7.955547 // WoW 3.3.5a upward jump velocity (downward-positive wire sign)
+    jFlags:=flags|0x00001000
+    if fallXY==0{jFlags=landStop|0x00001000}
+    if err=b.movePacketWithFall(ctx,0xbb,jFlags,p,0,fallZSpeed,fallSin,fallCos,fallXY);err!=nil{return nil,err}
+    moving=true
+   }
+  }
+  if !fall && pathFalling && !swim{
+   fallStepCount++
+   if wait:=time.Until(fallStart.Add(time.Duration(fallStepCount)*50*time.Millisecond)); wait>0{
+    timer:=time.NewTimer(wait)
+    select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
+   }
+   ft:=uint32(time.Since(fallStart)/time.Millisecond)
+   p[0],p[1],p[2]=target.X,target.Y,target.Z
+   if err=b.movePacketWithFall(ctx,0xc9,flags,p,ft,0,0,0,0);err!=nil{return nil,err}
+   pathFalling=false
+   continue
+  }
+  if pathFalling{
+   flags|=0x00001000
+   if fallXY==0{flags=landStop|0x00001000}
+   if !moving{if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,fallZSpeed,fallSin,fallCos,fallXY);err!=nil{return nil,err};moving=true}
+   // Absolute deadline pacing: absorbs gRPC/timer jitter so real speed matches 7.0 yd/s physics.
+   fallStepCount++
+   if wait:=time.Until(fallStart.Add(time.Duration(fallStepCount)*50*time.Millisecond)); wait>0{
+    timer:=time.NewTimer(wait)
+    select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
+   }
+   p[0],p[1],p[2]=target.X,target.Y,target.Z
+   ft:=uint32(time.Since(fallStart)/time.Millisecond)
+   if err=b.movePacketWithFall(ctx,0xee,flags,p,ft,fallZSpeed,fallSin,fallCos,fallXY);err!=nil{return nil,err}
+   continue
+  }
+  if !moving{
+   if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,fallZSpeed,fallSin,fallCos,fallXY);err!=nil{return nil,err}
+   moving=true
+   lastMoveSend=time.Now()
+  }else if yawDelta>0.05{
+   // Notify server & observer clients of heading change immediately (MSG_MOVE_SET_FACING)
+   // before advancing along the new segment, preventing dead-reckoning overshoot on turns.
+   if err=b.movePacket(ctx,0xda,flags,p);err!=nil{return nil,err}
+   lastMoveSend=time.Now()
+  }
+  prevYaw=p[3]
+  duration:=time.Duration(distance/segSpeed*float64(time.Second))
   segment:=time.Now()
+  isLastPoint:=i==len(r.Points)-1
   for{
    remaining:=duration-time.Since(segment)
-   if remaining<=0{break}
-   delay:=100*time.Millisecond;if remaining<delay{delay=remaining}
+   if remaining<=0{
+    p[0],p[1],p[2]=target.X,target.Y,target.Z
+    if isLastPoint || time.Since(lastMoveSend)>=groundHeartbeatInterval{
+     if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
+     lastMoveSend=time.Now()
+    }
+    break
+   }
+   untilHb:=groundHeartbeatInterval-time.Since(lastMoveSend)
+   if untilHb<20*time.Millisecond{untilHb=20*time.Millisecond}
+   lastTick:=remaining<=untilHb
+   delay:=untilHb
+   if lastTick{delay=remaining}
    timer:=time.NewTimer(delay)
    select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
+   if lastTick{
+    p[0],p[1],p[2]=target.X,target.Y,target.Z
+    if isLastPoint || time.Since(lastMoveSend)>=groundHeartbeatInterval{
+     if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
+     lastMoveSend=time.Now()
+    }
+    break
+   }
    fraction:=math.Min(1,float64(time.Since(segment))/float64(duration))
    p[0]=start[0]+float32(fraction)*float32(dx);p[1]=start[1]+float32(fraction)*float32(dy);p[2]=start[2]+float32(fraction)*(target.Z-start[2])
    if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
+   lastMoveSend=time.Now()
   }
-  p[0],p[1],p[2]=target.X,target.Y,target.Z
-  if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
  }
  // Where the character ended up is what the SERVER says, not where the path
  // asked it to go: the server's collision can stop the character short (a

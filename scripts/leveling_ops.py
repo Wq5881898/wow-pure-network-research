@@ -384,12 +384,21 @@ def scout_grinding_zones(
     }
 
 
-def validate_stages(*, root=ROOT):
+def validate_stages(*, root=ROOT, check_surface=False):
     """Check catalog and all versioned stage assets under data/stages/."""
     base_root = Path(root)
     issues = []
     checked_stages = []
     checked_memories = []
+    surface_solvers = {}
+    if check_surface:
+        from agent_wow_surface import create_default_motion_solver
+        import agent_wow_session as _sess
+        default_mmaps = _sess.MMAPS
+        if not Path(default_mmaps).exists() and Path('/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps').exists():
+            default_mmaps = '/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps'
+    else:
+        default_mmaps = None
 
     catalog_path = base_root / 'data/leveling_stages.json'
     try:
@@ -427,11 +436,33 @@ def validate_stages(*, root=ROOT):
                 continue
 
             stage_issues = []
+            from agent_wow_jadefire_profiles import load_profiles
+            try:
+                load_profiles(data)
+            except ValueError as exc:
+                stage_issues.append(f'invalid jadefire_three_response: {exc}')
             for key in ('stage_id', 'start_level', 'stop_level', 'bounds', 'base'):
                 if key not in data:
                     stage_issues.append(f'missing {key}')
             if data.get('start_level', 0) >= data.get('stop_level', 0):
                 stage_issues.append('invalid start_level/stop_level')
+            raw_bfp = data.get('bag_full_policy')
+            if raw_bfp is None and isinstance(data.get('default_flags'), dict):
+                raw_bfp = data['default_flags'].get('bag_full_policy')
+            if raw_bfp is not None and str(raw_bfp).strip().lower() not in ('xp', 'economy'):
+                stage_issues.append(f'invalid bag_full_policy: {raw_bfp!r}')
+            cons = data.get('consumables')
+            if cons is not None:
+                if not isinstance(cons, dict):
+                    stage_issues.append('consumables must be an object')
+                else:
+                    resup = cons.get('resupply')
+                    if resup is not None:
+                        if not isinstance(resup, dict):
+                            stage_issues.append('consumables.resupply must be an object')
+                        else:
+                            from agent_wow_consumables import validate_food_resupply_counts
+                            stage_issues.extend(validate_food_resupply_counts(resup))
             base = data.get('base') or {}
             anchor = base.get('login_anchor') or data.get('login_anchor')
             out = base.get('out') or []
@@ -546,15 +577,55 @@ def validate_stages(*, root=ROOT):
                                     if exp_rects and not any(float(r[0]) <= float(pos[0]) <= float(r[1]) and float(r[2]) <= float(pos[1]) <= float(r[3]) for r in exp_rects):
                                         stage_issues.append(f'bounds_expansion.spawns[{si}] outside configured expansion zones')
 
+            surface_audit = None
+            if check_surface and out and back:
+                map_id = int(data.get('map', 1))
+                if map_id not in surface_solvers:
+                    surface_solvers[map_id] = create_default_motion_solver(map_id, mmaps_dir=default_mmaps)
+                solver = surface_solvers.get(map_id)
+                if solver is not None:
+                    paths = [out, back]
+                    if isinstance(tail, dict):
+                        if tail.get('to_refuge'): paths.append(tail['to_refuge'])
+                        if tail.get('from_refuge'): paths.append(tail['from_refuge'])
+                    if isinstance(svc, dict):
+                        if svc.get('to_vendor'): paths.append(svc['to_vendor'])
+                        if svc.get('from_vendor'): paths.append(svc['from_vendor'])
+                    tot = {'total_points': 0, 'map_snapped': 0, 'vmap_snapped': 0, 'fallback_nav': 0, 'steep_count': 0, 'drop_count': 0, 'max_z_delta': 0.0}
+                    for raw_p in paths:
+                        if len(raw_p) < 2: continue
+                        pts_d = [{'x': p[0], 'y': p[1], 'z': p[2]} for p in raw_p[1:]]
+                        solved = solver.solve_path(raw_p[0], pts_d, allow_swim=bool(data.get('allow_water_nav')))
+                        sm = solved.summary
+                        for k in ('total_points', 'map_snapped', 'vmap_snapped', 'fallback_nav', 'steep_count'):
+                            tot[k] += int(sm.get(k, 0))
+                        tot['max_z_delta'] = max(tot['max_z_delta'], float(sm.get('max_z_delta', 0.0)))
+                        tot['drop_count'] += int(sm.get('fall_events', 0))
+                    fb_ratio = round(tot['fallback_nav'] / max(1, tot['total_points']), 4)
+                    tot['fallback_ratio'] = fb_ratio
+                    surface_audit = tot
+                    if fb_ratio > 0.25:
+                        stage_issues.append(f'high surface fallback ratio: {fb_ratio:.1%} ({tot["fallback_nav"]}/{tot["total_points"]})')
+
             if stage_issues:
                 issues.extend(f'{rel}: {msg}' for msg in stage_issues)
-            checked_stages.append({
+            entry_rec = {
                 'file': rel,
                 'stage_id': data.get('stage_id'),
                 'band': [data.get('start_level'), data.get('stop_level')],
                 'default_flags': data.get('default_flags'),
                 'ok': len(stage_issues) == 0,
-            })
+            }
+            if surface_audit is not None:
+                entry_rec['surface_audit'] = surface_audit
+            checked_stages.append(entry_rec)
+
+    for solver in surface_solvers.values():
+        if solver is not None:
+            try:
+                solver.surface.close()
+            except Exception:
+                pass
 
     return {
         'ok': len(issues) == 0,
@@ -596,6 +667,8 @@ def _print_diagnose(diag, pkt=None):
         print(f"patrol: {diag['patrol_statuses']}")
     if diag['dispatch_rejection_outcomes']:
         print(f"dispatch_rejections: {diag['dispatch_rejection_outcomes']}")
+    if any(diag.get('stale_unit_outcomes', {}).values()):
+        print(f"stale_unit_outcomes: {diag['stale_unit_outcomes']}")
     if diag['recovery_incoming_decisions']:
         print(f"recovery_incoming: {diag['recovery_incoming_decisions']}")
     if diag['warrior_spells']:
@@ -797,6 +870,7 @@ def main():
     p_scout.add_argument('--json', action='store_true')
 
     p_val = sub.add_parser('validate-stages', help='Validate data/stages/*.json and data/leveling_stages.json')
+    p_val.add_argument('--surface', action='store_true', help='Also run .map + vmaps surface/slope audit on all stage corridors')
     p_val.add_argument('--json', action='store_true')
 
     args = parser.parse_args()
@@ -867,7 +941,7 @@ def main():
         return
 
     if args.command == 'validate-stages':
-        res = validate_stages(root=ROOT)
+        res = validate_stages(root=ROOT, check_surface=bool(args.surface))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         raise SystemExit(0 if res['ok'] else 1)
 

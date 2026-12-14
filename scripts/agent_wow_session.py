@@ -118,6 +118,7 @@ class PureNetworkBackend:
         self.checkpoint_interval_seconds = float(checkpoint_interval_seconds)
         self._last_checkpoint_wall = None
         self._checkpoint_cursor = -1
+        self._checkpoint_defer_depth = 0
         # Advisory records the combat recovery state machine's decisions into
         # the existing evidence without changing dispatch order, outcome
         # strings or start_sent_once semantics. It is opt-in and never
@@ -145,6 +146,10 @@ class PureNetworkBackend:
         # so that reply is the only authoritative position available.
         self.submitted_position = None
         self.observed_position = None
+        self.surface_solver = None
+        self.allow_swim = False
+        self.fall_state = None
+        self.on_transport = False
         self.session_start_position = None
         self.approach_confirmation = None
         # The route actually submitted to reach the target, kept so the escape
@@ -186,10 +191,24 @@ class PureNetworkBackend:
         self._stream_high_water = max(getattr(self, '_stream_high_water', 0), estimate)
         return self._stream_high_water
 
+    def defer_checkpoint(self):
+        """Context manager suppressing non-forced packet checkpoint disk I/O during latency-sensitive dispatch."""
+        backend = self
+        class _DeferCheckpoint:
+            def __enter__(self):
+                backend._checkpoint_defer_depth = int(getattr(backend, '_checkpoint_defer_depth', 0)) + 1
+                return backend
+            def __exit__(self, exc_type, exc, tb):
+                backend._checkpoint_defer_depth = max(0, int(getattr(backend, '_checkpoint_defer_depth', 0)) - 1)
+                return False
+        return _DeferCheckpoint()
+
     def write_checkpoint(self, *, force=False, now=None):
         """Write live packet checkpoint, throttled by checkpoint_interval_seconds unless forced."""
         path = getattr(self, 'checkpoint_path', None)
         if path is None:
+            return False
+        if not force and int(getattr(self, '_checkpoint_defer_depth', 0)) > 0:
             return False
         wall = time.monotonic() if now is None else float(now)
         interval = float(getattr(self, 'checkpoint_interval_seconds', 5.0))
@@ -231,7 +250,7 @@ class PureNetworkBackend:
                     sequence = int(packet['sequence'])
                     if sequence != self.cursor + 1:
                         raise RuntimeError('sequence gap')
-                    self.packets.append({'sequence': sequence, 'monotonic_ms': packet.get('monotonicMs', 0), 'opcode': packet['opcode'], 'payload_base64': packet['payload']})
+                    self.packets.append({'sequence': sequence, 'monotonic_ms': packet.get('monotonicMs', 0), 'opcode': packet['opcode'], 'payload_base64': packet.get('payload', '')})
                     self.cursor = sequence
                 if self.cursor >= int(body.get('lastSequence', 0)):
                     caught_up = True
@@ -293,11 +312,20 @@ class PureNetworkBackend:
                 sequence = int(packet['sequence'])
                 if sequence != self.cursor + 1:
                     raise RuntimeError('sequence gap')
-                self.packets.append({'sequence': sequence, 'monotonic_ms': packet.get('monotonicMs', 0), 'opcode': packet['opcode'], 'payload_base64': packet['payload']})
+                self.packets.append({'sequence': sequence, 'monotonic_ms': packet.get('monotonicMs', 0), 'opcode': packet['opcode'], 'payload_base64': packet.get('payload', '')})
                 self.cursor = sequence
             self.result['operations'].append({'cursor': self.cursor, 'last_sequence': body.get('lastSequence'), 'page_count': len(body.get('packets', []))})
             time.sleep(.25)
         self.state = self.drain()
+        # Allow newly spawned character and observer clients to settle before
+        # issuing the first movement packet (eliminates first-leg slope stutter).
+        try:
+            settle_s = float(os.environ.get('AGENT_WOW_POST_LOGIN_SETTLE_SEC', '2.0'))
+        except ValueError:
+            settle_s = 2.0
+        if settle_s > 0.0:
+            time.sleep(min(settle_s, 5.0))
+            self.state = self.drain()
         # The bridge starts tracking the character at the login point; until
         # it reports a submitted position, that is the character.
         if self.submitted_position is None:
@@ -503,32 +531,65 @@ class PureNetworkBackend:
         under 30 yards and a leftover shorter than 0.05 yards is merged into
         the previous chunk instead of being sent on its own.
         """
+        solver = getattr(self, 'surface_solver', None)
+        swim_flags = None
+        fall_flags = None
+        if solver is not None and points:
+            from agent_wow_surface import gravity_enabled_by_env
+            origin = list((self.submitted_position or self.current_position
+                           or self.observed_position
+                           or [points[0]['x'], points[0]['y'], points[0]['z']])[:3])
+            solved = solver.solve_path(
+                origin, points,
+                allow_swim=bool(getattr(self, 'allow_swim', False)),
+                enable_gravity=gravity_enabled_by_env(),
+                fall_state=getattr(self, 'fall_state', None),
+                on_transport=bool(getattr(self, 'on_transport', False)),
+            )
+            self.fall_state = solved.end_fall_state
+            points = solved.points
+            swim_flags = solved.swim_segments
+            fall_flags = solved.fall_segments
         replies = []
         chunks = []
         chunk = []
+        chunk_swim = []
+        chunk_fall = []
         length = 0.0
         previous = None
-        for point in points:
+        for idx, point in enumerate(points):
             xyz = [point['x'], point['y'], point['z']]
             if previous is None:
                 previous = xyz
             distance = math.dist(previous, xyz)
             if chunk and length + distance > (7 if contact_stop else 30):
-                chunks.append((chunk, length))
+                chunks.append((chunk, chunk_swim, chunk_fall, length))
                 chunk = []
+                chunk_swim = []
+                chunk_fall = []
                 length = 0.0
             chunk.append(point)
+            if swim_flags is not None:
+                chunk_swim.append(swim_flags[idx])
+            if fall_flags is not None:
+                chunk_fall.append(fall_flags[idx])
             length += distance
             previous = xyz
         if chunk:
             if chunks and length < 0.05:
-                chunks[-1] = (chunks[-1][0] + chunk, chunks[-1][1] + length)
+                prev_c, prev_s, prev_f, prev_l = chunks[-1]
+                chunks[-1] = (prev_c + chunk, prev_s + chunk_swim, prev_f + chunk_fall, prev_l + length)
             else:
-                chunks.append((chunk, length))
-        for points_chunk, chunk_length in chunks:
+                chunks.append((chunk, chunk_swim, chunk_fall, length))
+        for points_chunk, swim_chunk, fall_chunk, chunk_length in chunks:
             if chunk_length < 0.05:
                 continue
-            reply = self.rpc('bridge.follow_path', {'points': points_chunk, 'run': run})
+            rpc_params = {'points': points_chunk, 'run': run}
+            if swim_chunk and any(swim_chunk):
+                rpc_params['swimSegments'] = swim_chunk
+            if fall_chunk and any(fall_chunk):
+                rpc_params['fallSegments'] = fall_chunk
+            reply = self.rpc('bridge.follow_path', rpc_params)
             replies.append(reply)
             if 'error' in reply:
                 message = reply['error'].get('message', 'path rejected')
@@ -1026,15 +1087,16 @@ class PureNetworkBackend:
             # independently of an old completed chase spline. Keep the spatial
             # <=5 check; a bystander or old hit cannot authorize dispatch.
             packet_times = {p['sequence']:p.get('monotonic_ms',0) for p in self.packets[-256:]}
-            recent_melee = any(e.get('kind') == 'attacker_state'
+            melee_sequence = max((e['sequence'] for e in state.get('event_log', [])[-128:]
+                               if e.get('kind') == 'attacker_state'
                                and (e.get('attack') or {}).get('attacker_guid') == guid
                                and (e.get('attack') or {}).get('target_guid') == self.self_guid
                                and e.get('sequence') in packet_times
                                # s1's same-GUID swings were 2022--2231ms apart.
                                # One second rejects genuine contact between
                                # normal swings; retain identity and <=5yd gates.
-                               and 0 <= now-packet_times[e['sequence']] <= 3000
-                               for e in state.get('event_log', [])[-128:])
+                               and 0 <= now-packet_times[e['sequence']] <= 3000), default=None)
+            recent_melee = melee_sequence is not None
             fresh = fresh or settled_endpoint or recent_melee
             sample = {'target_guid': guid, 'monotonic_ms': now,
                       'motion_sequence': motion.get('source_sequence'),
@@ -1042,6 +1104,7 @@ class PureNetworkBackend:
                        'position_source': source, 'distance': distance, 'fresh': fresh,
                        'settled_endpoint': settled_endpoint,
                        'recent_same_guid_melee':recent_melee,
+                       'melee_sequence':melee_sequence,
                       'attackers': [o['guid'] for o in attackers]}
             samples.append(sample)
             if fresh and distance <= 5:

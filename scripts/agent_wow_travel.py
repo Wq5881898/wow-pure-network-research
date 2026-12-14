@@ -163,6 +163,9 @@ def prepare_return(backend, corridor, planned_points):
             raw = backend._nav(end,start)
             raw = {**raw, 'waypoints': raw.get('surface_samples') or raw['waypoints']}
             validated = backend._densify(raw,end,slope_tolerance=.7)
+            solver = getattr(backend, 'surface_solver', None)
+            if solver is not None and validated:
+                validated = solver.solve_path(end, validated, allow_swim=bool(getattr(backend, 'allow_swim', False))).points
             reverse = [end] + [[p[k] for k in ('x','y','z')] for p in validated]
             original = list(reversed(new_edges))
             if (validated and math.dist(reverse[-1],start) <= .25
@@ -276,6 +279,12 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
             # The distant goal candidate must not turn one leg into a whole
             # journey. Return to the travel observer at least every radius.
             points = _bounded_leg(points, start, radius)
+            solver = getattr(backend, 'surface_solver', None)
+            if solver is not None and points:
+                try:
+                    points = solver.solve_path(start, points, allow_swim=bool(getattr(backend, 'allow_swim', False)), reject_steep_climb=True).points
+                except ValueError:
+                    continue
         except RuntimeError:
             continue
         if not points:
@@ -333,7 +342,7 @@ def record_travel(function):
 @record_travel
 def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
            sleep=time.sleep, clock=time.monotonic, combat_handoff=None, validated_corridor=None,
-           progress=None, on_landing=None, recover_combat=None):
+           progress=None, on_landing=None, recover_combat=None, batch_distance=7.0):
     """Walk towards the goal, one leg at a time, observing after each leg.
 
     Stops early and reports when the character is hurt or engaged: the travel
@@ -405,6 +414,11 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
             legs_taken.append({'index': index, 'planned': False,
                                 'reason': 'no walkable leg towards the goal'})
             break
+        solver = getattr(backend, 'surface_solver', None)
+        if solver is not None and leg.get('points'):
+            from agent_wow_surface import gravity_enabled_by_env
+            solved_leg = solver.solve_path(start, leg['points'], allow_swim=bool(getattr(backend, 'allow_swim', False)), enable_gravity=gravity_enabled_by_env(), on_transport=bool(getattr(backend, 'on_transport', False)))
+            leg = {**leg, 'points': solved_leg.points, 'end': [solved_leg.points[-1]['x'], solved_leg.points[-1]['y'], solved_leg.points[-1]['z']]}
         visited.append(list(leg['end']))
         try:
             with (activity.phase('return_route_precheck', leg=index) if activity else nullcontext()):
@@ -457,7 +471,7 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
         # The prevalidated full return is authorization; the active return
         # contains ONLY edges actually submitted, never the unvisited suffix.
         previous = list(start)
-        for batch in movement_batches(leg['points'], previous):
+        for batch in movement_batches(leg['points'], previous, distance=batch_distance):
             point = batch[-1]
             destination = [point[k] for k in ('x','y','z')]
             if math.dist(previous[:2], destination[:2]) < .05:
