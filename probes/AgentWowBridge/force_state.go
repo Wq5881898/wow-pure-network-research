@@ -28,7 +28,7 @@ var forceSpeedSpecs = map[uint32]speedOpcodeSpec{
 	0x2de: {ackOp: 0x2df, hasExtraByte: false, field: "turn_rate", minSpeed: 0.1, maxSpeed: 30.0},
 	0x381: {ackOp: 0x382, hasExtraByte: false, field: "flight", minSpeed: 0.1, maxSpeed: 60.0},
 	0x383: {ackOp: 0x384, hasExtraByte: false, field: "flight_back", minSpeed: 0.1, maxSpeed: 60.0},
-	0x45a: {ackOp: 0x45b, hasExtraByte: false, field: "pitch_rate", minSpeed: 0.1, maxSpeed: 30.0},
+	0x45c: {ackOp: 0x45d, hasExtraByte: false, field: "pitch_rate", minSpeed: 0.1, maxSpeed: 30.0},
 }
 
 func readPackedGUID(payload []byte) (uint64, int, bool) {
@@ -146,7 +146,7 @@ func timeSyncRespPayload(counter, clientTimeMs uint32) []byte {
 	return out
 }
 
-// Server -> Client MSG_MOVE_TELEPORT_ACK (0x0C5): Player.cpp:1345-1348
+// Server -> Client MSG_MOVE_TELEPORT_ACK (0x0C7): Player.cpp:1345-1348
 // PackedGUID + uint32 counter + MovementInfo (flags:u32, flags2:u16, time:u32, x,y,z,o:4*f32, ...).
 func parseTeleportPacket(payload []byte) (uint64, uint32, uint32, [4]float32, bool) {
 	var pos [4]float32
@@ -168,7 +168,7 @@ func parseTeleportPacket(payload []byte) (uint64, uint32, uint32, [4]float32, bo
 	return guid, counter, flags, pos, true
 }
 
-// Client -> Server MSG_MOVE_TELEPORT_ACK (0x0C5): MovementHandler.cpp:278-282
+// Client -> Server MSG_MOVE_TELEPORT_ACK (0x0C7): MovementHandler.cpp:278-282
 // PackedGUID + uint32 flags + uint32 time.
 func teleportAckPayload(guid uint64, flags, clock uint32) []byte {
 	out := appendPackedGUID(nil, guid)
@@ -442,8 +442,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		return
 	}
 
-	// 4. MSG_MOVE_TELEPORT_ACK (0x0C5): near teleport / Blink / GM summon
-	if opcode == 0x0c5 {
+	// 4. MSG_MOVE_TELEPORT_ACK (0x0C7): near teleport / Blink / GM summon
+	if opcode == 0x0c7 {
 		if guid, _, flags, pos, ok := parseTeleportPacket(payload); ok && guid == self {
 			b.position = pos
 			b.positioned = true
@@ -459,7 +459,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 						return
 					}
 					_, _ = b.session.SendPacket(ackCtx, &mod.SendPacketRequest{
-						Opcode:  0x0c5,
+						Opcode:  0x0c7,
 						Payload: teleportAckPayload(g, fl, clock.ClientTimeMs),
 					})
 				}(guid, flags)

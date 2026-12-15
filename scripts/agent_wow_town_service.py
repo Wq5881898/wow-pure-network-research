@@ -848,7 +848,10 @@ def _walk_town_path(
             return False, traversed, 'town_chunk_invalid'
         if assess_path_fn is not None and not assess_path_fn(state, here, chunk):
             return False, traversed, 'town_path_live_blocker'
-        reply = backend.rpc('bridge.follow_path', {'points': chunk, 'run': True})
+        from agent_wow_surface import send_solved_follow_path
+        reply, solved_info = send_solved_follow_path(
+            backend, chunk, run=True, origin=here, drain_between_chunks_fn=backend.drain,
+        )
         land = (reply.get('result') or {}).get('submittedPosition')
         if not land:
             return False, traversed, 'town_move_rejected'
@@ -869,7 +872,12 @@ def _walk_town_path(
                 'cursor': getattr(backend, 'cursor', 0),
                 'epoch': time.time(),
             })
-        if math.dist(actual, [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]) > 0.2:
+        expected_end = (
+            solved_info['endpoint']
+            if (solved_info.get('had_fall') and solved_info.get('endpoint'))
+            else [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]
+        )
+        if math.dist(actual, expected_end) > 0.2:
             return False, traversed, 'town_partial_landing'
         state = backend.drain()
         if not _is_safe_idle(state, self_guid):

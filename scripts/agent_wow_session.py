@@ -150,6 +150,12 @@ class PureNetworkBackend:
         self.allow_swim = False
         self.fall_state = None
         self.on_transport = False
+        self.run_speed = None
+        self.walk_speed = None
+        self._last_speed_event_seq = 0
+        self.last_solved_endpoint = None
+        self.last_solved_had_fall = False
+        self.last_solved_points = []
         self.session_start_position = None
         self.approach_confirmation = None
         # The route actually submitted to reach the target, kept so the escape
@@ -293,6 +299,25 @@ class PureNetworkBackend:
                 self.session_start_position = decoded['login']['position_xyzo'][:3]
         if decoded.get('self'):
             self.observed_position = decoded['self']['movement']['position_xyzo'][:3]
+            me_dec = decoded['self']
+            if isinstance(me_dec.get('run_speed'), (int, float)) and 0.1 <= float(me_dec['run_speed']) <= 30.0:
+                self.run_speed = float(me_dec['run_speed'])
+            if isinstance(me_dec.get('walk_speed'), (int, float)) and 0.1 <= float(me_dec['walk_speed']) <= 30.0:
+                self.walk_speed = float(me_dec['walk_speed'])
+        last_sp_seq = int(getattr(self, '_last_speed_event_seq', 0))
+        for ev in (decoded.get('event_log') or []):
+            ev_seq = int(ev.get('sequence') or 0)
+            if ev_seq <= last_sp_seq:
+                continue
+            if ev.get('kind') == 'force_run_speed_change' and ev.get('speed') is not None:
+                if not ev.get('guid') or str(ev.get('guid')) == str(self.self_guid):
+                    self.run_speed = float(ev['speed'])
+                    last_sp_seq = ev_seq
+            elif ev.get('opcode') == 0x2da and ev.get('speed') is not None:
+                if not ev.get('guid') or str(ev.get('guid')) == str(self.self_guid):
+                    self.walk_speed = float(ev['speed'])
+                    last_sp_seq = ev_seq
+        self._last_speed_event_seq = last_sp_seq
         # Sync Python-side submitted_position with server-driven self 0x0DD splines (Charge/Intercept).
         last_m_seq = getattr(self, '_last_self_motion_seq', 0)
         for m in (decoded.get('motions') or []):
@@ -304,6 +329,81 @@ class PureNetworkBackend:
                     self.submitted_position = [float(dest[0]), float(dest[1]), float(dest[2])]
                     last_m_seq = seq
         self._last_self_motion_seq = last_m_seq
+        # Sync observed_position & submitted_position on MSG_MOVE_TELEPORT_ACK (0x0C5).
+        last_tp_seq = int(getattr(self, '_last_teleport_event_seq', 0))
+        for ev in (decoded.get('event_log') or []):
+            ev_seq = int(ev.get('sequence') or 0)
+            if ev_seq <= last_tp_seq:
+                continue
+            if ev.get('kind') == 'teleport_ack' and ev.get('position_xyzo'):
+                if not ev.get('guid') or str(ev.get('guid')) == str(self.self_guid):
+                    tp_xyz = [float(v) for v in ev['position_xyzo'][:3]]
+                    self.observed_position = list(tp_xyz)
+                    self.submitted_position = list(tp_xyz)
+                    self.fall_state = None
+                    last_tp_seq = ev_seq
+        self._last_teleport_event_seq = last_tp_seq
+        # On SMSG_FORCE_MOVE_UNROOT (0x0EA), if still floating mid-air, immediately free-fall straight down.
+        last_ur_seq = int(getattr(self, '_last_unroot_event_seq', 0))
+        unrooted_now = False
+        for ev in (decoded.get('event_log') or []):
+            ev_seq = int(ev.get('sequence') or 0)
+            if ev_seq <= last_ur_seq:
+                continue
+            if ev.get('kind') == 'force_unroot':
+                if not ev.get('guid') or str(ev.get('guid')) == str(self.self_guid):
+                    unrooted_now = True
+                    last_ur_seq = ev_seq
+        self._last_unroot_event_seq = last_ur_seq
+        if unrooted_now and not getattr(self, '_settling_unroot_fall', False):
+            solver = getattr(self, 'surface_solver', None)
+            cur = self.submitted_position or self.observed_position
+            if solver is not None and hasattr(solver, 'surface') and hasattr(solver, 'solve_fall_segment') and cur and len(cur) >= 3:
+                try:
+                    sample = solver.surface.sample_batch([(float(cur[0]), float(cur[1]), float(cur[2]))])[0]
+                    support_z, _src = solver._surface_contact_z(sample, float(cur[2]), float(cur[2]), float(cur[2]))
+                    if sample.liquid_z is not None and (sample.water_depth or 0.0) >= float(getattr(solver, 'swim_submersion', 1.55)):
+                        support_z = max(float(support_z), float(sample.liquid_z) - float(getattr(solver, 'swim_submersion', 1.55)))
+                    if float(cur[2]) - float(support_z) > 0.5:
+                        self._settling_unroot_fall = True
+                        try:
+                            start_xyz = [float(cur[0]), float(cur[1]), float(cur[2])]
+                            target_xyz = [float(cur[0]), float(cur[1]), float(support_z)]
+                            steps, end_fstate, _ev = solver.solve_fall_segment(
+                                start_xyz,
+                                target_xyz,
+                                xy_speed=0.0,
+                                initial_vz=0.0,
+                                allow_swim=True,
+                            )
+                            vpts = [{'x': st['x'], 'y': st['y'], 'z': st['z']} for st in steps]
+                            vswim = [bool(st.get('swim')) for st in steps]
+                            vfall = [bool(st.get('falling')) for st in steps]
+                            from agent_wow_surface import chunk_solved_path
+                            subchunks = chunk_solved_path(
+                                vpts,
+                                origin=start_xyz,
+                                swim_flags=vswim,
+                                fall_flags=vfall,
+                                target_length=50.0,
+                            )
+                            for sc_pts, sc_swim, sc_fall, _, _ in subchunks:
+                                sc_params = {'points': sc_pts, 'run': True}
+                                if any(sc_swim):
+                                    sc_params['swimSegments'] = sc_swim
+                                if any(sc_fall):
+                                    sc_params['fallSegments'] = sc_fall
+                                rep = self.rpc('bridge.follow_path', sc_params)
+                                if 'error' in rep:
+                                    break
+                                sub_p = (rep.get('result') or {}).get('submittedPosition')
+                                if sub_p is not None:
+                                    self.submitted_position = [float(sub_p[0]), float(sub_p[1]), float(sub_p[2])]
+                            self.fall_state = end_fstate
+                        finally:
+                            self._settling_unroot_fall = False
+                except Exception:
+                    pass
         return decoded
 
     @timed_operation('build_and_login')
@@ -341,6 +441,10 @@ class PureNetworkBackend:
         # it reports a submitted position, that is the character.
         if self.submitted_position is None:
             self.submitted_position = list(self.state['login']['position_xyzo'][:3])
+        if self.surface_solver is None:
+            from agent_wow_surface import create_default_motion_solver
+            map_id = int(((self.state or {}).get('login') or {}).get('map', 1))
+            self.surface_solver = create_default_motion_solver(map_id, mmaps_dir=MMAPS)
         return self
 
     def close(self, force=False):
@@ -533,72 +637,66 @@ class PureNetworkBackend:
                 previous = point
         return points
 
-    @timed_operation('movement_submission', lambda points, run=False, contact_stop=False: {
+    @timed_operation('movement_submission', lambda points, run=False, contact_stop=False, **_kw: {
         'points': len(points), 'run': run, 'actual_motion_confirmed': False})
-    def _send_path(self, points, run=False, contact_stop=False):
-        """Send densified points in bridge-sized chunks.
-
-        The bridge rejects paths outside 0.05..50 yards, so chunks are kept
-        under 30 yards and a leftover shorter than 0.05 yards is merged into
-        the previous chunk instead of being sent on its own.
-        """
-        solver = getattr(self, 'surface_solver', None)
-        swim_flags = None
-        fall_flags = None
-        if solver is not None and points:
-            from agent_wow_surface import gravity_enabled_by_env
-            origin = list((self.submitted_position or self.current_position
-                           or self.observed_position
-                           or [points[0]['x'], points[0]['y'], points[0]['z']])[:3])
+    def _send_path(self, points, run=False, contact_stop=False, *,
+                   pre_solved=False, swim_segments=None, fall_segments=None,
+                   end_fall_state=None):
+        '''Send densified points in bridge-sized chunks without cutting mid-fall.'''
+        from agent_wow_surface import (
+            chunk_solved_path,
+            get_surface_solver,
+            gravity_enabled_by_env,
+            resolve_move_speed,
+        )
+        solver = get_surface_solver(self)
+        raw_origin = (
+            getattr(self, 'submitted_position', None)
+            or getattr(self, 'current_position', None)
+            or getattr(self, 'observed_position', None)
+        )
+        origin = list(raw_origin[:3]) if raw_origin is not None else None
+        swim_flags = list(swim_segments) if swim_segments is not None else None
+        fall_flags = list(fall_segments) if fall_segments is not None else None
+        if pre_solved:
+            if end_fall_state is not None:
+                self.fall_state = end_fall_state
+        elif solver is not None and points:
+            solve_origin = list((origin or [points[0]['x'], points[0]['y'], points[0]['z']])[:3])
             solved = solver.solve_path(
-                origin, points,
+                solve_origin, points,
                 allow_swim=bool(getattr(self, 'allow_swim', False)),
                 enable_gravity=gravity_enabled_by_env(),
+                run_speed=resolve_move_speed(self, run=bool(run)),
                 fall_state=getattr(self, 'fall_state', None),
                 on_transport=bool(getattr(self, 'on_transport', False)),
             )
             self.fall_state = solved.end_fall_state
             points = solved.points
-            swim_flags = solved.swim_segments
-            fall_flags = solved.fall_segments
+            swim_flags = list(solved.swim_segments)
+            fall_flags = list(solved.fall_segments)
+        self.last_solved_points = list(points)
+        self.last_solved_had_fall = bool(fall_flags and any(fall_flags))
+        self.last_solved_endpoint = (
+            [float(points[-1]['x']), float(points[-1]['y']), float(points[-1]['z'])]
+            if points else None
+        )
+        chunks = chunk_solved_path(
+            points,
+            origin=origin,
+            swim_flags=swim_flags,
+            fall_flags=fall_flags,
+            target_length=(7.0 if contact_stop else 30.0),
+        )
         replies = []
-        chunks = []
-        chunk = []
-        chunk_swim = []
-        chunk_fall = []
-        length = 0.0
-        previous = None
-        for idx, point in enumerate(points):
-            xyz = [point['x'], point['y'], point['z']]
-            if previous is None:
-                previous = xyz
-            distance = math.dist(previous, xyz)
-            if chunk and length + distance > (7 if contact_stop else 30):
-                chunks.append((chunk, chunk_swim, chunk_fall, length))
-                chunk = []
-                chunk_swim = []
-                chunk_fall = []
-                length = 0.0
-            chunk.append(point)
-            if swim_flags is not None:
-                chunk_swim.append(swim_flags[idx])
-            if fall_flags is not None:
-                chunk_fall.append(fall_flags[idx])
-            length += distance
-            previous = xyz
-        if chunk:
-            if chunks and length < 0.05:
-                prev_c, prev_s, prev_f, prev_l = chunks[-1]
-                chunks[-1] = (prev_c + chunk, prev_s + chunk_swim, prev_f + chunk_fall, prev_l + length)
-            else:
-                chunks.append((chunk, chunk_swim, chunk_fall, length))
-        for points_chunk, swim_chunk, fall_chunk, chunk_length in chunks:
-            if chunk_length < 0.05:
+        for points_chunk, swim_chunk, fall_chunk, chunk_len2d, chunk_len3d in chunks:
+            has_fall = bool(fall_chunk and any(fall_chunk))
+            if (chunk_len3d if has_fall else chunk_len2d) < 0.05:
                 continue
             rpc_params = {'points': points_chunk, 'run': run}
             if swim_chunk and any(swim_chunk):
                 rpc_params['swimSegments'] = swim_chunk
-            if fall_chunk and any(fall_chunk):
+            if has_fall:
                 rpc_params['fallSegments'] = fall_chunk
             reply = self.rpc('bridge.follow_path', rpc_params)
             replies.append(reply)

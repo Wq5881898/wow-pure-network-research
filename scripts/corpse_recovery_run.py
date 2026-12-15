@@ -66,9 +66,12 @@ def follow_detour_corridor(backend, corridor_xyz, *, phase, max_segment=12.0,
         return moves, here
     pts = [dict(zip('xyz', p[:3])) for p in corridor_xyz]
     chunks = return_chunks(pts, here, target_end, max_segment=max_segment, max_total=max_total)
+    from agent_wow_surface import send_solved_follow_path
     for idx, chunk in enumerate(chunks):
         here = _current_pos3(backend, state)
-        reply = backend.rpc('bridge.follow_path', {'points': chunk, 'run': True})
+        reply, solved_info = send_solved_follow_path(
+            backend, chunk, run=True, origin=here, drain_between_chunks_fn=backend.drain,
+        )
         land = (reply.get('result') or {}).get('submittedPosition')
         if not land:
             raise RuntimeError(f'{phase} chunk {idx} not accepted: {reply}')
@@ -79,11 +82,16 @@ def follow_detour_corridor(backend, corridor_xyz, *, phase, max_segment=12.0,
             backend.position_context.submitted(land, backend.cursor, f'{phase}_{idx}', time.monotonic())
         state = backend.drain()
         me = state['self']
-        err = round(math.dist(actual, xyz(chunk[-1])), 4)
+        expected_end = (
+            solved_info['endpoint']
+            if (solved_info.get('had_fall') and solved_info.get('endpoint'))
+            else xyz(chunk[-1])
+        )
+        err = round(math.dist(actual, expected_end), 4)
         moves.append({
             'chunk': idx,
             'origin': here,
-            'target': list(xyz(chunk[-1])),
+            'target': list(expected_end),
             'actual': actual,
             'err': err,
             'hp': me.get('health'),
@@ -172,6 +180,10 @@ def main():
     try:
         backend.open()
         state = backend.drain()
+        if getattr(backend, 'surface_solver', None) is None:
+            from agent_wow_surface import create_default_motion_solver
+            map_id = int(((state or {}).get('login') or {}).get('map', 1))
+            backend.surface_solver = create_default_motion_solver(map_id, mmaps_dir=session.MMAPS)
         me = state['self']
         report['before'] = {'health': me.get('health'), 'ghost': me.get('ghost'),
                             'in_combat': me.get('in_combat'), 'level': me.get('level')}

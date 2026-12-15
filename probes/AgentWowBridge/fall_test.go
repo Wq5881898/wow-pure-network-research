@@ -1,11 +1,80 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
+	"sync"
 	"testing"
+	"time"
 	api "wow-research/bridge/api"
+	mod "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
+
+type recordingSessionClient struct {
+	mod.SessionClient
+	mu      sync.Mutex
+	clockMs uint32
+	sent    []*mod.SendPacketRequest
+	onSend  func(req *mod.SendPacketRequest, count int)
+}
+
+func (f *recordingSessionClient) GetClock(_ context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*mod.ClockResponse, error) {
+	f.mu.Lock()
+	f.clockMs += 50
+	ms := f.clockMs
+	f.mu.Unlock()
+	return &mod.ClockResponse{ClientTimeMs: ms}, nil
+}
+
+func (f *recordingSessionClient) SendPacket(_ context.Context, req *mod.SendPacketRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	f.mu.Lock()
+	f.sent = append(f.sent, req)
+	cnt := len(f.sent)
+	hook := f.onSend
+	f.mu.Unlock()
+	if hook != nil {
+		hook(req, cnt)
+	}
+	return &emptypb.Empty{}, nil
+}
+
+func (f *recordingSessionClient) snapshot() []*mod.SendPacketRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*mod.SendPacketRequest, len(f.sent))
+	copy(out, f.sent)
+	return out
+}
+
+func countOpcode(reqs []*mod.SendPacketRequest, op uint32) int {
+	n := 0
+	for _, r := range reqs {
+		if r.Opcode == op {
+			n++
+		}
+	}
+	return n
+}
+
+func decodeFallFields(payload []byte) (flags uint32, fallTimeMs uint32, xyspeed float32, hasFall bool) {
+	// Packed GUID for guid=11 is 2 bytes (mask + 0x0b).
+	off := 2
+	flags = binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4 + 2 + 4 + 16 // flags + flags2 + clock + xyzo
+	if flags&(0x00200000|0x02000000) != 0 {
+		off += 4
+	}
+	fallTimeMs = binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	if flags&0x00001000 != 0 && off+16 <= len(payload) {
+		hasFall = true
+		xyspeed = math.Float32frombits(binary.LittleEndian.Uint32(payload[off+12 : off+16]))
+	}
+	return
+}
 
 func TestMovementPayloadWithFallEncoding(t *testing.T) {
 	// Ground packet: no FALLING flag -> no jump tail
@@ -47,5 +116,329 @@ func TestValidatePathAllowsVerticalJumpAndRejectsHugeStep(t *testing.T) {
 	tooSteep := []*api.Waypoint{{X: 10, Y: 20, Z: 26.5}} // |dz| = 3.5 > 3.0
 	if _, err := validatePathWithVertical(start, tooSteep, true); err == nil {
 		t.Fatalf("expected validatePath to reject |dz| > 3.0")
+	}
+}
+
+func TestFollowPathPersistsFallAcrossMidAirChunksAndLandsOnce(t *testing.T) {
+	fs := &recordingSessionClient{clockMs: 1000}
+	b := &bridge{
+		guid:       "11",
+		session:    fs,
+		position:   [4]float32{0, 0, 20, 0},
+		positioned: true,
+		runSpeed:   11.2,
+	}
+
+	// Chunk 1 ends mid-air (all fall=true): must NOT emit 0x0C9 or 0xB7, must persist b.pathFalling.
+	req1 := &api.PathRequest{
+		Run: true,
+		Points: []*api.Waypoint{
+			{X: 0.5, Y: 0, Z: 19.9},
+			{X: 1.0, Y: 0, Z: 19.6},
+			{X: 1.5, Y: 0, Z: 19.1},
+		},
+		FallSegments: []bool{true, true, true},
+	}
+	resp1, err := b.FollowPath(context.Background(), req1)
+	if err != nil {
+		t.Fatalf("chunk 1 FollowPath failed: %v", err)
+	}
+	if !b.pathFalling {
+		t.Fatalf("expected b.pathFalling=true after mid-air chunk 1")
+	}
+	if math.Abs(float64(resp1.SubmittedPosition[0]-1.5)) > 1e-3 || math.Abs(float64(resp1.SubmittedPosition[2]-19.1)) > 1e-3 {
+		t.Fatalf("unexpected chunk 1 submitted position: %v", resp1.SubmittedPosition)
+	}
+	sent1 := fs.snapshot()
+	if c := countOpcode(sent1, 0xc9); c != 0 {
+		t.Fatalf("mid-air chunk 1 must not send 0x0C9, sent %d", c)
+	}
+	if c := countOpcode(sent1, 0xb7); c != 0 {
+		t.Fatalf("mid-air chunk 1 must not send 0xB7 stop, sent %d", c)
+	}
+	// Verify live runSpeed (11.2) was encoded in falling heartbeat xyspeed and monotonic fallTimeMs.
+	var lastFallTime1 uint32
+	for _, pkt := range sent1 {
+		if pkt.Opcode == 0xee {
+			_, ft, xy, hasFall := decodeFallFields(pkt.Payload)
+			if !hasFall {
+				t.Fatalf("expected MOVEMENTFLAG_FALLING on chunk 1 0xEE")
+			}
+			if math.Abs(float64(xy-11.2)) > 1e-3 {
+				t.Fatalf("expected live xyspeed=11.2, got %v", xy)
+			}
+			lastFallTime1 = ft
+		}
+	}
+
+	// Chunk 2 inherits airborne state, takes one more airborne step, then lands (fall=false).
+	beforeChunk2 := len(sent1)
+	req2 := &api.PathRequest{
+		Run: true,
+		Points: []*api.Waypoint{
+			{X: 2.0, Y: 0, Z: 18.4},
+			{X: 2.5, Y: 0, Z: 17.5},
+		},
+		FallSegments: []bool{true, false},
+	}
+	resp2, err := b.FollowPath(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("chunk 2 FollowPath failed: %v", err)
+	}
+	if b.pathFalling {
+		t.Fatalf("expected b.pathFalling=false after landing in chunk 2")
+	}
+	if math.Abs(float64(resp2.SubmittedPosition[0]-2.5)) > 1e-3 || math.Abs(float64(resp2.SubmittedPosition[2]-17.5)) > 1e-3 {
+		t.Fatalf("unexpected chunk 2 submitted position: %v", resp2.SubmittedPosition)
+	}
+
+	allSent := fs.snapshot()
+	sent2 := allSent[beforeChunk2:]
+	if c := countOpcode(sent2, 0xb5); c != 0 {
+		t.Fatalf("chunk 2 inheriting mid-air fall must not emit duplicate 0xB5, got %d", c)
+	}
+	if c := countOpcode(allSent, 0xc9); c != 1 {
+		t.Fatalf("expected exactly ONE 0x0C9 across both chunks, got %d", c)
+	}
+	if c := countOpcode(allSent, 0xb7); c != 1 {
+		t.Fatalf("expected exactly ONE 0xB7 after landing, got %d", c)
+	}
+	for _, pkt := range sent2 {
+		if pkt.Opcode == 0xee {
+			_, ft, _, hasFall := decodeFallFields(pkt.Payload)
+			if !hasFall || ft < lastFallTime1 {
+				t.Fatalf("chunk 2 fallTimeMs=%d must continue monotonically from chunk 1 (%d)", ft, lastFallTime1)
+			}
+		}
+	}
+}
+
+func TestFollowPathAirborneRootInterruptsImmediatelyWithoutDuplicateFallLand(t *testing.T) {
+	fs := &recordingSessionClient{clockMs: 2000}
+	b := &bridge{
+		guid:       "11",
+		session:    fs,
+		position:   [4]float32{0, 0, 30, 0},
+		positioned: true,
+		runSpeed:   7.0,
+	}
+	eeSeen := 0
+	fs.onSend = func(req *mod.SendPacketRequest, _ int) {
+		if req.Opcode == 0xee {
+			eeSeen++
+			if eeSeen == 2 {
+				b.mu.Lock()
+				b.rooted = true
+				b.mu.Unlock()
+			}
+		}
+	}
+
+	req := &api.PathRequest{
+		Run: true,
+		Points: []*api.Waypoint{
+			{X: 0.4, Y: 0, Z: 29.9},
+			{X: 0.8, Y: 0, Z: 29.6},
+			{X: 1.2, Y: 0, Z: 29.1},
+			{X: 1.6, Y: 0, Z: 28.4},
+			{X: 2.0, Y: 0, Z: 27.5},
+			{X: 2.4, Y: 0, Z: 26.5},
+		},
+		FallSegments: []bool{true, true, true, true, true, false},
+	}
+	resp, err := b.FollowPath(context.Background(), req)
+	if err != nil {
+		t.Fatalf("FollowPath returned unexpected err: %v", err)
+	}
+	if b.pathFalling {
+		t.Fatalf("expected b.pathFalling=false after airborne root interrupt")
+	}
+	sent := fs.snapshot()
+	if eeCount := countOpcode(sent, 0xee); eeCount != 2 {
+		t.Fatalf("expected immediate stop after 2 airborne heartbeats on root, got %d", eeCount)
+	}
+	if c9 := countOpcode(sent, 0xc9); c9 != 0 {
+		t.Fatalf("expected NO fake mid-air 0x0C9 on airborne root interrupt, got %d", c9)
+	}
+	if b7 := countOpcode(sent, 0xb7); b7 != 1 {
+		t.Fatalf("expected exactly ONE 0xB7 stop packet on airborne root interrupt, got %d", b7)
+	}
+	if math.Abs(float64(resp.SubmittedPosition[0]-0.8)) > 1e-3 {
+		t.Fatalf("expected live b.position writeback at interrupted step (x=0.8), got %v", resp.SubmittedPosition)
+	}
+}
+
+func TestFollowPathAirborneTeleportAndChargeInterruptWithoutDuplicateFallLand(t *testing.T) {
+	t.Run("teleport_mid_fall", func(t *testing.T) {
+		fs := &recordingSessionClient{clockMs: 3000}
+		b := &bridge{
+			guid:       "11",
+			session:    fs,
+			position:   [4]float32{0, 0, 30, 0},
+			positioned: true,
+			sequence:   10,
+		}
+		eeSeen := 0
+		fs.onSend = func(req *mod.SendPacketRequest, _ int) {
+			if req.Opcode == 0xee {
+				eeSeen++
+				if eeSeen == 2 {
+					p := appendPackedGUID(nil, 11)
+					p = binary.LittleEndian.AppendUint32(p, 1)
+					p = binary.LittleEndian.AppendUint32(p, 0)
+					p = binary.LittleEndian.AppendUint16(p, 0)
+					p = binary.LittleEndian.AppendUint32(p, 3500)
+					for _, v := range []float32{100.0, 200.0, 50.0, 1.0} {
+						p = binary.LittleEndian.AppendUint32(p, math.Float32bits(v))
+					}
+					p = binary.LittleEndian.AppendUint32(p, 0)
+					b.mu.Lock()
+					b.handleForcedMovementPacket(0x0c7, p, 11)
+					b.mu.Unlock()
+				}
+			}
+		}
+		req := &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: 0.4, Y: 0, Z: 29.9},
+				{X: 0.8, Y: 0, Z: 29.6},
+				{X: 1.2, Y: 0, Z: 29.1},
+				{X: 1.6, Y: 0, Z: 28.4},
+				{X: 2.0, Y: 0, Z: 27.5},
+			},
+			FallSegments: []bool{true, true, true, true, false},
+		}
+		resp, err := b.FollowPath(context.Background(), req)
+		if err != nil {
+			t.Fatalf("FollowPath failed: %v", err)
+		}
+		if b.pathFalling {
+			t.Fatalf("expected b.pathFalling=false after teleport interrupt")
+		}
+		if math.Abs(float64(resp.SubmittedPosition[0]-100.0)) > 1e-3 || math.Abs(float64(resp.SubmittedPosition[2]-50.0)) > 1e-3 {
+			t.Fatalf("expected teleported position [100,200,50], got %v", resp.SubmittedPosition)
+		}
+		sent := fs.snapshot()
+		if ee := countOpcode(sent, 0xee); ee != 2 {
+			t.Fatalf("expected immediate stop after 2 heartbeats on teleport, got %d", ee)
+		}
+		if c9 := countOpcode(sent, 0xc9); c9 != 1 {
+			t.Fatalf("expected exactly ONE 0x0C9 on teleport interrupt, got %d", c9)
+		}
+	})
+
+	t.Run("charging_until_mid_fall", func(t *testing.T) {
+		fs := &recordingSessionClient{clockMs: 4000}
+		b := &bridge{
+			guid:       "11",
+			session:    fs,
+			position:   [4]float32{0, 0, 30, 0},
+			positioned: true,
+		}
+		eeSeen := 0
+		fs.onSend = func(req *mod.SendPacketRequest, _ int) {
+			if req.Opcode == 0xee {
+				eeSeen++
+				if eeSeen == 1 {
+					b.mu.Lock()
+					b.chargingUntil = time.Now().Add(2 * time.Second)
+					b.mu.Unlock()
+				}
+			}
+		}
+		req := &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: 0.4, Y: 0, Z: 29.9},
+				{X: 0.8, Y: 0, Z: 29.6},
+				{X: 1.2, Y: 0, Z: 29.1},
+				{X: 1.6, Y: 0, Z: 28.4},
+			},
+			FallSegments: []bool{true, true, true, false},
+		}
+		if _, err := b.FollowPath(context.Background(), req); err != nil {
+			t.Fatalf("FollowPath failed: %v", err)
+		}
+		if b.pathFalling {
+			t.Fatalf("expected b.pathFalling=false after chargingUntil interrupt")
+		}
+		sent := fs.snapshot()
+		if ee := countOpcode(sent, 0xee); ee != 1 {
+			t.Fatalf("expected immediate stop after 1 heartbeat on chargingUntil, got %d", ee)
+		}
+		if c9 := countOpcode(sent, 0xc9); c9 != 1 {
+			t.Fatalf("expected exactly ONE 0x0C9 on chargingUntil interrupt, got %d", c9)
+		}
+	})
+}
+
+func TestFollowPathCrossRPCTimeoutCleansUpAndUsesLiveSpeed(t *testing.T) {
+	prevTimeout := fallContinueTimeout
+	fallContinueTimeout = 30 * time.Millisecond
+	defer func() { fallContinueTimeout = prevTimeout }()
+
+	fs := &recordingSessionClient{clockMs: 5000}
+	b := &bridge{
+		guid:       "11",
+		session:    fs,
+		position:   [4]float32{0, 0, 20, 0},
+		positioned: true,
+		runSpeed:   7.0,
+	}
+	// Mid-fall speed bump from 7.0 -> 14.0 on 1st 0xEE
+	eeSeen := 0
+	fs.onSend = func(req *mod.SendPacketRequest, _ int) {
+		if req.Opcode == 0xee {
+			eeSeen++
+			if eeSeen == 1 {
+				b.mu.Lock()
+				b.runSpeed = 14.0
+				b.mu.Unlock()
+			}
+		}
+	}
+	_, err := b.FollowPath(context.Background(), &api.PathRequest{
+		Run: true,
+		Points: []*api.Waypoint{
+			{X: 0.4, Y: 0, Z: 19.9},
+			{X: 0.9, Y: 0, Z: 19.6},
+		},
+		FallSegments: []bool{true, true},
+	})
+	if err != nil {
+		t.Fatalf("mid-air chunk 1 failed: %v", err)
+	}
+	if !b.pathFalling {
+		t.Fatalf("expected b.pathFalling=true after chunk 1")
+	}
+	sent1 := fs.snapshot()
+	var xySpeeds []float32
+	for _, pkt := range sent1 {
+		if pkt.Opcode == 0xee {
+			_, _, xy, hasFall := decodeFallFields(pkt.Payload)
+			if hasFall {
+				xySpeeds = append(xySpeeds, xy)
+			}
+		}
+	}
+	if len(xySpeeds) != 2 || math.Abs(float64(xySpeeds[0]-7.0)) > 1e-3 || math.Abs(float64(xySpeeds[1]-14.0)) > 1e-3 {
+		t.Fatalf("expected live runSpeed transition [7.0, 14.0], got %v", xySpeeds)
+	}
+
+	// Let cross-RPC timeout expire, then send a ground step -> must emit ONE 0x0C9 cleanup and reset fall state.
+	time.Sleep(50 * time.Millisecond)
+	_, err = b.FollowPath(context.Background(), &api.PathRequest{
+		Run:    true,
+		Points: []*api.Waypoint{{X: 1.5, Y: 0, Z: 19.6}},
+	})
+	if err != nil {
+		t.Fatalf("post-timeout ground chunk failed: %v", err)
+	}
+	if b.pathFalling {
+		t.Fatalf("expected b.pathFalling=false after cross-RPC timeout cleanup")
+	}
+	if c9 := countOpcode(fs.snapshot(), 0xc9); c9 != 1 {
+		t.Fatalf("expected exactly ONE 0x0C9 on cross-RPC timeout cleanup, got %d", c9)
 	}
 }

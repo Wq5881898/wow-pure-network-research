@@ -164,15 +164,23 @@ def execute(backend, chunks, journal, *, clock=time.monotonic,
             entry = {'index': i, 'status': 'unknown', 'expected': points[-1]}
             report['chunks'].append(entry)
             persist()
-            reply = backend.rpc('bridge.follow_path', {
-                'points': [dict(zip(('x', 'y', 'z'), p)) for p in points], 'run': True})
+            from agent_wow_surface import send_solved_follow_path
+            pts_dicts = [dict(zip(('x', 'y', 'z'), p)) for p in points]
+            reply, solved_info = send_solved_follow_path(
+                backend, pts_dicts, run=True, origin=list(current['position'][:3]),
+            )
             entry['reply'] = reply
             if 'error' in reply:
                 entry['status'] = 'unknown'
                 report['status'] = 'movement_unknown'
                 return report
             submitted = reply.get('result', {}).get('submittedPosition')
-            if not submitted or math.dist(submitted[:3], points[-1]) > .1:
+            expected_end = (
+                solved_info['endpoint']
+                if (solved_info.get('had_fall') and solved_info.get('endpoint'))
+                else points[-1]
+            )
+            if not submitted or math.dist(submitted[:3], expected_end) > .1:
                 report['status'] = 'submission_unknown'
                 return report
             entry['status'] = 'submitted_unconfirmed'

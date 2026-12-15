@@ -27,7 +27,24 @@ from agent_wow_surface_plan import hostile_entries_from_rows, load_world_rows
 from agent_wow_run_ledger import record_trial_report
 from agent_wow_bow_pull import SHOOT, bow_assist_blockers, bow_declined_before_shot, choose_pull_route, settled_bow_gap, shot_evidence
 from agent_wow_liquid import OutdoorLiquidMap, swim_segments
-from agent_wow_surface import create_default_motion_solver, gravity_enabled_by_env
+from agent_wow_surface import (
+    create_default_motion_solver,
+    gravity_enabled_by_env,
+    send_solved_follow_path,
+)
+
+
+def expected_landing_endpoint(chunk, solved_info=None):
+    """Return expected landing XYZ: solver predicted landing for fall/projectile segments, else chunk[-1]."""
+    if (
+        isinstance(solved_info, dict)
+        and solved_info.get('had_fall')
+        and solved_info.get('endpoint')
+        and len(solved_info['endpoint']) >= 3
+    ):
+        ep = solved_info['endpoint']
+        return [float(ep[0]), float(ep[1]), float(ep[2])]
+    return list(xyz(chunk[-1]))
 from agent_wow_target_loop import (
     FAILURE_BLACKLIST_SECONDS, POSTKILL_DWELL_SECONDS, active_objective_counts, choose_from_scan,
     note_failure, occupied, patrol_objective_scores)
@@ -2998,7 +3015,8 @@ def execute_field_leash_retreat_and_resume(
                 raise RuntimeError('field leash recovery command not accepted')
             actual = list(land[:3])
             set_pos(land)
-            if math.dist(actual, xyz(chunk[-1])) > 0.1:
+            expected_end = expected_landing_endpoint(chunk, getattr(rpc_fn, 'last_solved_info', None))
+            if math.dist(actual, expected_end) > 0.1:
                 raise RuntimeError('partial field leash recovery endpoint; retain owner')
             suffix = [p for tail in chunks[1:] for p in tail]
             new_escape = dict(escape, origin=actual, points=points([actual]) + suffix)
@@ -4200,40 +4218,39 @@ def main():
         if method!='bridge.follow_path':
             return b.rpc(method,params)
         origin=list(b.submitted_position[:3])
-        call_params=params
-        modes=None
-        if surface_solver is not None and params.get('points'):
-            solved=surface_solver.solve_path(
-                origin,params['points'],
-                allow_swim=bool(P.get('allow_water_nav')),
-                enable_gravity=gravity_enabled_by_env(),
-                fall_state=getattr(b,'fall_state',None),
-                on_transport=bool(getattr(b,'on_transport',False)),
-            )
-            b.fall_state=solved.end_fall_state
-            call_params={**params,'points':solved.points}
-            if solved.fall_segments and any(solved.fall_segments):
-                call_params['fallSegments']=solved.fall_segments
+        extra={k:v for k,v in params.items() if k!='points'}
+        def _dismount_before_swim():
+            if ((b.state or {}).get('self') or {}).get('mounted'):
+                return ensure_dismounted('enter_swim_leg')
+            return {'status':'not_mounted'}
+        reply,solved_info=send_solved_follow_path(
+            b,
+            params.get('points') or [],
+            run=bool(params.get('run',True)),
+            origin=origin,
+            target_length=50.0,
+            allow_swim=bool(P.get('allow_water_nav')),
+            enable_gravity=gravity_enabled_by_env(),
+            extra_params=extra,
+            liquid=liquid,
+            dismount_before_swim_fn=_dismount_before_swim,
+            drain_between_chunks_fn=b.drain,
+        )
+        movement_rpc.last_solved_info=solved_info
+        if solved_info.get('solved'):
             st=d.setdefault('surface_stats',{'calls':0,'map_snapped':0,'vmap_snapped':0,'fallback_nav':0,'wade_points':0,'fall_events':0,'steep_count':0,'max_z_delta':0.0})
             st['calls']+=1
+            sm=solved_info.get('summary') or {}
             for k in ('map_snapped','vmap_snapped','fallback_nav','wade_points','fall_events','steep_count'):
-                st[k]+=int(solved.summary.get(k,0))
-            st['max_z_delta']=max(st['max_z_delta'],float(solved.summary.get('max_z_delta',0.0)))
-            if P.get('allow_water_nav') and any(solved.swim_segments):
-                modes=solved.swim_segments
-        elif liquid is not None:
-            modes=swim_segments(origin,params['points'],liquid.swim_at)
-        if not modes or not any(modes):
-            return b.rpc(method,call_params)
-        if ((b.state or {}).get('self') or {}).get('mounted'):
-            ev=ensure_dismounted('enter_swim_leg')
-            if ev.get('status') not in ('dismounted','not_mounted'):
-                return {'error':'swim_requires_dismount','detail':ev}
-        reply=b.rpc(method,{**call_params,'swimSegments':modes})
-        d.setdefault('swim_moves',[]).append({'origin':origin,'destination':xyz(call_params['points'][-1]),
-                                            'swim_legs':sum(modes),'legs':len(modes),'cursor':b.cursor,
-                                            'accepted':bool((reply.get('result') or {}).get('submittedPosition'))})
+                st[k]+=int(sm.get(k,0))
+            st['max_z_delta']=max(st['max_z_delta'],float(sm.get('max_z_delta',0.0)))
+            swim_segs=solved_info.get('swim_segments') or []
+            if P.get('allow_water_nav') and any(swim_segs):
+                d.setdefault('swim_moves',[]).append({'origin':origin,'destination':solved_info.get('endpoint') or xyz((solved_info.get('points') or params['points'])[-1]),
+                                                    'swim_legs':sum(swim_segs),'legs':len(swim_segs),'cursor':b.cursor,
+                                                    'accepted':bool((reply.get('result') or {}).get('submittedPosition'))})
         return reply
+    movement_rpc.last_solved_info=None
 
     add_trial=P.get('bounded_add_trial',False)
     def encounter(state,guid):
@@ -4530,7 +4547,8 @@ def main():
             state=b.drain()
             if is_field and observe_three(state,phase+'_landing'):
                 return stopped('three_response_pending',actual=actual)
-            if math.dist(actual,xyz(chunk[-1]))>.15 or (is_field and not inside(actual)):return stopped('partial_or_outside_landing',actual=actual)
+            expected_end=expected_landing_endpoint(chunk,getattr(movement_rpc,'last_solved_info',None))
+            if math.dist(actual,expected_end)>.15 or (is_field and not inside(actual)):return stopped('partial_or_outside_landing',actual=actual)
             if len(d['moves'])==1 or (P.get('progression') and len(d['moves'])%20==0):save()
             if state['self']['in_combat'] is not False or active_attackers(state,self_guid) or (jadefire_aggressive_pack() and directed_attacker_ids(state,self_guid)):
                 if is_field and jadefire_aggressive_pack():
@@ -4696,8 +4714,9 @@ def main():
                 reply=movement_rpc('bridge.follow_path',{'points':chunk,'run':True});land=reply.get('result',{}).get('submittedPosition')
                 if not land:raise RuntimeError('recovery command not accepted')
                 actual=list(land[:3]);b.submitted_position=actual;b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
-                if math.dist(actual,xyz(chunk[-1]))>.1:
-                    d['partial_return']={'origin':here,'requested':xyz(chunk[-1]),'submitted':actual,'cursor':b.cursor}
+                expected_end=expected_landing_endpoint(chunk,getattr(movement_rpc,'last_solved_info',None))
+                if math.dist(actual,expected_end)>.1:
+                    d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'cursor':b.cursor}
                     raise RuntimeError('partial recovery endpoint; retain owner')
                 suffix=[p for tail in chunks[1:] for p in tail]
                 escape=dict(escape,origin=actual,points=points([actual])+suffix);b._escape_route=b.travel_return_route=escape

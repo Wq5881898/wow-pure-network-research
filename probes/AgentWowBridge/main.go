@@ -54,6 +54,12 @@ type bridge struct {
   chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
   pathSwimming bool // Protected by action; persists across bounded path calls.
+  pathFalling bool // Protected by action; persists across bounded path calls while airborne.
+  fallStart time.Time
+  fallLastStep time.Time
+  fallLastSeq uint64
+  fallStepCount int
+  fallZSpeed, fallSin, fallCos, fallXY float32
 }
 
 func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fallTimeMs uint32, zspeed, sinAngle, cosAngle, xyspeed float32) []byte {

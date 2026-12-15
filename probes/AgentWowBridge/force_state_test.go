@@ -130,7 +130,7 @@ func TestTimeSyncReqResp(t *testing.T) {
 func TestTeleportPacketUpdatesPositionAndAcks(t *testing.T) {
 	fs := &fakeSessionClient{clockMs: 77777, sentCh: make(chan *mod.SendPacketRequest, 2)}
 	b := &bridge{guid: "11", session: fs, position: [4]float32{0, 0, 0, 0}, positioned: true, sequence: 5}
-	// Build server MSG_MOVE_TELEPORT_ACK (0x0C5): PackedGUID + counter + MovementInfo
+	// Build server MSG_MOVE_TELEPORT_ACK (0x0C7): PackedGUID + counter + MovementInfo
 	p := appendPackedGUID(nil, 11)
 	p = binary.LittleEndian.AppendUint32(p, 3)         // counter
 	p = binary.LittleEndian.AppendUint32(p, 0)         // flags
@@ -142,7 +142,7 @@ func TestTeleportPacketUpdatesPositionAndAcks(t *testing.T) {
 	p = binary.LittleEndian.AppendUint32(p, 0) // fallTime
 
 	b.mu.Lock()
-	b.handleForcedMovementPacket(0x0c5, p, 11)
+	b.handleForcedMovementPacket(0x0c7, p, 11)
 	b.mu.Unlock()
 
 	tp, ok := b.teleportedSince(5)
@@ -153,8 +153,8 @@ func TestTeleportPacketUpdatesPositionAndAcks(t *testing.T) {
 		t.Fatalf("unexpected teleport pos=%v", tp)
 	}
 	req := <-fs.sentCh
-	if req.Opcode != 0x0c5 {
-		t.Fatalf("teleport ack op=0x%x want 0x0c5", req.Opcode)
+	if req.Opcode != 0x0c7 {
+		t.Fatalf("teleport ack op=0x%x want 0x0c7", req.Opcode)
 	}
 }
 

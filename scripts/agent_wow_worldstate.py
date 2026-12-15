@@ -298,11 +298,38 @@ def updates(data):
     return out
 
 
+def _decode_force_speed_change(data, *, has_extra_byte=False):
+    try:
+        r = Reader(data)
+        guid = r.guid()
+        r.u32()
+        if has_extra_byte:
+            r.u8()
+        speed = r.floats(1)[0]
+        if math.isfinite(speed) and 0.1 <= speed <= 60.0:
+            return guid, float(speed)
+    except (DecodeError, ValueError, struct.error):
+        pass
+    return None, None
+
+
 def summarize(obj):
     out = {k: v for k, v in obj.items() if k != "fields"}
     f = obj["fields"]
     out["field_count"] = len(f)
     out["entry"] = f.get("3", 0)
+    speeds_live = obj.get("speeds_live") or {}
+    mv_speeds = (obj.get("movement") or {}).get("speeds") or []
+    run_sp = speeds_live.get("run")
+    if run_sp is None and len(mv_speeds) >= 2 and math.isfinite(mv_speeds[1]) and 0.1 <= mv_speeds[1] <= 30.0:
+        run_sp = float(mv_speeds[1])
+    if run_sp is not None:
+        out["run_speed"] = float(run_sp)
+    walk_sp = speeds_live.get("walk")
+    if walk_sp is None and len(mv_speeds) >= 1 and math.isfinite(mv_speeds[0]) and 0.1 <= mv_speeds[0] <= 30.0:
+        walk_sp = float(mv_speeds[0])
+    if walk_sp is not None:
+        out["walk_speed"] = float(walk_sp)
     if obj.get('type_id') in (1,2):
         out['owner_guid']=str(f.get('6',0)|(f.get('7',0)<<32))
         out['stack_count']=f.get('14',0)
@@ -436,16 +463,49 @@ def replay(trace, _resume=None):
                 events.append({'sequence':seq,'kind':'spell_damage_raw','opcode':op,
                                'payload_base64':base64.b64encode(data).decode(),
                                'semantics':'captured only; damage fields not decoded'});decoded=[]
-            elif op in (0x378,0x269,0xc7):
+            elif op in (0x378,0x269):
                 events.append({'sequence':seq,'kind':'recovery','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             elif op in (0x1a9,0x1ab,0x1af):
                 events.append({'sequence':seq,'kind':'taxi','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             elif op == 0x0e2:
-                events.append({'sequence':seq,'kind':'force_run_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
-            elif op in (0x0e4,0x0e6,0x2da,0x2dc,0x2de,0x381,0x383,0x45a):
-                events.append({'sequence':seq,'kind':'force_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+                ev = {'sequence':seq,'kind':'force_run_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()}
+                sp_guid, sp_val = _decode_force_speed_change(data, has_extra_byte=True)
+                if sp_guid is not None and sp_val is not None:
+                    ev['guid'] = sp_guid
+                    ev['speed'] = sp_val
+                    if sp_guid in objects:
+                        objects[sp_guid].setdefault('speeds_live', {})['run'] = sp_val
+                events.append(ev);decoded=[]
+            elif op in (0x0e4,0x0e6,0x2da,0x2dc,0x2de,0x381,0x383,0x45c):
+                ev = {'sequence':seq,'kind':'force_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()}
+                if op in (0x0e6, 0x2da):
+                    sp_guid, sp_val = _decode_force_speed_change(data, has_extra_byte=False)
+                    if sp_guid is not None and sp_val is not None:
+                        ev['guid'] = sp_guid
+                        ev['speed'] = sp_val
+                        if sp_guid in objects:
+                            objects[sp_guid].setdefault('speeds_live', {})['swim' if op == 0x0e6 else 'walk'] = sp_val
+                events.append(ev);decoded=[]
             elif op in (0x0e8,0x0ea):
-                events.append({'sequence':seq,'kind':'force_root' if op == 0x0e8 else 'force_unroot','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+                ev = {'sequence':seq,'kind':'force_root' if op == 0x0e8 else 'force_unroot','opcode':op,'payload_base64':base64.b64encode(data).decode()}
+                try:
+                    ev['guid'] = Reader(data).guid()
+                except (DecodeError, ValueError, struct.error):
+                    pass
+                events.append(ev);decoded=[]
+            elif op == 0x0c7:
+                ev = {'sequence':seq,'kind':'teleport_ack','opcode':op,'payload_base64':base64.b64encode(data).decode()}
+                try:
+                    r_tp = Reader(data)
+                    ev['guid'] = r_tp.guid()
+                    r_tp.u32()
+                    r_tp.u32()
+                    r_tp.u16()
+                    r_tp.u32()
+                    ev['position_xyzo'] = r_tp.floats(4)
+                except (DecodeError, ValueError, struct.error):
+                    pass
+                events.append(ev);decoded=[]
             elif op == 0x390:
                 events.append({'sequence':seq,'kind':'time_sync_req','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             else: raise DecodeError(f"unexpected capture opcode {op:#x}")

@@ -52,6 +52,14 @@ def movement_batches(points, start, distance=7.0):
         yield batch
 
 
+def movement_batches_with_modes(points, start, distance=7.0, fall_segments=None, swim_segments=None):
+    '''Batch solved points without cutting inside an airborne fall=True run.'''
+    from agent_wow_surface import chunk_solved_path
+    chunks = chunk_solved_path(points, origin=list(start)[:3], swim_flags=swim_segments, fall_flags=fall_segments, target_length=float(distance), max_points=100)
+    for batch_pts, batch_swim, batch_fall, _l2, _l3 in chunks:
+        yield batch_pts, batch_swim, batch_fall
+
+
 def _bridge_limits_ok(points, start):
     """The bridge rejects a segment over 15 yards or a 3-yard height change."""
     previous = list(start)[:3]
@@ -163,9 +171,10 @@ def prepare_return(backend, corridor, planned_points):
             raw = backend._nav(end,start)
             raw = {**raw, 'waypoints': raw.get('surface_samples') or raw['waypoints']}
             validated = backend._densify(raw,end,slope_tolerance=.7)
-            solver = getattr(backend, 'surface_solver', None)
+            from agent_wow_surface import get_surface_solver, gravity_enabled_by_env, resolve_run_speed
+            solver = get_surface_solver(backend)
             if solver is not None and validated:
-                validated = solver.solve_path(end, validated, allow_swim=bool(getattr(backend, 'allow_swim', False))).points
+                validated = solver.solve_path(end, validated, allow_swim=bool(getattr(backend, 'allow_swim', False)), enable_gravity=gravity_enabled_by_env(), run_speed=resolve_run_speed(backend), on_transport=bool(getattr(backend, 'on_transport', False))).points
             reverse = [end] + [[p[k] for k in ('x','y','z')] for p in validated]
             original = list(reversed(new_edges))
             if (validated and math.dist(reverse[-1],start) <= .25
@@ -279,21 +288,32 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
             # The distant goal candidate must not turn one leg into a whole
             # journey. Return to the travel observer at least every radius.
             points = _bounded_leg(points, start, radius)
-            solver = getattr(backend, 'surface_solver', None)
+            from agent_wow_surface import get_surface_solver, gravity_enabled_by_env, resolve_run_speed
+            solver = get_surface_solver(backend)
+            solved_meta = None
             if solver is not None and points:
                 try:
-                    points = solver.solve_path(start, points, allow_swim=bool(getattr(backend, 'allow_swim', False)), reject_steep_climb=True).points
+                    solved_meta = solver.solve_path(start, points, allow_swim=bool(getattr(backend, 'allow_swim', False)), enable_gravity=gravity_enabled_by_env(), run_speed=resolve_run_speed(backend), fall_state=getattr(backend, 'fall_state', None), on_transport=bool(getattr(backend, 'on_transport', False)), reject_steep_climb=True)
+                    points = solved_meta.points
                 except ValueError:
                     continue
         except RuntimeError:
             continue
         if not points:
             continue
+        trimmed = False
         ok, _reason = _bridge_limits_ok(points, start)
         if not ok:
             points, travelled = _legal_prefix(points, start)
             if not points:
                 continue
+            trimmed = True
+            if solved_meta is not None:
+                while points and solved_meta.fall_segments[len(points) - 1]:
+                    points.pop()
+                if not points:
+                    continue
+                travelled = _length(points)
         else:
             travelled = _length(points)
         if travelled < 4.0:
@@ -318,6 +338,9 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
                             'goal_distance': round(remaining, 2),
                             'detour': True,
                             'bearing_degrees': round(math.degrees(angle) % 360, 1)}
+                if solved_meta is not None:
+                    from agent_wow_surface import FallState
+                    fallback.update({'solved': True, 'swim_segments': list(solved_meta.swim_segments[:len(points)]), 'fall_segments': list(solved_meta.fall_segments[:len(points)]), 'end_fall_state': FallState(active=False) if trimmed else solved_meta.end_fall_state})
             continue
         if best is None or progress > best['progress']:
             best = {'points': points, 'length': round(travelled, 2),
@@ -325,6 +348,9 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
                     'progress': round(progress, 2),
                     'goal_distance': round(remaining, 2),
                     'bearing_degrees': round(math.degrees(angle) % 360, 1)}
+            if solved_meta is not None:
+                from agent_wow_surface import FallState
+                best.update({'solved': True, 'swim_segments': list(solved_meta.swim_segments[:len(points)]), 'fall_segments': list(solved_meta.fall_segments[:len(points)]), 'end_fall_state': FallState(active=False) if trimmed else solved_meta.end_fall_state})
         if angle == bearing and end is goal:
             break
     return best if best is not None else fallback
@@ -414,11 +440,11 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
             legs_taken.append({'index': index, 'planned': False,
                                 'reason': 'no walkable leg towards the goal'})
             break
-        solver = getattr(backend, 'surface_solver', None)
-        if solver is not None and leg.get('points'):
-            from agent_wow_surface import gravity_enabled_by_env
-            solved_leg = solver.solve_path(start, leg['points'], allow_swim=bool(getattr(backend, 'allow_swim', False)), enable_gravity=gravity_enabled_by_env(), on_transport=bool(getattr(backend, 'on_transport', False)))
-            leg = {**leg, 'points': solved_leg.points, 'end': [solved_leg.points[-1]['x'], solved_leg.points[-1]['y'], solved_leg.points[-1]['z']]}
+        from agent_wow_surface import get_surface_solver, gravity_enabled_by_env, resolve_run_speed
+        solver = get_surface_solver(backend)
+        if solver is not None and leg.get('points') and not leg.get('solved'):
+            solved_leg = solver.solve_path(start, leg['points'], allow_swim=bool(getattr(backend, 'allow_swim', False)), enable_gravity=gravity_enabled_by_env(), run_speed=resolve_run_speed(backend), fall_state=getattr(backend, 'fall_state', None), on_transport=bool(getattr(backend, 'on_transport', False)))
+            leg = {**leg, 'points': solved_leg.points, 'swim_segments': list(solved_leg.swim_segments), 'fall_segments': list(solved_leg.fall_segments), 'end_fall_state': solved_leg.end_fall_state, 'solved': True, 'end': [solved_leg.points[-1]['x'], solved_leg.points[-1]['y'], solved_leg.points[-1]['z']]}
         visited.append(list(leg['end']))
         try:
             with (activity.phase('return_route_precheck', leg=index) if activity else nullcontext()):
@@ -471,22 +497,40 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
         # The prevalidated full return is authorization; the active return
         # contains ONLY edges actually submitted, never the unvisited suffix.
         previous = list(start)
-        for batch in movement_batches(leg['points'], previous, distance=batch_distance):
+        leg_is_solved = bool(leg.get('solved'))
+        if leg_is_solved:
+            batch_items = list(movement_batches_with_modes(leg['points'], previous, distance=batch_distance, fall_segments=leg.get('fall_segments'), swim_segments=leg.get('swim_segments')))
+        else:
+            batch_items = [(b, None, None) for b in movement_batches(leg['points'], previous, distance=batch_distance)]
+        for b_idx, (batch, batch_swim, batch_fall) in enumerate(batch_items):
             point = batch[-1]
             destination = [point[k] for k in ('x','y','z')]
-            if math.dist(previous[:2], destination[:2]) < .05:
+            batch_has_fall = bool(batch_fall and any(batch_fall))
+            if (math.dist(previous, destination) if batch_has_fall else math.dist(previous[:2], destination[:2])) < .05:
                 continue
-            sent, failure = backend._send_path([dict(zip(('x','y','z'), previous)), *batch], run=True)
+            if leg_is_solved:
+                try:
+                    sent, failure = backend._send_path(batch, run=True, pre_solved=True, swim_segments=batch_swim, fall_segments=batch_fall, end_fall_state=(leg.get('end_fall_state') if b_idx == len(batch_items) - 1 else None))
+                except TypeError:
+                    sent, failure = backend._send_path([dict(zip(('x','y','z'), previous)), *batch], run=True)
+            else:
+                sent, failure = backend._send_path([dict(zip(('x','y','z'), previous)), *batch], run=True)
             replies.extend(sent)
             landed = list((backend.submitted_position or previous)[:3])
             if on_landing is not None:
                 on_landing(previous, landed, sent)
             if failure:
                 break
-            if math.dist(landed, destination) > 1:
+            solved_ep = getattr(backend, 'last_solved_endpoint', None)
+            solved_fall = getattr(backend, 'last_solved_had_fall', False) is True
+            valid_ep = isinstance(solved_ep, (list, tuple)) and len(solved_ep) >= 3
+            expected_dest = list(solved_ep[:3]) if (valid_ep and (leg_is_solved or solved_fall)) else destination
+            if math.dist(landed, expected_dest) > 1:
                 failure = 'submitted endpoint differs from validated edge; reconcile return'
                 break
-            corridor.extend([[p[k] for k in ('x','y','z')] for p in batch])
+            raw_used = getattr(backend, 'last_solved_points', None) if solved_fall else None
+            used_pts = raw_used if isinstance(raw_used, list) and raw_used else None
+            corridor.extend([[p[k] for k in ('x','y','z')] for p in (used_pts or batch)])
             corridor[-1] = list(landed)
             previous = landed
             return_points = [dict(zip(('x','y','z'), p)) for p in reversed(corridor)]

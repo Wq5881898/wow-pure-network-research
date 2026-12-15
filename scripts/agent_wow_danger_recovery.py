@@ -200,12 +200,22 @@ def main():
         report['plan']['retreat_chunk_count'] = len(plan['retreat_chunks'])
 
         # --- leg one: the graveyard down to the reclaim point -------------------
+        from agent_wow_surface import create_default_motion_solver, send_solved_follow_path
+        if getattr(backend, 'surface_solver', None) is None:
+            import agent_wow_session as _sess
+            map_id = int(((state or {}).get('login') or {}).get('map', 1))
+            backend.surface_solver = create_default_motion_solver(map_id, mmaps_dir=_sess.MMAPS)
         approach_failed = None
         for chunk in plan['approach_chunks']:
-            reply = backend.rpc('bridge.follow_path', {'points': chunk, 'run': True})
+            reply, _ = send_solved_follow_path(
+                backend, chunk, run=True, drain_between_chunks_fn=backend.drain,
+            )
             if 'error' in reply:
                 approach_failed = reply['error'].get('message', 'path rejected')
                 break
+            sub_pos = (reply.get('result') or {}).get('submittedPosition')
+            if sub_pos is not None:
+                backend.submitted_position = [float(sub_pos[0]), float(sub_pos[1]), float(sub_pos[2])]
             time.sleep(0.5)
             backend.drain()
         report['approach_failed'] = approach_failed
@@ -213,7 +223,21 @@ def main():
             raise SystemExit('the walk to the reclaim point was rejected')
 
         # --- leg two: reclaim, then immediately run toward the graveyard --------
-        result, state = reclaim_and_retreat(backend.rpc, backend.drain, plan,
+        def _solved_rpc(method, params):
+            if method != 'bridge.follow_path':
+                return backend.rpc(method, params)
+            rep, _ = send_solved_follow_path(
+                backend,
+                params.get('points') or [],
+                run=bool(params.get('run', True)),
+                extra_params={k: v for k, v in params.items() if k != 'points'},
+                drain_between_chunks_fn=backend.drain,
+            )
+            sub_pos = (rep.get('result') or {}).get('submittedPosition')
+            if sub_pos is not None:
+                backend.submitted_position = [float(sub_pos[0]), float(sub_pos[1]), float(sub_pos[2])]
+            return rep
+        result, state = reclaim_and_retreat(_solved_rpc, backend.drain, plan,
                                             plan['reclaim_xyz'])
         report['reclaim_outcome'] = result.get('outcome')
         report['reclaim_phases'] = result.get('phases')

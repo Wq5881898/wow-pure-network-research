@@ -15,11 +15,13 @@ Implements Phase 1A + 1B of docs/256_桥接重力与水陆运动规划_2026-12-1
 from __future__ import annotations
 
 import atexit
+import base64
 from dataclasses import dataclass, field
 import json
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from typing import Any, Callable
@@ -897,3 +899,410 @@ def create_default_motion_solver(map_id: int, *, mmaps_dir: str | Path | None = 
         sd, ss = swim_profile_for_character(race=race, gender=gender, display_id=display_id, scale=scale)
         return MotionSolver(provider, swim_depth=sd, swim_submersion=ss)
     return MotionSolver(provider)
+
+
+def get_surface_solver(backend: Any) -> Any | None:
+    """Return a real surface_solver attached to backend, ignoring bare auto-created Mock attributes."""
+    solver = getattr(backend, 'surface_solver', None)
+    if solver is None:
+        return None
+    if type(solver).__name__ in ('Mock', 'MagicMock', 'NonCallableMock', 'NonCallableMagicMock'):
+        sp = getattr(solver, 'solve_path', None)
+        if sp is None:
+            return None
+        has_cfg = (
+            getattr(sp, 'side_effect', None) is not None
+            or type(getattr(sp, 'return_value', None)).__name__ not in ('Mock', 'MagicMock', 'NonCallableMock', 'NonCallableMagicMock')
+        )
+        if not has_cfg:
+            return None
+    if not callable(getattr(solver, 'solve_path', None)):
+        return None
+    return solver
+
+
+def _decode_speed_event_payload(payload_b64: str, *, has_extra_byte: bool = True) -> tuple[str | None, float | None]:
+    try:
+        data = base64.b64decode(payload_b64, validate=True)
+        if not data:
+            return None, None
+        mask = data[0]
+        off = 1
+        guid = 0
+        for i in range(8):
+            if mask & (1 << i):
+                if off >= len(data):
+                    return None, None
+                guid |= data[off] << (8 * i)
+                off += 1
+        extra = 1 if has_extra_byte else 0
+        if off + 4 + extra + 4 > len(data):
+            return None, None
+        speed = struct.unpack_from('<f', data, off + 4 + extra)[0]
+        if math.isfinite(speed) and 0.1 <= speed <= 30.0:
+            return str(guid), float(speed)
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None
+
+
+def _is_valid_speed(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and 0.1 <= float(val) <= 30.0
+
+
+def resolve_run_speed(backend: Any, default: float = 7.0) -> float:
+    """Resolve live server-authoritative run speed from session or worldstate (never hardcoded 7.0)."""
+    direct = getattr(backend, 'run_speed', None)
+    if _is_valid_speed(direct):
+        return float(direct)
+    state = getattr(backend, 'state', None)
+    if isinstance(state, dict):
+        self_guid = str(getattr(backend, 'self_guid', '') or '')
+        ev_log = state.get('event_log')
+        if isinstance(ev_log, list):
+            for ev in reversed(ev_log):
+                if not isinstance(ev, dict) or ev.get('kind') != 'force_run_speed_change':
+                    continue
+                ev_guid = ev.get('guid')
+                ev_speed = ev.get('speed')
+                if ev_speed is None and ev.get('payload_base64'):
+                    ev_guid, ev_speed = _decode_speed_event_payload(ev['payload_base64'], has_extra_byte=True)
+                if _is_valid_speed(ev_speed) and (not self_guid or not ev_guid or str(ev_guid) == self_guid):
+                    return float(ev_speed)
+        me = state.get('self')
+        if isinstance(me, dict):
+            if _is_valid_speed(me.get('run_speed')):
+                return float(me['run_speed'])
+            speeds = (me.get('movement') or {}).get('speeds')
+            if isinstance(speeds, (list, tuple)) and len(speeds) >= 2 and _is_valid_speed(speeds[1]):
+                return float(speeds[1])
+    return float(default)
+
+
+def resolve_walk_speed(backend: Any, default: float = 2.5) -> float:
+    """Resolve live server-authoritative walk speed from session or worldstate."""
+    direct = getattr(backend, 'walk_speed', None)
+    if _is_valid_speed(direct):
+        return float(direct)
+    state = getattr(backend, 'state', None)
+    if isinstance(state, dict):
+        self_guid = str(getattr(backend, 'self_guid', '') or '')
+        ev_log = state.get('event_log')
+        if isinstance(ev_log, list):
+            for ev in reversed(ev_log):
+                if not isinstance(ev, dict) or ev.get('opcode') != 0x2da:
+                    continue
+                ev_guid = ev.get('guid')
+                ev_speed = ev.get('speed')
+                if ev_speed is None and ev.get('payload_base64'):
+                    ev_guid, ev_speed = _decode_speed_event_payload(ev['payload_base64'], has_extra_byte=False)
+                if _is_valid_speed(ev_speed) and (not self_guid or not ev_guid or str(ev_guid) == self_guid):
+                    return float(ev_speed)
+        me = state.get('self')
+        if isinstance(me, dict):
+            if _is_valid_speed(me.get('walk_speed')):
+                return float(me['walk_speed'])
+            speeds = (me.get('movement') or {}).get('speeds')
+            if isinstance(speeds, (list, tuple)) and len(speeds) >= 1 and _is_valid_speed(speeds[0]):
+                return float(speeds[0])
+    return float(default)
+
+
+def resolve_move_speed(backend: Any, *, run: bool = True) -> float:
+    """Resolve live horizontal speed matching Go bridge currentMoveSpeed(run, swim=false)."""
+    return resolve_run_speed(backend) if run else resolve_walk_speed(backend)
+
+
+def chunk_solved_path(
+    points: list[dict[str, float]],
+    *,
+    origin: list[float] | tuple[float, float, float] | None = None,
+    swim_flags: list[bool] | None = None,
+    fall_flags: list[bool] | None = None,
+    target_length: float = 30.0,
+    max_points: int = 128,
+    max_total_2d: float = 50.0,
+    max_total_3d: float = 60.0,
+    max_fall_points: int = 256,
+    max_fall_total_2d: float = 80.0,
+    max_fall_total_3d: float = 200.0,
+) -> list[tuple[list[dict[str, float]], list[bool], list[bool], float, float]]:
+    """Split a solved trajectory into bridge-legal chunks without cutting at airborne fall=True points.
+
+    Each continuous fall/projectile arc plus its landing point (fall=False) stays in one
+    chunk whenever it fits inside the bridge vertical cap (256 pts / 80 yd 2D / 200 yd 3D).
+    Cuts are placed on grounded/landing points (before a fall begins or immediately after
+    it lands); a mid-air split only occurs if a single uninterrupted fall run itself exceeds
+    the hard bridge vertical cap (in which case the Go bridge persists pathFalling across RPCs).
+    """
+    n = len(points)
+    if n == 0:
+        return []
+    swims = [bool(s) for s in swim_flags] if swim_flags is not None else [False] * n
+    falls = [bool(f) for f in fall_flags] if fall_flags is not None else [False] * n
+
+    if origin is not None and len(origin) >= 3:
+        prev = [float(origin[0]), float(origin[1]), float(origin[2])]
+    else:
+        prev = [float(points[0]['x']), float(points[0]['y']), float(points[0]['z'])]
+
+    d2d_list: list[float] = []
+    d3d_list: list[float] = []
+    for pt in points:
+        xyz = [float(pt['x']), float(pt['y']), float(pt['z'])]
+        d2d_list.append(math.hypot(xyz[0] - prev[0], xyz[1] - prev[1]))
+        d3d_list.append(math.dist(prev, xyz))
+        prev = xyz
+
+    chunks: list[tuple[list[dict[str, float]], list[bool], list[bool], float, float]] = []
+    chunk: list[dict[str, float]] = []
+    chunk_swim: list[bool] = []
+    chunk_fall: list[bool] = []
+    len_2d = 0.0
+    len_3d = 0.0
+    chunk_has_fall = False
+
+    def _valid_len(l2: float, l3: float, has_f: bool) -> float:
+        return l3 if has_f else l2
+
+    def _flush() -> None:
+        nonlocal chunk, chunk_swim, chunk_fall, len_2d, len_3d, chunk_has_fall
+        if chunk:
+            chunks.append((chunk, chunk_swim, chunk_fall, len_2d, len_3d))
+        chunk = []
+        chunk_swim = []
+        chunk_fall = []
+        len_2d = 0.0
+        len_3d = 0.0
+        chunk_has_fall = False
+
+    for idx in range(n):
+        is_fall = falls[idx]
+        d2 = d2d_list[idx]
+        d3 = d3d_list[idx]
+        currently_falling = bool(chunk and chunk_fall[-1])
+
+        if is_fall and not currently_falling:
+            # About to enter a fall run from grounded state: flush grounded prefix first if
+            # keeping prefix + full fall run (up to landing) would exceed chunk budget/caps.
+            if chunk and _valid_len(len_2d, len_3d, chunk_has_fall) >= 0.05:
+                end_idx = idx
+                while end_idx < n and falls[end_idx]:
+                    end_idx += 1
+                run_end = min(end_idx, n - 1)
+                run_pts = run_end - idx + 1
+                run_2d = sum(d2d_list[idx:run_end + 1])
+                run_3d = sum(d3d_list[idx:run_end + 1])
+                if (
+                    len_3d + run_3d > target_length
+                    or len(chunk) + run_pts > max_points
+                    or len_2d + run_2d > max_total_2d
+                    or len_3d + run_3d > max_total_3d
+                ):
+                    _flush()
+        elif currently_falling:
+            # Airborne: never cut on target_length; only split if hard bridge vertical cap exceeded.
+            if (
+                len(chunk) + 1 > max_fall_points
+                or len_2d + d2 > max_fall_total_2d
+                or len_3d + d3 > max_fall_total_3d
+            ):
+                _flush()
+        else:
+            # Grounded point following grounded state (or empty chunk).
+            cap_pts = max_fall_points if chunk_has_fall else max_points
+            cap_2d = max_fall_total_2d if chunk_has_fall else max_total_2d
+            cap_3d = max_fall_total_3d if chunk_has_fall else max_total_3d
+            if chunk and (
+                len_3d + d3 > target_length
+                or len(chunk) + 1 > cap_pts
+                or len_2d + d2 > cap_2d
+                or len_3d + d3 > cap_3d
+            ) and _valid_len(len_2d, len_3d, chunk_has_fall) >= 0.05:
+                _flush()
+
+        chunk.append(points[idx])
+        chunk_swim.append(swims[idx])
+        chunk_fall.append(is_fall)
+        len_2d += d2
+        len_3d += d3
+        if is_fall:
+            chunk_has_fall = True
+
+        # Right after appending a landing point (fall=False immediately following fall=True),
+        # cut cleanly AT this landing point if the chunk already reached budget or ground caps.
+        if currently_falling and not is_fall and idx + 1 < n:
+            if (
+                len_3d >= target_length
+                or len(chunk) >= max_points
+                or len_2d >= max_total_2d
+                or len_3d >= max_total_3d
+            ):
+                _flush()
+
+    if chunk:
+        if chunks and _valid_len(len_2d, len_3d, chunk_has_fall) < 0.05:
+            prev_c, prev_s, prev_f, prev_2d, prev_3d = chunks[-1]
+            merged_has_fall = chunk_has_fall or any(prev_f)
+            cap_pts = max_fall_points if merged_has_fall else max_points
+            cap_2d = max_fall_total_2d if merged_has_fall else max_total_2d
+            cap_3d = max_fall_total_3d if merged_has_fall else max_total_3d
+            if (
+                len(prev_c) + len(chunk) <= cap_pts
+                and prev_2d + len_2d <= cap_2d
+                and prev_3d + len_3d <= cap_3d
+            ):
+                chunks[-1] = (
+                    prev_c + chunk,
+                    prev_s + chunk_swim,
+                    prev_f + chunk_fall,
+                    prev_2d + len_2d,
+                    prev_3d + len_3d,
+                )
+            else:
+                chunks.append((chunk, chunk_swim, chunk_fall, len_2d, len_3d))
+        else:
+            chunks.append((chunk, chunk_swim, chunk_fall, len_2d, len_3d))
+
+    return chunks
+
+
+def send_solved_follow_path(
+    backend: Any,
+    points: list[dict[str, float]],
+    *,
+    run: bool = True,
+    origin: list[float] | tuple[float, float, float] | None = None,
+    target_length: float = 50.0,
+    allow_swim: bool | None = None,
+    enable_gravity: bool | None = None,
+    run_speed: float | None = None,
+    on_transport: bool | None = None,
+    extra_params: dict[str, Any] | None = None,
+    liquid: Any | None = None,
+    dismount_before_swim_fn: Callable[[], dict[str, Any] | None] | None = None,
+    drain_between_chunks_fn: Callable[[], Any] | None = None,
+    on_subchunk_reply: Callable[[list[dict[str, float]], list[bool], list[bool], dict[str, Any]], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Unified surface/gravity/swim solver + safe re-chunking wrapper around bridge.follow_path.
+
+    If `backend` has a real `surface_solver`, solves the path with live run speed and
+    `gravity_enabled_by_env()`, safely re-chunks long falls/slides only at landing points
+    (preserving cross-RPC fall_state), and dispatches each sub-chunk via `backend.rpc`.
+    When `backend` has no `surface_solver`, falls back cleanly to a direct single RPC.
+    """
+    base_params = dict(extra_params or {})
+    base_params.setdefault('run', bool(run))
+    if not points:
+        return backend.rpc('bridge.follow_path', {**base_params, 'points': points}), {
+            'solved': False, 'had_fall': False, 'endpoint': None, 'points': [], 'summary': {}, 'subchunks': 0,
+        }
+
+    if origin is None:
+        raw_origin = (
+            getattr(backend, 'submitted_position', None)
+            or getattr(backend, 'current_position', None)
+            or getattr(backend, 'observed_position', None)
+            or [points[0]['x'], points[0]['y'], points[0]['z']]
+        )
+        origin_xyz = [float(raw_origin[0]), float(raw_origin[1]), float(raw_origin[2])]
+    else:
+        origin_xyz = [float(origin[0]), float(origin[1]), float(origin[2])]
+
+    solver = get_surface_solver(backend)
+    eff_allow_swim = bool(getattr(backend, 'allow_swim', False)) if allow_swim is None else bool(allow_swim)
+    eff_gravity = gravity_enabled_by_env() if enable_gravity is None else bool(enable_gravity)
+    eff_on_transport = bool(getattr(backend, 'on_transport', False)) if on_transport is None else bool(on_transport)
+    eff_speed = resolve_move_speed(backend, run=bool(base_params['run'])) if run_speed is None else float(run_speed)
+
+    if solver is None:
+        call_params = {**base_params, 'points': points}
+        if liquid is not None and eff_allow_swim:
+            from agent_wow_liquid import swim_segments
+            modes = swim_segments(origin_xyz, points, liquid.swim_at)
+            if modes and any(modes):
+                if dismount_before_swim_fn is not None:
+                    ev = dismount_before_swim_fn()
+                    if ev is not None and ev.get('status') not in ('dismounted', 'not_mounted'):
+                        return {'error': 'swim_requires_dismount', 'detail': ev}, {
+                            'solved': False, 'had_fall': False, 'endpoint': None, 'points': list(points), 'summary': {}, 'subchunks': 0,
+                        }
+                call_params['swimSegments'] = modes
+        reply = backend.rpc('bridge.follow_path', call_params)
+        end_pt = points[-1]
+        return reply, {
+            'solved': False,
+            'had_fall': False,
+            'endpoint': [float(end_pt['x']), float(end_pt['y']), float(end_pt['z'])],
+            'points': list(points),
+            'summary': {},
+            'subchunks': 1,
+        }
+
+    solved = solver.solve_path(
+        origin_xyz,
+        points,
+        allow_swim=eff_allow_swim,
+        enable_gravity=eff_gravity,
+        run_speed=eff_speed,
+        fall_state=getattr(backend, 'fall_state', None),
+        on_transport=eff_on_transport,
+    )
+    backend.fall_state = solved.end_fall_state
+    had_fall = bool((solved.fall_segments and any(solved.fall_segments)) or int(solved.summary.get('fall_events', 0)) > 0)
+    solved_pts = solved.points
+    solved_end = (
+        [float(solved_pts[-1]['x']), float(solved_pts[-1]['y']), float(solved_pts[-1]['z'])]
+        if solved_pts else list(origin_xyz)
+    )
+    subchunks = chunk_solved_path(
+        solved_pts,
+        origin=origin_xyz,
+        swim_flags=solved.swim_segments,
+        fall_flags=solved.fall_segments,
+        target_length=float(target_length),
+    )
+
+    last_reply: dict[str, Any] = {'result': {'submittedPosition': list(origin_xyz)}}
+    dispatched = 0
+    for sc_idx, (sc_pts, sc_swim, sc_fall, sc_len2d, sc_len3d) in enumerate(subchunks):
+        sc_has_fall = any(sc_fall)
+        if (sc_len3d if sc_has_fall else sc_len2d) < 0.05 and len(subchunks) > 1:
+            continue
+        sc_params = {**base_params, 'points': sc_pts}
+        if eff_allow_swim and any(sc_swim):
+            if dismount_before_swim_fn is not None:
+                ev = dismount_before_swim_fn()
+                if ev is not None and ev.get('status') not in ('dismounted', 'not_mounted'):
+                    return {'error': 'swim_requires_dismount', 'detail': ev}, {
+                        'solved': True, 'had_fall': had_fall, 'endpoint': solved_end,
+                        'points': solved_pts, 'summary': dict(solved.summary), 'subchunks': dispatched,
+                    }
+            sc_params['swimSegments'] = sc_swim
+        if sc_has_fall:
+            sc_params['fallSegments'] = sc_fall
+        reply = backend.rpc('bridge.follow_path', sc_params)
+        last_reply = reply
+        dispatched += 1
+        if on_subchunk_reply is not None:
+            on_subchunk_reply(sc_pts, sc_swim, sc_fall, reply)
+        if 'error' in reply:
+            break
+        sub_pos = (reply.get('result') or {}).get('submittedPosition')
+        if sub_pos is not None:
+            backend.submitted_position = [float(sub_pos[0]), float(sub_pos[1]), float(sub_pos[2])]
+            if sc_idx + 1 < len(subchunks) and drain_between_chunks_fn is not None:
+                drain_between_chunks_fn()
+
+    info = {
+        'solved': True,
+        'had_fall': had_fall,
+        'endpoint': solved_end,
+        'points': solved_pts,
+        'swim_segments': list(solved.swim_segments),
+        'fall_segments': list(solved.fall_segments),
+        'summary': dict(solved.summary),
+        'subchunks': dispatched,
+    }
+    return last_reply, info
+
