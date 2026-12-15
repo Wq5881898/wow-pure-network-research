@@ -442,6 +442,12 @@ def replay(trace, _resume=None):
                 events.append({'sequence':seq,'kind':'taxi','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             elif op == 0x0e2:
                 events.append({'sequence':seq,'kind':'force_run_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op in (0x0e4,0x0e6,0x2da,0x2dc,0x2de,0x381,0x383,0x45a):
+                events.append({'sequence':seq,'kind':'force_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op in (0x0e8,0x0ea):
+                events.append({'sequence':seq,'kind':'force_root' if op == 0x0e8 else 'force_unroot','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op == 0x390:
+                events.append({'sequence':seq,'kind':'time_sync_req','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             else: raise DecodeError(f"unexpected capture opcode {op:#x}")
             # Decode the entire packet before mutating state.
             for e in decoded:

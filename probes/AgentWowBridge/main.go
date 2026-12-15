@@ -45,6 +45,14 @@ type bridge struct {
  startSeq uint64
   hit chan uint64
   runSpeed float32
+  walkSpeed float32
+  swimSpeed float32
+  runBackSpeed float32
+  swimBackSpeed float32
+  flightSpeed float32
+  rooted bool
+  chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
+  moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
   pathSwimming bool // Protected by action; persists across bounded path calls.
 }
 
@@ -98,29 +106,13 @@ func(b *bridge) QueryCreature(ctx context.Context,r *api.CreatureQueryRequest)(*
 func(b *bridge) OnPacket(_ context.Context,p *mod.WorldPacket)(*emptypb.Empty,error){
  if len(p.Payload)>1<<20{return nil,status.Error(codes.ResourceExhausted,"packet exceeds bridge limit")}
  b.mu.Lock();defer b.mu.Unlock()
+ self,_:=strconv.ParseUint(b.guid,10,64)
  if p.Opcode==0x14a && b.hit!=nil{
   // AttackerStateUpdate starts hitinfo DWORD, then packed attacker GUID.
    attacker,target,valid:=hitGUIDs(p.Payload)
-   self,_:=strconv.ParseUint(b.guid,10,64)
    if valid&&attacker==self{select{case b.hit<-target:default:}}
  }
- if p.Opcode==0x0e2 {
-  if guid,counter,speed,ok:=parseForceRunSpeedChange(p.Payload); ok {
-   self,_:=strconv.ParseUint(b.guid,10,64)
-   if guid==self && speed>=0.5 && speed<=21.0 {
-    b.runSpeed=speed
-    pos:=b.position
-    if !b.positioned && b.serverPositionValid { pos=b.serverPosition }
-    if b.session!=nil {
-     go func(g uint64,cnt uint32,sp float32,pt [4]float32){
-      ackCtx,cancel:=context.WithTimeout(context.Background(),3*time.Second); defer cancel()
-      clock,err:=b.session.GetClock(ackCtx,&emptypb.Empty{}); if err!=nil { return }
-      _,_=b.session.SendPacket(ackCtx,&mod.SendPacketRequest{Opcode:0x0e3,Payload:forceRunSpeedAckPayload(g,cnt,clock.ClientTimeMs,pt,sp)})
-     }(guid,counter,speed,pos)
-    }
-   }
-  }
- }
+ b.handleForcedMovementPacket(p.Opcode, p.Payload, self)
  if p.Opcode==0x236 && len(p.Payload)==20{for i:=0;i<4;i++{b.position[i]=math.Float32frombits(binary.LittleEndian.Uint32(p.Payload[4+i*4:]))};b.positioned=true;b.serverPosition=b.position;b.serverPositionSeq=b.sequence;b.serverPositionValid=true}
  b.sequence++
  for len(b.packets)>0 && (len(b.packets)>=1024 || b.bytes+len(p.Payload)>4<<20){

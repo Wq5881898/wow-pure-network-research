@@ -173,7 +173,7 @@ if [ -d "$R/canary/modules/bridge" ]; then
 else
   cp -a "{LIVE_MODULES_DIR}/bridge" "$REL/modules/bridge"
 fi
-for f in actions.go main.go fall_test.go module.proto; do
+for f in actions.go main.go force_state.go force_state_test.go fall_test.go module.proto module.yaml; do
   if [ -f "{WSL_REPO}/probes/AgentWowBridge/$f" ]; then
     cp -f "{WSL_REPO}/probes/AgentWowBridge/$f" "$REL/modules/bridge/$f"
   fi
@@ -224,6 +224,9 @@ if [ "{str(args.activate_live).lower()}" = "true" ]; then
   cp -f "$REL/modules/bridge/module" "{LIVE_MODULES_DIR}/bridge/module"
   cp -f "$REL/modules/bridge/module.pb" "{LIVE_MODULES_DIR}/bridge/module.pb"
   cp -f "$REL/modules/bridge/module.proto" "{LIVE_MODULES_DIR}/bridge/module.proto"
+  if [ -f "$REL/modules/bridge/module.yaml" ]; then
+    cp -f "$REL/modules/bridge/module.yaml" "{LIVE_MODULES_DIR}/bridge/module.yaml"
+  fi
   cp -f "$REL/vmap_query" "{WSL_REPO}/.cache/vmap_query"
   {_clear_docker_bridge_cache_snippet()}
 fi
@@ -255,6 +258,9 @@ if [ "{str(args.activate_live).lower()}" = "true" ]; then
   cp -f "$REL/modules/bridge/module" "{LIVE_MODULES_DIR}/bridge/module"
   cp -f "$REL/modules/bridge/module.pb" "{LIVE_MODULES_DIR}/bridge/module.pb"
   cp -f "$REL/modules/bridge/module.proto" "{LIVE_MODULES_DIR}/bridge/module.proto"
+  if [ -f "$REL/modules/bridge/module.yaml" ]; then
+    cp -f "$REL/modules/bridge/module.yaml" "{LIVE_MODULES_DIR}/bridge/module.yaml"
+  fi
   if [ -f "$REL/vmap_query" ]; then
     cp -f "$REL/vmap_query" "{WSL_REPO}/.cache/vmap_query"
   fi

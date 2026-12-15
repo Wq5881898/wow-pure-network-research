@@ -293,6 +293,17 @@ class PureNetworkBackend:
                 self.session_start_position = decoded['login']['position_xyzo'][:3]
         if decoded.get('self'):
             self.observed_position = decoded['self']['movement']['position_xyzo'][:3]
+        # Sync Python-side submitted_position with server-driven self 0x0DD splines (Charge/Intercept).
+        last_m_seq = getattr(self, '_last_self_motion_seq', 0)
+        for m in (decoded.get('motions') or []):
+            seq = int(m.get('source_sequence') or 0)
+            if str(m.get('guid') or '') == str(self.self_guid) and seq > last_m_seq:
+                path_xyz = m.get('path_xyz') or []
+                dest = path_xyz[-1] if path_xyz else m.get('start_xyz')
+                if dest and len(dest) >= 3:
+                    self.submitted_position = [float(dest[0]), float(dest[1]), float(dest[2])]
+                    last_m_seq = seq
+        self._last_self_motion_seq = last_m_seq
         return decoded
 
     @timed_operation('build_and_login')

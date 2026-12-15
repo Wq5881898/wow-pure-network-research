@@ -57,8 +57,11 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  }
  b.mu.Lock();p:=b.position;ready:=b.positioned;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
+ if b.isRooted() || b.isCharging(){
+  return &api.StepResponse{SubmittedPosition:p[:],ElapsedMs:0},nil
+ }
  if _,e:=validatePathWithVertical(p,r.Points,r.JumpStart || len(r.FallSegments)!=0);e!=nil{return nil,status.Error(codes.InvalidArgument,e.Error())}
- b.mu.Lock();b.positioned=false;b.startSeq=b.sequence;b.mu.Unlock()
+ b.mu.Lock();b.positioned=false;b.startSeq=b.sequence;startSeq:=b.startSeq;b.mu.Unlock()
  begun:=time.Now()
  landFlags:=uint32(0x101);landStop:=uint32(0x100)
  if r.Run{landFlags=1;landStop=0}
@@ -75,6 +78,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    pathFalling=false
   }
   f:=landStop;if b.pathSwimming{f=0x00200000}
+  b.mu.Lock();b.moveFlags=f;b.mu.Unlock()
   e:=b.movePacket(stop,0xb7,f,p);if err==nil&&e!=nil{err=e}
  }()
  moving:=false
@@ -95,8 +99,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   fall:=false
   if len(r.FallSegments)!=0{fall=r.FallSegments[i]}
   flags:=landFlags
-  segSpeed:=2.5
-  if swim{flags=0x00200001;segSpeed=4.722222}else if r.Run{segSpeed=b.currentRunSpeed()}
+  if swim{flags=0x00200001}
+  segSpeed:=b.currentMoveSpeed(r.Run,swim)
   if swim!=b.pathSwimming{
    if swim && pathFalling{pathFalling=false}
    op:=uint32(0xcb);if swim{op=0xca}
@@ -143,50 +147,78 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    if err=b.movePacketWithFall(ctx,0xee,flags,p,ft,fallZSpeed,fallSin,fallCos,fallXY);err!=nil{return nil,err}
    continue
   }
+  if b.isRooted(){break}
+  if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
+   p=tpPos
+   break
+  }
   if !moving{
+   b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
    if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,fallZSpeed,fallSin,fallCos,fallXY);err!=nil{return nil,err}
    moving=true
    lastMoveSend=time.Now()
   }else if yawDelta>0.05{
    // Notify server & observer clients of heading change immediately (MSG_MOVE_SET_FACING)
    // before advancing along the new segment, preventing dead-reckoning overshoot on turns.
+   b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
    if err=b.movePacket(ctx,0xda,flags,p);err!=nil{return nil,err}
    lastMoveSend=time.Now()
+  }else{
+   b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
   }
   prevYaw=p[3]
-  duration:=time.Duration(distance/segSpeed*float64(time.Second))
-  segment:=time.Now()
   isLastPoint:=i==len(r.Points)-1
-  for{
-   remaining:=duration-time.Since(segment)
-   if remaining<=0{
+  traveled:=0.0
+  lastStep:=time.Now()
+  aborted:=false
+  for traveled<distance{
+   if b.isRooted(){aborted=true;break}
+   if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
+    p=tpPos
+    aborted=true
+    break
+   }
+   liveSpeed:=b.currentMoveSpeed(r.Run,swim)
+   if liveSpeed<0.1{liveSpeed=0.1}
+   remDist:=distance-traveled
+   remTime:=time.Duration(remDist/liveSpeed*float64(time.Second))
+   delay:=25*time.Millisecond
+   if remTime<delay{delay=remTime}
+   if delay>0{
+    timer:=time.NewTimer(delay)
+    select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
+   }
+   // Re-check root/charging/teleport right after waking from 25ms tick before advancing p!
+   if b.isRooted(){aborted=true;break}
+   if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
+    p=tpPos
+    aborted=true
+    break
+   }
+   now:=time.Now()
+   dt:=now.Sub(lastStep).Seconds()
+   lastStep=now
+   liveSpeed=b.currentMoveSpeed(r.Run,swim)
+   if liveSpeed<0.1{liveSpeed=0.1}
+   traveled+=liveSpeed*dt
+   if traveled>=distance{
     p[0],p[1],p[2]=target.X,target.Y,target.Z
+    b.mu.Lock();b.position=p;b.mu.Unlock()
     if isLastPoint || time.Since(lastMoveSend)>=groundHeartbeatInterval{
      if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
-     lastMoveSend=time.Now()
+     lastMoveSend=now
     }
     break
    }
-   untilHb:=groundHeartbeatInterval-time.Since(lastMoveSend)
-   if untilHb<20*time.Millisecond{untilHb=20*time.Millisecond}
-   lastTick:=remaining<=untilHb
-   delay:=untilHb
-   if lastTick{delay=remaining}
-   timer:=time.NewTimer(delay)
-   select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
-   if lastTick{
-    p[0],p[1],p[2]=target.X,target.Y,target.Z
-    if isLastPoint || time.Since(lastMoveSend)>=groundHeartbeatInterval{
-     if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
-     lastMoveSend=time.Now()
-    }
-    break
-   }
-   fraction:=math.Min(1,float64(time.Since(segment))/float64(duration))
+   fraction:=traveled/distance
    p[0]=start[0]+float32(fraction)*float32(dx);p[1]=start[1]+float32(fraction)*float32(dy);p[2]=start[2]+float32(fraction)*(target.Z-start[2])
-   if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
-   lastMoveSend=time.Now()
+   b.mu.Lock();b.position=p;b.mu.Unlock()
+   if time.Since(lastMoveSend)>=groundHeartbeatInterval{
+    if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
+    lastMoveSend=now
+   }
   }
+  if aborted{break}
  }
  // Where the character ended up is what the SERVER says, not where the path
  // asked it to go: the server's collision can stop the character short (a
