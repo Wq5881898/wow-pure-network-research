@@ -335,6 +335,10 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     b.fallXY=0
     flags=landStop|0x00001000
    }else{
+    stepXYSpeed:=distance/(float64(stepMs)/1000.0)
+    if stepXYSpeed>liveFallSpeed+0.5 && stepXYSpeed<=30.0{
+     liveFallSpeed=stepXYSpeed
+    }
     b.fallXY=float32(liveFallSpeed)
    }
    p[0],p[1],p[2]=target.X,target.Y,target.Z
