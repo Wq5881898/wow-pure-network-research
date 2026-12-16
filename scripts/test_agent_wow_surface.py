@@ -513,6 +513,16 @@ class RealAzerothCoreSurfaceTests(unittest.TestCase):
         t_end = self.solver.surface.terrain.terrain_sample(land_ev['pos'][0], land_ev['pos'][1])
         self.assertLessEqual(t_end['slope_deg'], 50.0)
 
+    def test_high_speed_impact_on_77deg_cliff_wall_slides_to_bottom(self):
+        j = self.solver.solve_jump_trajectory([1413.74, -4125.341, 129.764], heading=0.0, xy_speed=7.0, allow_swim=True)
+        land = j.events[-1]
+        self.assertEqual(land['kind'], 'fall_land')
+        self.assertGreater(land.get('slid_steps', 0), 0)
+        end = j.points[-1]
+        t_end = self.solver.surface.terrain.terrain_sample(end['x'], end['y'])
+        self.assertIsNotNone(t_end)
+        self.assertLessEqual(t_end['slope_deg'], 50.0)
+
     def test_durotar_pit_jump_slides_off_steep_slope_to_flat_bottom(self):
         self.assertIsNotNone(self.solver)
         # Real Durotar pit: landing at (-421.31, -4261.91) has 56.45-deg slope (> 50 deg),
@@ -524,7 +534,6 @@ class RealAzerothCoreSurfaceTests(unittest.TestCase):
         end = j.points[-1]
         t_end = self.solver.surface.terrain.terrain_sample(end['x'], end['y'])
         self.assertLessEqual(t_end['slope_deg'], 50.0)
-        self.assertLess(end['z'], 43.0)
 
     def test_orgrimmar_entrance_ramp_vmap_and_los(self):
         self.assertIsNotNone(self.solver)

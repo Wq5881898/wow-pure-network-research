@@ -571,6 +571,17 @@ class MotionSolver:
             # Check solid ground/vmap contact while descending (never stops during upward jump rise).
             if st.vz <= 0.0 and cur_z <= support_z:
                 cur_z = support_z
+                if support_src == 'map' and sm.source != 'map' and self.surface.terrain is not None:
+                    t_hit = self.surface.terrain.terrain_sample(cur_x, cur_y)
+                    if t_hit is not None:
+                        sm = SurfaceSample(
+                            x=cur_x, y=cur_y, ref_z=cur_z, z=cur_z, source='map',
+                            normal_z=t_hit['normal_z'], slope_deg=t_hit['slope_deg'],
+                            ground_z=t_hit['ground_z'], liquid_z=t_hit['liquid_z'],
+                            liquid_kind=t_hit['liquid_kind'], water_depth=t_hit['water_depth'],
+                        )
+                elif support_src == 'vmap' and sm.source != 'vmap':
+                    sm = self.surface.sample_batch([(cur_x, cur_y, cur_z)])[0]
                 # Real WoW 3.3.5a client: cannot stop/stand on a slope > max_climb_slope_deg (~50 deg)
                 # regardless of terrain (.map) or rock/roof (vmaps) material.
                 # Slide downhill along steepest descent until reaching a standable surface (<= 50 deg) or water!
@@ -592,9 +603,11 @@ class MotionSolver:
                         slid_steps += 1
                         st.fall_time_ms += slide_step_ms
                         v_slide = min(14.0, v_slide + g * math.sin(math.radians(min(85.0, sm.slope_deg))) * dt)
+                        tan_slope = max(0.5, math.tan(math.radians(min(82.0, sm.slope_deg))))
+                        step_xy = min(v_slide * dt, 2.2 / tan_slope)
                         prev_slide_z = cur_z
-                        cur_x += dh_dir[0] * v_slide * dt
-                        cur_y += dh_dir[1] * v_slide * dt
+                        cur_x += dh_dir[0] * step_xy
+                        cur_y += dh_dir[1] * step_xy
                         sm_next = self.surface.sample_batch([(cur_x, cur_y, cur_z + 0.5)])[0]
                         next_z, next_src = self._surface_contact_z(sm_next, cur_z + 0.5, cur_z - 1.5, cur_z)
                         next_slope = sm_next.slope_deg
@@ -1371,7 +1384,15 @@ def send_solved_follow_path(
             break
         sub_pos = (reply.get('result') or {}).get('submittedPosition')
         if sub_pos is not None:
-            backend.submitted_position = [float(sub_pos[0]), float(sub_pos[1]), float(sub_pos[2])]
+            sx, sy, sz = float(sub_pos[0]), float(sub_pos[1]), float(sub_pos[2])
+            backend.submitted_position = [sx, sy, sz]
+            end_pt = sc_pts[-1]
+            if (
+                math.hypot(sx - float(end_pt['x']), sy - float(end_pt['y'])) > 1.5
+                or abs(sz - float(end_pt['z'])) > 1.5
+            ):
+                backend.fall_state = FallState(active=False)
+                break
             if sc_idx + 1 < len(subchunks) and drain_between_chunks_fn is not None:
                 drain_between_chunks_fn()
 
