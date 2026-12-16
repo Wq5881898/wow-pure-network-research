@@ -595,36 +595,46 @@ class MotionSolver:
                         dh_dir = self._downhill_unit_xy(cur_x, cur_y, cur_z, prefer_vmap=(cur_src == 'vmap'))
                         if dh_dir is None:
                             break
-                        steps_out.append({
-                            'x': cur_x, 'y': cur_y, 'z': cur_z,
-                            'falling': True, 'swim': False, 'state': 'sliding',
-                            'source': cur_src, 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3), 'step_ms': slide_step_ms,
-                        })
-                        slid_steps += 1
-                        st.fall_time_ms += slide_step_ms
                         v_slide = min(14.0, v_slide + g * math.sin(math.radians(min(85.0, sm.slope_deg))) * dt)
                         tan_slope = max(0.5, math.tan(math.radians(min(82.0, sm.slope_deg))))
                         step_xy = min(v_slide * dt, 2.2 / tan_slope)
                         prev_slide_z = cur_z
-                        cur_x += dh_dir[0] * step_xy
-                        cur_y += dh_dir[1] * step_xy
-                        sm_next = self.surface.sample_batch([(cur_x, cur_y, cur_z + 0.5)])[0]
-                        next_z, next_src = self._surface_contact_z(sm_next, cur_z + 0.5, cur_z - 1.5, cur_z)
+                        next_x = cur_x + dh_dir[0] * step_xy
+                        next_y = cur_y + dh_dir[1] * step_xy
+                        sm_next = self.surface.sample_batch([(next_x, next_y, cur_z + 0.5)])[0]
+                        next_z, next_src = self._surface_contact_z(sm_next, cur_z + 0.5, cur_z - 2.6, cur_z)
                         next_slope = sm_next.slope_deg
                         if next_src == 'map' and self.surface.terrain is not None:
-                            t_slide = self.surface.terrain.terrain_sample(cur_x, cur_y)
+                            t_slide = self.surface.terrain.terrain_sample(next_x, next_y)
                             if t_slide is not None:
                                 next_z = float(t_slide['ground_z'])
                                 next_slope = float(t_slide['slope_deg'])
                                 sm_next = SurfaceSample(
-                                    x=cur_x, y=cur_y, ref_z=next_z, z=next_z, source='map',
+                                    x=next_x, y=next_y, ref_z=next_z, z=next_z, source='map',
                                     normal_z=t_slide['normal_z'], slope_deg=next_slope,
                                     ground_z=t_slide['ground_z'], liquid_z=t_slide['liquid_z'],
                                     liquid_kind=t_slide['liquid_kind'], water_depth=t_slide['water_depth'],
                                 )
-                        if prev_slide_z - next_z > 1.8:
-                            # Slid off the edge of a steep rock/roof: resume gravity free-fall.
+                        slide_vz_down = max(0.0, (prev_slide_z - next_z) / dt)
+                        steps_out.append({
+                            'x': cur_x, 'y': cur_y, 'z': cur_z,
+                            'falling': True, 'swim': False, 'state': 'sliding',
+                            'source': cur_src, 'fall_time_ms': st.fall_time_ms,
+                            'vz': round(-min(WOW_TERMINAL_VELOCITY, slide_vz_down), 3),
+                            'step_ms': slide_step_ms,
+                        })
+                        slid_steps += 1
+                        st.fall_time_ms += slide_step_ms
+                        cur_x, cur_y = next_x, next_y
+                        if prev_slide_z - next_z > 2.6:
+                            # Slid off the edge of a steep rock/roof: resume gravity free-fall from new (cur_x, cur_y).
                             slid_off_ledge = True
+                            sx, sy = cur_x, cur_y
+                            traveled_xy = 0.0
+                            ux, uy = dh_dir[0], dh_dir[1]
+                            horiz_total = 0.0
+                            clamp_to_target_xy = False
+                            xy_speed = v_slide
                             break
                         cur_z = next_z
                         cur_src = next_src
@@ -648,11 +658,6 @@ class MotionSolver:
                         if next_src in ('map', 'vmap') and next_slope <= self.max_climb_slope_deg:
                             break
                 if slid_off_ledge:
-                    steps_out.append({
-                        'x': cur_x, 'y': cur_y, 'z': cur_z,
-                        'falling': True, 'swim': False, 'state': 'falling',
-                        'source': 'gravity', 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3), 'step_ms': step_ms,
-                    })
                     continue
 
                 land_state = 'wade' if self._is_shallow_wade(sm) else 'ground'
