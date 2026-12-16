@@ -377,6 +377,8 @@ class SolvedTrajectory:
     states: list[str]
     sources: list[str]
     fall_segments: list[bool] = field(default_factory=list)
+    fall_zspeeds: list[float] = field(default_factory=list)
+    fall_step_ms: list[int] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     steep_steps: list[dict[str, Any]] = field(default_factory=list)
     end_fall_state: FallState = field(default_factory=FallState)
@@ -426,8 +428,31 @@ class MotionSolver:
         return (0.0 < sample.water_depth <= self.swim_depth
                 and (sample.ground_z - 0.5) <= sample.ref_z <= (sample.liquid_z + 1.0))
 
-    def _downhill_unit_xy(self, x: float, y: float, eps: float = 0.25) -> tuple[float, float] | None:
-        """Steepest downhill horizontal unit vector on .map terrain."""
+    def _downhill_unit_xy(self, x: float, y: float, z: float | None = None,
+                          eps: float = 0.25, *, prefer_vmap: bool = False) -> tuple[float, float] | None:
+        """Steepest downhill horizontal unit vector on .map terrain or vmaps surface."""
+        if prefer_vmap or self.surface.terrain is None:
+            ref_z = float(z) if z is not None else 0.0
+            probe_z = ref_z + 1.0
+            nbrs = self.surface.sample_batch([
+                (x + eps, y, probe_z),
+                (x - eps, y, probe_z),
+                (x, y + eps, probe_z),
+                (x, y - eps, probe_z),
+            ])
+            def _h(sm: SurfaceSample) -> float | None:
+                if sm.vmap_z is not None and sm.vmap_z <= probe_z:
+                    return float(sm.vmap_z)
+                if sm.ground_z is not None:
+                    return float(sm.ground_z)
+                return float(sm.z) if sm.source != 'fallback_nav' else None
+            hz = [_h(s) for s in nbrs]
+            if all(v is not None for v in hz):
+                dz_dx = (hz[0] - hz[1]) / (2.0 * eps)  # type: ignore[operator]
+                dz_dy = (hz[2] - hz[3]) / (2.0 * eps)  # type: ignore[operator]
+                norm = math.hypot(dz_dx, dz_dy)
+                if norm >= 1e-4:
+                    return -dz_dx / norm, -dz_dy / norm
         if self.surface.terrain is None:
             return None
         xp = self.surface.terrain.terrain_sample(x + eps, y)
@@ -504,7 +529,8 @@ class MotionSolver:
         for _ in range(max_steps):
             # Sub-step dt if near terminal velocity so |dz| stays safely <= 2.5 yd (< bridge 3.0 yd cap).
             step_dt = dt if abs(st.vz) < 48.0 else min(dt, 2.4 / max(abs(st.vz), 1.0))
-            st.fall_time_ms += int(round(step_dt * 1000))
+            step_ms = max(1, int(round(step_dt * 1000)))
+            st.fall_time_ms += step_ms
             prev_z = cur_z
             prev_vz = st.vz
             st.vz = max(-WOW_TERMINAL_VELOCITY, st.vz - g * step_dt)
@@ -535,7 +561,7 @@ class MotionSolver:
                     steps_out.append({
                         'x': cur_x, 'y': cur_y, 'z': cur_z,
                         'falling': False, 'swim': True, 'state': 'swim',
-                        'source': 'water_surface', 'fall_time_ms': st.fall_time_ms, 'vz': 0.0,
+                        'source': 'water_surface', 'fall_time_ms': st.fall_time_ms, 'vz': 0.0, 'step_ms': step_ms,
                     })
                     land_event = {'kind': 'enter_swim', 'fall_time_ms': st.fall_time_ms,
                                   'drop_z': round(st.start_z - cur_z, 3), 'pos': [cur_x, cur_y, cur_z]}
@@ -545,64 +571,82 @@ class MotionSolver:
             # Check solid ground/vmap contact while descending (never stops during upward jump rise).
             if st.vz <= 0.0 and cur_z <= support_z:
                 cur_z = support_z
-                # Real WoW 3.3.5a client: cannot stop/stand on a slope > max_climb_slope_deg (~50 deg).
+                # Real WoW 3.3.5a client: cannot stop/stand on a slope > max_climb_slope_deg (~50 deg)
+                # regardless of terrain (.map) or rock/roof (vmaps) material.
                 # Slide downhill along steepest descent until reaching a standable surface (<= 50 deg) or water!
                 slid_steps = 0
-                if support_src == 'map' and sm.slope_deg > self.max_climb_slope_deg:
+                slid_off_ledge = False
+                if support_src in ('map', 'vmap') and sm.slope_deg > self.max_climb_slope_deg:
                     v_slide = max(5.0, min(14.0, abs(st.vz) * 0.5))
+                    cur_src = support_src
+                    slide_step_ms = max(1, int(round(dt * 1000)))
                     for _s in range(60):
-                        dh_dir = self._downhill_unit_xy(cur_x, cur_y)
+                        dh_dir = self._downhill_unit_xy(cur_x, cur_y, cur_z, prefer_vmap=(cur_src == 'vmap'))
                         if dh_dir is None:
                             break
                         steps_out.append({
                             'x': cur_x, 'y': cur_y, 'z': cur_z,
                             'falling': True, 'swim': False, 'state': 'sliding',
-                            'source': 'map', 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3),
+                            'source': cur_src, 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3), 'step_ms': slide_step_ms,
                         })
                         slid_steps += 1
-                        st.fall_time_ms += int(round(dt * 1000))
+                        st.fall_time_ms += slide_step_ms
                         v_slide = min(14.0, v_slide + g * math.sin(math.radians(min(85.0, sm.slope_deg))) * dt)
+                        prev_slide_z = cur_z
                         cur_x += dh_dir[0] * v_slide * dt
                         cur_y += dh_dir[1] * v_slide * dt
-                        t_slide = self.surface.terrain.terrain_sample(cur_x, cur_y) if self.surface.terrain else None
-                        if t_slide is None:
+                        sm_next = self.surface.sample_batch([(cur_x, cur_y, cur_z + 0.5)])[0]
+                        next_z, next_src = self._surface_contact_z(sm_next, cur_z + 0.5, cur_z - 1.5, cur_z)
+                        next_slope = sm_next.slope_deg
+                        if next_src == 'map' and self.surface.terrain is not None:
+                            t_slide = self.surface.terrain.terrain_sample(cur_x, cur_y)
+                            if t_slide is not None:
+                                next_z = float(t_slide['ground_z'])
+                                next_slope = float(t_slide['slope_deg'])
+                                sm_next = SurfaceSample(
+                                    x=cur_x, y=cur_y, ref_z=next_z, z=next_z, source='map',
+                                    normal_z=t_slide['normal_z'], slope_deg=next_slope,
+                                    ground_z=t_slide['ground_z'], liquid_z=t_slide['liquid_z'],
+                                    liquid_kind=t_slide['liquid_kind'], water_depth=t_slide['water_depth'],
+                                )
+                        if prev_slide_z - next_z > 1.8:
+                            # Slid off the edge of a steep rock/roof: resume gravity free-fall.
+                            slid_off_ledge = True
                             break
-                        cur_z = t_slide['ground_z']
+                        cur_z = next_z
+                        cur_src = next_src
                         # Check if sliding entered deep water
-                        if allow_swim and t_slide['liquid_z'] is not None and t_slide['water_depth'] > self.swim_depth:
-                            swim_z = max(t_slide['ground_z'] + 0.25, t_slide['liquid_z'] - self.swim_submersion)
+                        if allow_swim and sm_next.liquid_z is not None and sm_next.water_depth > self.swim_depth:
+                            swim_z = max((sm_next.ground_z or cur_z) + 0.25, sm_next.liquid_z - self.swim_submersion)
                             if cur_z <= swim_z:
                                 cur_z = swim_z
                                 steps_out.append({
                                     'x': cur_x, 'y': cur_y, 'z': cur_z,
                                     'falling': False, 'swim': True, 'state': 'swim',
-                                    'source': 'water_surface', 'fall_time_ms': st.fall_time_ms, 'vz': 0.0,
+                                    'source': 'water_surface', 'fall_time_ms': st.fall_time_ms, 'vz': 0.0, 'step_ms': slide_step_ms,
                                 })
                                 land_event = {'kind': 'enter_swim', 'fall_time_ms': st.fall_time_ms,
                                               'slid_steps': slid_steps,
                                               'drop_z': round(st.start_z - cur_z, 3), 'pos': [cur_x, cur_y, cur_z]}
                                 st = FallState(active=False)
                                 return steps_out, st, land_event
-                        if t_slide['slope_deg'] <= self.max_climb_slope_deg:
-                            sm = SurfaceSample(
-                                x=cur_x, y=cur_y, ref_z=cur_z, z=cur_z, source='map',
-                                normal_z=t_slide['normal_z'], slope_deg=t_slide['slope_deg'],
-                                ground_z=t_slide['ground_z'], liquid_z=t_slide['liquid_z'],
-                                liquid_kind=t_slide['liquid_kind'], water_depth=t_slide['water_depth'],
-                            )
+                        sm = sm_next
+                        support_src = next_src
+                        if next_src in ('map', 'vmap') and next_slope <= self.max_climb_slope_deg:
                             break
-                        sm = SurfaceSample(
-                            x=cur_x, y=cur_y, ref_z=cur_z, z=cur_z, source='map',
-                            normal_z=t_slide['normal_z'], slope_deg=t_slide['slope_deg'],
-                            ground_z=t_slide['ground_z'], liquid_z=t_slide['liquid_z'],
-                            liquid_kind=t_slide['liquid_kind'], water_depth=t_slide['water_depth'],
-                        )
+                if slid_off_ledge:
+                    steps_out.append({
+                        'x': cur_x, 'y': cur_y, 'z': cur_z,
+                        'falling': True, 'swim': False, 'state': 'falling',
+                        'source': 'gravity', 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3), 'step_ms': step_ms,
+                    })
+                    continue
 
                 land_state = 'wade' if self._is_shallow_wade(sm) else 'ground'
                 steps_out.append({
                     'x': cur_x, 'y': cur_y, 'z': cur_z,
                     'falling': False, 'swim': False, 'state': land_state,
-                    'source': support_src, 'fall_time_ms': st.fall_time_ms, 'vz': 0.0,
+                    'source': support_src, 'fall_time_ms': st.fall_time_ms, 'vz': 0.0, 'step_ms': step_ms,
                 })
                 land_event = {'kind': 'fall_land', 'fall_time_ms': st.fall_time_ms,
                               'slid_steps': slid_steps,
@@ -613,7 +657,7 @@ class MotionSolver:
             steps_out.append({
                 'x': cur_x, 'y': cur_y, 'z': cur_z,
                 'falling': True, 'swim': False, 'state': 'falling',
-                'source': 'gravity', 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3),
+                'source': 'gravity', 'fall_time_ms': st.fall_time_ms, 'vz': round(st.vz, 3), 'step_ms': step_ms,
             })
 
         return steps_out, st, land_event
@@ -639,6 +683,8 @@ class MotionSolver:
         points = [{'x': s['x'], 'y': s['y'], 'z': s['z']} for s in steps]
         swim_segs = [bool(s['swim']) for s in steps]
         fall_segs = [bool(s['falling']) for s in steps]
+        fall_zspeeds = [float(-s['vz']) if s['falling'] else 0.0 for s in steps]
+        fall_step_ms = [int(s.get('step_ms') or 50) for s in steps]
         states = [s['state'] for s in steps]
         sources = [s['source'] for s in steps]
         events: list[dict[str, Any]] = [{'index': 0, 'kind': 'jump_start', 'from_z': round(oz, 3), 'vz0': round(jump_velocity, 3)}]
@@ -651,6 +697,8 @@ class MotionSolver:
             states=states,
             sources=sources,
             fall_segments=fall_segs,
+            fall_zspeeds=fall_zspeeds,
+            fall_step_ms=fall_step_ms,
             events=events,
             end_fall_state=end_st,
             summary={
@@ -717,6 +765,8 @@ class MotionSolver:
         out_points: list[dict[str, float]] = []
         swim_segs: list[bool] = []
         fall_segs: list[bool] = []
+        fall_zspeeds: list[float] = []
+        fall_step_ms: list[int] = []
         states: list[str] = []
         sources: list[str] = []
         events: list[dict[str, Any]] = []
@@ -777,6 +827,8 @@ class MotionSolver:
                     out_points.append({'x': fs['x'], 'y': fs['y'], 'z': fs['z']})
                     swim_segs.append(bool(fs['swim']))
                     fall_segs.append(bool(fs['falling']))
+                    fall_zspeeds.append(float(-fs['vz']) if fs['falling'] else 0.0)
+                    fall_step_ms.append(int(fs.get('step_ms') or 50))
                     states.append(fs['state'])
                     sources.append(fs['source'])
                     counts[fs['source']] = counts.get(fs['source'], 0) + 1
@@ -805,18 +857,34 @@ class MotionSolver:
             if dz_corr > max_z_delta:
                 max_z_delta = dz_corr
 
-            # Check ascending slope against real WoW client walkable climb threshold (~50 deg).
+            # Check ascending slope against real WoW client walkable climb threshold (~50 deg),
+            # including segment midpoint (G-06) to prevent cutting across steep ridges.
             dz_step = target_z - prev_xyz[2]
-            if dh > 0.05 and dz_step > 0.15:
-                step_slope = math.degrees(math.atan2(dz_step, dh))
-                if step_slope > self.max_climb_slope_deg or (s.source in ('map', 'vmap') and s.slope_deg > self.max_climb_slope_deg):
+            mid_steep = False
+            mid_slope_deg = 0.0
+            if dh > 0.2:
+                ms = mid_samples[idx]
+                mid_z = ms.vmap_z if (ms.vmap_z is not None and (ms.ground_z is None or ms.vmap_z >= ms.ground_z)) else ms.ground_z
+                if (
+                    mid_z is not None
+                    and abs(float(mid_z) - float(ms.ref_z)) <= 3.0
+                    and (float(mid_z) > prev_xyz[2] + 0.15 or target_z > float(mid_z) + 0.15)
+                ):
+                    mid_step_slope = math.degrees(math.atan2(max(0.0, float(mid_z) - prev_xyz[2]), max(dh * 0.5, 1e-4)))
+                    if mid_step_slope > self.max_climb_slope_deg or (ms.source in ('map', 'vmap') and ms.slope_deg > self.max_climb_slope_deg):
+                        mid_steep = True
+                        mid_slope_deg = max(float(ms.slope_deg), mid_step_slope)
+            if (dh > 0.05 and dz_step > 0.15) or mid_steep:
+                step_slope = math.degrees(math.atan2(max(0.0, dz_step), max(dh, 1e-4)))
+                if step_slope > self.max_climb_slope_deg or (s.source in ('map', 'vmap') and s.slope_deg > self.max_climb_slope_deg) or mid_steep:
                     steep_rec = {
                         'index': idx,
                         'step_slope_deg': round(step_slope, 2),
-                        'surface_slope_deg': round(s.slope_deg, 2),
+                        'surface_slope_deg': round(max(s.slope_deg, mid_slope_deg), 2),
                         'dz': round(dz_step, 3),
                         'dh': round(dh, 3),
                         'source': source,
+                        'midpoint': mid_steep,
                     }
                     steep_steps.append(steep_rec)
                     if reject_steep_climb:
@@ -833,6 +901,8 @@ class MotionSolver:
             out_points.append(out_pt)
             swim_segs.append(swim_leg)
             fall_segs.append(False)
+            fall_zspeeds.append(0.0)
+            fall_step_ms.append(50)
             states.append(state)
             sources.append(source)
             prev_xyz = [s.x, s.y, target_z]
@@ -844,6 +914,8 @@ class MotionSolver:
             states=states,
             sources=sources,
             fall_segments=fall_segs,
+            fall_zspeeds=fall_zspeeds,
+            fall_step_ms=fall_step_ms,
             events=events,
             steep_steps=steep_steps,
             end_fall_state=cur_fall,
@@ -1265,7 +1337,12 @@ def send_solved_follow_path(
 
     last_reply: dict[str, Any] = {'result': {'submittedPosition': list(origin_xyz)}}
     dispatched = 0
+    pt_offset = 0
     for sc_idx, (sc_pts, sc_swim, sc_fall, sc_len2d, sc_len3d) in enumerate(subchunks):
+        sc_cnt = len(sc_pts)
+        sc_zspeeds = solved.fall_zspeeds[pt_offset:pt_offset + sc_cnt] if solved.fall_zspeeds else []
+        sc_step_ms = solved.fall_step_ms[pt_offset:pt_offset + sc_cnt] if solved.fall_step_ms else []
+        pt_offset += sc_cnt
         sc_has_fall = any(sc_fall)
         if (sc_len3d if sc_has_fall else sc_len2d) < 0.05 and len(subchunks) > 1:
             continue
@@ -1281,6 +1358,10 @@ def send_solved_follow_path(
             sc_params['swimSegments'] = sc_swim
         if sc_has_fall:
             sc_params['fallSegments'] = sc_fall
+            if len(sc_zspeeds) == sc_cnt:
+                sc_params['fallZspeeds'] = sc_zspeeds
+            if len(sc_step_ms) == sc_cnt:
+                sc_params['fallStepMs'] = sc_step_ms
         reply = backend.rpc('bridge.follow_path', sc_params)
         last_reply = reply
         dispatched += 1

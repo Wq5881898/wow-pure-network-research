@@ -214,6 +214,10 @@ func TestFollowPathPersistsFallAcrossMidAirChunksAndLandsOnce(t *testing.T) {
 }
 
 func TestFollowPathAirborneRootInterruptsImmediatelyWithoutDuplicateFallLand(t *testing.T) {
+	prevCadence := fallHeartbeatCadence
+	fallHeartbeatCadence = 0
+	defer func() { fallHeartbeatCadence = prevCadence }()
+
 	fs := &recordingSessionClient{clockMs: 2000}
 	b := &bridge{
 		guid:       "11",
@@ -226,7 +230,7 @@ func TestFollowPathAirborneRootInterruptsImmediatelyWithoutDuplicateFallLand(t *
 	fs.onSend = func(req *mod.SendPacketRequest, _ int) {
 		if req.Opcode == 0xee {
 			eeSeen++
-			if eeSeen == 2 {
+			if eeSeen == 3 { // t=0 sync + step 0 (x=0.4) + step 1 (x=0.8)
 				b.mu.Lock()
 				b.rooted = true
 				b.mu.Unlock()
@@ -254,8 +258,8 @@ func TestFollowPathAirborneRootInterruptsImmediatelyWithoutDuplicateFallLand(t *
 		t.Fatalf("expected b.pathFalling=false after airborne root interrupt")
 	}
 	sent := fs.snapshot()
-	if eeCount := countOpcode(sent, 0xee); eeCount != 2 {
-		t.Fatalf("expected immediate stop after 2 airborne heartbeats on root, got %d", eeCount)
+	if eeCount := countOpcode(sent, 0xee); eeCount != 3 {
+		t.Fatalf("expected immediate stop after t=0 + 2 airborne heartbeats on root, got %d", eeCount)
 	}
 	if c9 := countOpcode(sent, 0xc9); c9 != 0 {
 		t.Fatalf("expected NO fake mid-air 0x0C9 on airborne root interrupt, got %d", c9)
@@ -270,6 +274,10 @@ func TestFollowPathAirborneRootInterruptsImmediatelyWithoutDuplicateFallLand(t *
 
 func TestFollowPathAirborneTeleportAndChargeInterruptWithoutDuplicateFallLand(t *testing.T) {
 	t.Run("teleport_mid_fall", func(t *testing.T) {
+		prevCadence := fallHeartbeatCadence
+		fallHeartbeatCadence = 0
+		defer func() { fallHeartbeatCadence = prevCadence }()
+
 		fs := &recordingSessionClient{clockMs: 3000}
 		b := &bridge{
 			guid:       "11",
@@ -282,7 +290,7 @@ func TestFollowPathAirborneTeleportAndChargeInterruptWithoutDuplicateFallLand(t 
 		fs.onSend = func(req *mod.SendPacketRequest, _ int) {
 			if req.Opcode == 0xee {
 				eeSeen++
-				if eeSeen == 2 {
+				if eeSeen == 3 {
 					p := appendPackedGUID(nil, 11)
 					p = binary.LittleEndian.AppendUint32(p, 1)
 					p = binary.LittleEndian.AppendUint32(p, 0)
@@ -320,8 +328,8 @@ func TestFollowPathAirborneTeleportAndChargeInterruptWithoutDuplicateFallLand(t 
 			t.Fatalf("expected teleported position [100,200,50], got %v", resp.SubmittedPosition)
 		}
 		sent := fs.snapshot()
-		if ee := countOpcode(sent, 0xee); ee != 2 {
-			t.Fatalf("expected immediate stop after 2 heartbeats on teleport, got %d", ee)
+		if ee := countOpcode(sent, 0xee); ee != 3 {
+			t.Fatalf("expected immediate stop after t=0 + 2 heartbeats on teleport, got %d", ee)
 		}
 		if c9 := countOpcode(sent, 0xc9); c9 != 1 {
 			t.Fatalf("expected exactly ONE 0x0C9 on teleport interrupt, got %d", c9)
@@ -422,8 +430,8 @@ func TestFollowPathCrossRPCTimeoutCleansUpAndUsesLiveSpeed(t *testing.T) {
 			}
 		}
 	}
-	if len(xySpeeds) != 2 || math.Abs(float64(xySpeeds[0]-7.0)) > 1e-3 || math.Abs(float64(xySpeeds[1]-14.0)) > 1e-3 {
-		t.Fatalf("expected live runSpeed transition [7.0, 14.0], got %v", xySpeeds)
+	if len(xySpeeds) < 2 || math.Abs(float64(xySpeeds[0]-7.0)) > 1e-3 || math.Abs(float64(xySpeeds[len(xySpeeds)-1]-14.0)) > 1e-3 {
+		t.Fatalf("expected live runSpeed transition 7.0 -> 14.0, got %v", xySpeeds)
 	}
 
 	// Let cross-RPC timeout expire, then send a ground step -> must emit ONE 0x0C9 cleanup and reset fall state.
@@ -440,5 +448,141 @@ func TestFollowPathCrossRPCTimeoutCleansUpAndUsesLiveSpeed(t *testing.T) {
 	}
 	if c9 := countOpcode(fs.snapshot(), 0xc9); c9 != 1 {
 		t.Fatalf("expected exactly ONE 0x0C9 on cross-RPC timeout cleanup, got %d", c9)
+	}
+}
+
+func decodeFallFull(payload []byte) (pos [4]float32, fallTimeMs uint32, zspeed, dirX, dirY, xyspeed float32, hasFall bool) {
+	off := 2
+	flags := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4 + 2 + 4
+	for i := 0; i < 4; i++ {
+		pos[i] = math.Float32frombits(binary.LittleEndian.Uint32(payload[off+i*4 : off+i*4+4]))
+	}
+	off += 16
+	if flags&(0x00200000|0x02000000) != 0 {
+		off += 4
+	}
+	fallTimeMs = binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	if flags&0x00001000 != 0 && off+16 <= len(payload) {
+		hasFall = true
+		zspeed = math.Float32frombits(binary.LittleEndian.Uint32(payload[off : off+4]))
+		dirX = math.Float32frombits(binary.LittleEndian.Uint32(payload[off+4 : off+8]))
+		dirY = math.Float32frombits(binary.LittleEndian.Uint32(payload[off+8 : off+12]))
+		xyspeed = math.Float32frombits(binary.LittleEndian.Uint32(payload[off+12 : off+16]))
+	}
+	return
+}
+
+func TestFollowPathZSpeedGravityAndWireDirection(t *testing.T) {
+	// Move along -X (yaw = pi): wire dirX must be cos(pi)=-1, dirY must be sin(pi)=0.
+	fs := &recordingSessionClient{clockMs: 6000}
+	b := &bridge{guid: "11", session: fs, position: [4]float32{0, 0, 50, math.Pi}, positioned: true, runSpeed: 7.0}
+	pts := []*api.Waypoint{}
+	fl := []bool{}
+	for i := 1; i <= 10; i++ {
+		ts := float64(i) * 0.05
+		pts = append(pts, &api.Waypoint{X: float32(-7.0 * ts), Y: 0, Z: float32(50 - 0.5*wowGravity*ts*ts)})
+		fl = append(fl, true)
+	}
+	if _, err := b.FollowPath(context.Background(), &api.PathRequest{Run: true, Points: pts, FallSegments: fl}); err != nil {
+		t.Fatalf("FollowPath failed: %v", err)
+	}
+	var zs []float32
+	for _, pkt := range fs.snapshot() {
+		if pkt.Opcode == 0xee {
+			_, _, zsp, dx, dy, _, ok := decodeFallFull(pkt.Payload)
+			if !ok {
+				t.Fatalf("expected FALLING fields")
+			}
+			if math.Abs(float64(dx+1.0)) > 1e-3 || math.Abs(float64(dy)) > 1e-3 {
+				t.Fatalf("expected wire dirX=cos(pi)=-1, dirY=sin(pi)=0, got (%v, %v)", dx, dy)
+			}
+			zs = append(zs, zsp)
+		}
+	}
+	if len(zs) < 3 || zs[0] != 0 || zs[len(zs)-1] <= 8.0 {
+		t.Fatalf("expected zspeed to grow from 0 to >8 yd/s over 0.5s, got %v", zs)
+	}
+}
+
+func TestFollowPathAirborneToSwimUsesWaterEntryPosition(t *testing.T) {
+	fs := &recordingSessionClient{clockMs: 7000}
+	b := &bridge{guid: "11", session: fs, position: [4]float32{0, 0, 20, 0}, positioned: true, runSpeed: 7.0}
+	req := &api.PathRequest{
+		Run: true,
+		Points: []*api.Waypoint{
+			{X: 0.35, Y: 0, Z: 19.8},
+			{X: 0.70, Y: 0, Z: 18.0},
+			{X: 1.05, Y: 0, Z: 16.33},
+		},
+		FallSegments: []bool{true, true, false},
+		SwimSegments: []bool{false, false, true},
+	}
+	if _, err := b.FollowPath(context.Background(), req); err != nil {
+		t.Fatalf("FollowPath failed: %v", err)
+	}
+	if b.pathFalling || !b.pathSwimming {
+		t.Fatalf("expected pathFalling=false, pathSwimming=true after water entry")
+	}
+	sent := fs.snapshot()
+	if c9 := countOpcode(sent, 0xc9); c9 != 0 {
+		t.Fatalf("water entry must not send 0x0C9, got %d", c9)
+	}
+	for _, pkt := range sent {
+		if pkt.Opcode == 0xca {
+			pos, _, _, _, _, _, _ := decodeFallFull(pkt.Payload)
+			if math.Abs(float64(pos[0]-1.05)) > 1e-3 || math.Abs(float64(pos[2]-16.33)) > 1e-3 {
+				t.Fatalf("0x0CA must carry water entry position (1.05,0,16.33), got %v", pos)
+			}
+			return
+		}
+	}
+	t.Fatalf("expected 0x0CA packet on water entry")
+}
+
+func TestFollowPathSeamCadenceAndNoBurst(t *testing.T) {
+	fs := &recordingSessionClient{clockMs: 8000}
+	b := &bridge{guid: "11", session: fs, position: [4]float32{0, 0, 700, 0}, positioned: true, runSpeed: 7.0}
+	var eeStamps []time.Time
+	fs.onSend = func(req *mod.SendPacketRequest, _ int) {
+		if req.Opcode == 0xee {
+			eeStamps = append(eeStamps, time.Now())
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
+	zAt := func(i int) float32 {
+		z, v := 700.0, 0.0
+		for k := 0; k < i; k++ {
+			v += wowGravity * 0.05
+			if v > 40 {
+				v = 40
+			}
+			z -= v * 0.05
+		}
+		return float32(z)
+	}
+	mk := func(from, to int) *api.PathRequest {
+		pts := []*api.Waypoint{}
+		fl := []bool{}
+		for i := from; i <= to; i++ {
+			ts := float64(i) * 0.05
+			pts = append(pts, &api.Waypoint{X: float32(7.0 * ts), Y: 0, Z: zAt(i)})
+			fl = append(fl, true)
+		}
+		return &api.PathRequest{Run: true, Points: pts, FallSegments: fl}
+	}
+	if _, err := b.FollowPath(context.Background(), mk(1, 20)); err != nil {
+		t.Fatalf("chunk1: %v", err)
+	}
+	time.Sleep(70 * time.Millisecond)
+	if _, err := b.FollowPath(context.Background(), mk(21, 40)); err != nil {
+		t.Fatalf("chunk2: %v", err)
+	}
+	for i := 1; i < len(eeStamps); i++ {
+		gap := eeStamps[i].Sub(eeStamps[i-1])
+		if gap < 45*time.Millisecond {
+			t.Fatalf("detected burst 0xEE packet at index %d: gap=%v", i, gap)
+		}
 	}
 }

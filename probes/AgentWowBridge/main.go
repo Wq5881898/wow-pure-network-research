@@ -57,12 +57,15 @@ type bridge struct {
   pathFalling bool // Protected by action; persists across bounded path calls while airborne.
   fallStart time.Time
   fallLastStep time.Time
+  fallDeadline time.Time
+  fallNextSend time.Time
   fallLastSeq uint64
   fallStepCount int
-  fallZSpeed, fallSin, fallCos, fallXY float32
+  fallLastSend time.Time
+  fallZSpeed0, fallZSpeed, fallSin, fallCos, fallXY float32
 }
 
-func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fallTimeMs uint32, zspeed, sinAngle, cosAngle, xyspeed float32) []byte {
+func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fallTimeMs uint32, zspeed, dirX, dirY, xyspeed float32) []byte {
  mask:=byte(0);raw:=[]byte{}
  for i:=0;i<8;i++{v:=byte(guid>>(8*i));if v!=0{mask|=1<<i;raw=append(raw,v)}}
  out:=append([]byte{mask},raw...)
@@ -71,10 +74,10 @@ func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fal
  for _,v:=range p{out=binary.LittleEndian.AppendUint32(out,math.Float32bits(v))}
  if flags&(0x00200000|0x02000000)!=0{out=binary.LittleEndian.AppendUint32(out,0)} // pitch required while swimming/flying
  out=binary.LittleEndian.AppendUint32(out,fallTimeMs)
- if flags&0x00001000!=0{ // MOVEMENTFLAG_FALLING (WorldSession.cpp:1030-1036)
+ if flags&0x00001000!=0{ // MOVEMENTFLAG_FALLING (WorldSession.cpp:1030-1036, Unit.cpp:15406-15407)
   out=binary.LittleEndian.AppendUint32(out,math.Float32bits(zspeed))
-  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(sinAngle))
-  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(cosAngle))
+  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(dirX)) // slot 1: cos(yaw) = X direction (AC names this sinAngle)
+  out=binary.LittleEndian.AppendUint32(out,math.Float32bits(dirY)) // slot 2: sin(yaw) = Y direction (AC names this cosAngle)
   out=binary.LittleEndian.AppendUint32(out,math.Float32bits(xyspeed))
  }
  return out

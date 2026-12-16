@@ -14,18 +14,53 @@ import (
  "google.golang.org/protobuf/types/known/emptypb"
 )
 
-var fallContinueTimeout = 2 * time.Second
+const (
+	wowGravity     = 19.29110527038574
+	wowTerminalVel = 60.148003
+)
+
+var (
+	fallContinueTimeout  = 2 * time.Second
+	fallHeartbeatCadence = 50 * time.Millisecond
+)
 
 func (b *bridge) resetFallState() {
 	b.pathFalling = false
 	b.fallStart = time.Time{}
 	b.fallLastStep = time.Time{}
+	b.fallDeadline = time.Time{}
+	b.fallNextSend = time.Time{}
+	b.fallLastSend = time.Time{}
 	b.fallLastSeq = 0
 	b.fallStepCount = 0
+	b.fallZSpeed0 = 0
 	b.fallZSpeed = 0
 	b.fallSin = 0
 	b.fallCos = 0
 	b.fallXY = 0
+}
+
+func (b *bridge) updateFallZSpeed(ft uint32, stepStartZ, stepTargetZ float32, stepMs uint32) {
+	tSec := float64(ft) / 1000.0
+	curZSpeed := float64(b.fallZSpeed0) + wowGravity*tSec
+	if curZSpeed > wowTerminalVel {
+		curZSpeed = wowTerminalVel
+	}
+	dtSec := float64(stepMs) / 1000.0
+	if dtSec < 0.01 {
+		dtSec = 0.05
+	}
+	// Clamp for steep-slope SLIDING where actual downward rate is slower than free-fall.
+	if curZSpeed > 0 {
+		actualVzDown := float64(stepStartZ-stepTargetZ) / dtSec
+		if actualVzDown < curZSpeed-2.0 {
+			if actualVzDown < 0 {
+				actualVzDown = 0
+			}
+			curZSpeed = actualVzDown
+		}
+	}
+	b.fallZSpeed = float32(curZSpeed)
 }
 
 func validatePathWithVertical(start [4]float32, points []*api.Waypoint, allowVertical bool) (float64, error) {
@@ -75,10 +110,10 @@ func validatePath(start [4]float32,points []*api.Waypoint)(float64,error){
  return validatePathWithVertical(start,points,false)
 }
 
-func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]float32,fallTimeMs uint32,zspeed,sinA,cosA,xySpeed float32)error{
+func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]float32,fallTimeMs uint32,zspeed,dirX,dirY,xySpeed float32)error{
  guid,err:=strconv.ParseUint(b.guid,10,64);if err!=nil{return err}
  clock,err:=b.session.GetClock(ctx,&emptypb.Empty{});if err!=nil{return err}
- _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:movementPayloadWithFall(guid,flags,clock.ClientTimeMs,p,fallTimeMs,zspeed,sinA,cosA,xySpeed)})
+ _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:movementPayloadWithFall(guid,flags,clock.ClientTimeMs,p,fallTimeMs,zspeed,dirX,dirY,xySpeed)})
  return err
 }
 
@@ -94,6 +129,12 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  }
  if len(r.FallSegments)!=0 && len(r.FallSegments)!=len(r.Points){
   return nil,status.Error(codes.InvalidArgument,"fall_segments requires one flag per waypoint")
+ }
+ if len(r.FallZspeeds)!=0 && len(r.FallZspeeds)!=len(r.Points){
+  return nil,status.Error(codes.InvalidArgument,"fall_zspeeds requires one value per waypoint")
+ }
+ if len(r.FallStepMs)!=0 && len(r.FallStepMs)!=len(r.Points){
+  return nil,status.Error(codes.InvalidArgument,"fall_step_ms requires one value per waypoint")
  }
  b.mu.Lock();p:=b.position;ready:=b.positioned;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
@@ -176,29 +217,67 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   flags:=landFlags
   if swim{flags=0x00200001}
   segSpeed:=b.currentMoveSpeed(r.Run,swim)
-  if swim!=b.pathSwimming{
-   if swim && b.pathFalling{b.resetFallState()}
+   stepMs:=uint32(50)
+   if len(r.FallStepMs)!=0 && r.FallStepMs[i]>0{stepMs=r.FallStepMs[i]}
+   if swim!=b.pathSwimming{
+   if swim && b.pathFalling{
+    // Direct airborne -> deep water entry: advance to water entry point first, then emit 0x0CA.
+    b.fallStepCount++
+    if b.fallDeadline.IsZero(){b.fallDeadline=b.fallStart}
+    b.fallDeadline=b.fallDeadline.Add(time.Duration(stepMs)*time.Millisecond)
+    if wait:=time.Until(b.fallDeadline); wait>0{
+     timer:=time.NewTimer(wait)
+     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
+    }
+    if b.isRooted() || b.isCharging(){interrupted=true;break}
+    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
+     p=tpPos
+     interrupted=true
+     break
+    }
+    p[0],p[1],p[2]=target.X,target.Y,target.Z
+    b.resetFallState()
+    b.pathSwimming=true
+    b.mu.Lock();b.position=p;b.moveFlags=flags;b.mu.Unlock()
+    if err=b.movePacket(ctx,0xca,flags,p);err!=nil{return nil,err}
+    prevYaw=p[3]
+    lastMoveSend=time.Now()
+    continue
+   }
    op:=uint32(0xcb);if swim{op=0xca}
    if err=b.movePacket(ctx,op,flags,p);err!=nil{return nil,err}
    b.pathSwimming=swim
   }
   if fall && !b.pathFalling && !swim{
-   b.pathFalling=true;b.fallStart=time.Now();b.fallLastStep=b.fallStart;b.fallStepCount=0
-   b.fallZSpeed=0
+   b.pathFalling=true;b.fallStart=time.Now();b.fallLastStep=b.fallStart;b.fallDeadline=b.fallStart;b.fallStepCount=0
+   b.fallNextSend=b.fallStart.Add(fallHeartbeatCadence)
+   b.fallZSpeed0=0;b.fallZSpeed=0
    b.fallSin=float32(math.Sin(float64(p[3])));b.fallCos=float32(math.Cos(float64(p[3])));b.fallXY=float32(segSpeed)
    if distance<.001{b.fallXY=0}
    if r.JumpStart && i==0{
-    b.fallZSpeed=-7.955547 // WoW 3.3.5a upward jump velocity (downward-positive wire sign)
+    b.fallZSpeed0=-7.955547 // WoW 3.3.5a upward jump velocity (downward-positive wire sign)
+    b.fallZSpeed=b.fallZSpeed0
     jFlags:=flags|0x00001000
     if b.fallXY==0{jFlags=landStop|0x00001000}
     b.mu.Lock();b.moveFlags=jFlags;b.position=p;b.mu.Unlock()
-    if err=b.movePacketWithFall(ctx,0xbb,jFlags,p,0,b.fallZSpeed,b.fallSin,b.fallCos,b.fallXY);err!=nil{return nil,err}
+    if err=b.movePacketWithFall(ctx,0xbb,jFlags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
+    b.fallLastSend=b.fallStart
+    moving=true
+   }else{
+    // Ledge run-off t=0 sync packet so observer client immediately enters falling extrapolation.
+    fFlags:=flags|0x00001000
+    if b.fallXY==0{fFlags=landStop|0x00001000}
+    b.mu.Lock();b.moveFlags=fFlags;b.position=p;b.mu.Unlock()
+    if err=b.movePacketWithFall(ctx,0xee,fFlags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
+    b.fallLastSend=b.fallStart
     moving=true
    }
   }
   if !fall && b.pathFalling && !swim{
    b.fallStepCount++
-   if wait:=time.Until(b.fallStart.Add(time.Duration(b.fallStepCount)*50*time.Millisecond)); wait>0{
+   if b.fallDeadline.IsZero(){b.fallDeadline=b.fallStart}
+   b.fallDeadline=b.fallDeadline.Add(time.Duration(stepMs)*time.Millisecond)
+   if wait:=time.Until(b.fallDeadline); wait>0{
     timer:=time.NewTimer(wait)
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
@@ -218,6 +297,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    continue
   }
   if b.pathFalling{
+   prevFallXY:=b.fallXY
    liveFallSpeed:=b.currentMoveSpeed(r.Run,swim)
    if distance<.001{
     b.fallXY=0
@@ -230,12 +310,17 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    if b.fallXY==0{flags=landStop|0x00001000}
    if !moving{
     b.mu.Lock();b.moveFlags=flags;b.position=p;b.mu.Unlock()
-    if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallSin,b.fallCos,b.fallXY);err!=nil{return nil,err}
+    if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
+    b.fallLastSend=time.Now()
     moving=true
    }
-   // Absolute deadline pacing: absorbs gRPC/timer jitter so real speed matches live physics.
+   // Absolute deadline pacing using exact per-step dt (e.g. <50ms near terminal velocity).
    b.fallStepCount++
-   if wait:=time.Until(b.fallStart.Add(time.Duration(b.fallStepCount)*50*time.Millisecond)); wait>0{
+   if b.fallDeadline.IsZero(){b.fallDeadline=b.fallStart}
+   b.fallDeadline=b.fallDeadline.Add(time.Duration(stepMs)*time.Millisecond)
+   wait:=time.Until(b.fallDeadline)
+   catchup:=wait<=0
+   if wait>0{
     timer:=time.NewTimer(wait)
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
@@ -256,7 +341,22 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    b.mu.Lock();b.position=p;b.moveFlags=flags;b.mu.Unlock()
    b.fallLastStep=time.Now()
    ft:=uint32(time.Since(b.fallStart)/time.Millisecond)
-   if err=b.movePacketWithFall(ctx,0xee,flags,p,ft,b.fallZSpeed,b.fallSin,b.fallCos,b.fallXY);err!=nil{return nil,err}
+   if len(r.FallZspeeds)!=0{
+    b.fallZSpeed=r.FallZspeeds[i]
+   }else{
+    b.updateFallZSpeed(ft,start[2],target.Z,stepMs)
+   }
+   isLastStep:=i==len(r.Points)-1
+   if b.fallNextSend.IsZero(){b.fallNextSend=b.fallStart.Add(fallHeartbeatCadence)}
+   cadenceDue:=fallHeartbeatCadence<=0 || !b.fallDeadline.Before(b.fallNextSend)
+   speedOrYawChanged:=yawDelta>0.05 || math.Abs(float64(b.fallXY-prevFallXY))>0.25
+   if (!catchup && (cadenceDue || speedOrYawChanged)) || isLastStep{
+    if err=b.movePacketWithFall(ctx,0xee,flags,p,ft,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
+    b.fallLastSend=time.Now()
+    for !b.fallNextSend.After(b.fallDeadline) && fallHeartbeatCadence>0{
+     b.fallNextSend=b.fallNextSend.Add(fallHeartbeatCadence)
+    }
+   }
    prevYaw=p[3]
    continue
   }
@@ -268,7 +368,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   }
   if !moving{
    b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
-   if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallSin,b.fallCos,b.fallXY);err!=nil{return nil,err}
+   if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
    moving=true
    lastMoveSend=time.Now()
   }else if yawDelta>0.05{

@@ -379,6 +379,55 @@ class SurfaceMotionSolverUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             solver.solve_path([0.0, 0.0, 10.0], [{'x': 1.0, 'y': 0.0, 'z': 11.5}], reject_steep_climb=True)
 
+    def test_midpoint_steep_climb_detected_by_g06(self):
+        provider = SurfaceProvider(map_id=1)
+        provider.terrain = _FakeTerrain({
+            (0.0, 0.0): {'ground_z': 10.0, 'normal_z': 1.0, 'slope_deg': 0.0,
+                         'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+            (1.0, 0.0): {'ground_z': 11.3, 'normal_z': math.cos(math.radians(65.0)), 'slope_deg': 65.0,
+                         'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+            (2.0, 0.0): {'ground_z': 10.2, 'normal_z': 1.0, 'slope_deg': 0.0,
+                         'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+        })
+        provider.vmap = _FakeVMap({})
+        solver = MotionSolver(provider)
+        solved = solver.solve_path([0.0, 0.0, 10.0], [{'x': 2.0, 'y': 0.0, 'z': 10.2}])
+        self.assertEqual(solved.summary['steep_count'], 1)
+        self.assertTrue(solved.steep_steps[0]['midpoint'])
+        with self.assertRaises(ValueError):
+            solver.solve_path([0.0, 0.0, 10.0], [{'x': 2.0, 'y': 0.0, 'z': 10.2}], reject_steep_climb=True)
+
+    def test_vmap_steep_slope_triggers_sliding(self):
+        # Landing on a >50-deg vmap rock/roof slope must trigger SLIDING down to standable ground.
+        class _SlopedVMap:
+            def available(self):
+                return True
+            def query_heights(self, map_id, queries, **_kw):
+                out = []
+                for x, y, _z in queries:
+                    if x <= 1.2:
+                        # Steep 65-deg vmap face sloping down toward +X
+                        vz = 14.0 - (x - 0.5) * 2.15
+                        out.append({'hit': True, 'z': vz, 'normal_z': math.cos(math.radians(65.0)), 'slope_deg': 65.0, 'model': 'rock.wmo'})
+                    elif x <= 2.2:
+                        out.append({'hit': True, 'z': 12.2, 'normal_z': 1.0, 'slope_deg': 10.0, 'model': 'rock.wmo'})
+                    else:
+                        out.append({'hit': False})
+                return out
+
+        provider = SurfaceProvider(map_id=1)
+        provider.terrain = _FakeTerrain({
+            (0.0, 0.0): {'ground_z': 10.0, 'normal_z': 1.0, 'slope_deg': 0.0, 'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+        })
+        provider.vmap = _SlopedVMap()
+        solver = MotionSolver(provider)
+        steps, st, ev = solver.solve_fall_segment([0.5, 0.0, 15.0], [2.0, 0.0, 12.2], xy_speed=0.0, initial_vz=-1.0)
+        self.assertIsNotNone(ev)
+        self.assertGreater(ev.get('slid_steps', 0), 0)
+        self.assertTrue(any(s['state'] == 'sliding' and s['source'] == 'vmap' for s in steps))
+        self.assertFalse(steps[-1]['falling'])
+        self.assertFalse(st.active)
+
     def test_all_race_swim_profiles_adapt_to_collision_height(self):
         from agent_wow_surface import swim_profile_for_character
         gnome_d, gnome_s = swim_profile_for_character(race=7, gender=0)
