@@ -615,6 +615,26 @@ class MotionSolver:
                                     ground_z=t_slide['ground_z'], liquid_z=t_slide['liquid_z'],
                                     liquid_kind=t_slide['liquid_kind'], water_depth=t_slide['water_depth'],
                                 )
+                        if prev_slide_z - next_z > 2.6:
+                            # Slid off the edge of a steep cliff/rock: advance along downhill and resume gravity free-fall.
+                            slid_off_ledge = True
+                            last_z = float(steps_out[-1]['z']) if steps_out else prev_z
+                            cur_x, cur_y = next_x, next_y
+                            cur_z = min(last_z, max(next_z, last_z - 2.4))
+                            sx, sy = cur_x, cur_y
+                            traveled_xy = 0.0
+                            ux, uy = dh_dir[0], dh_dir[1]
+                            horiz_total = 0.0
+                            clamp_to_target_xy = False
+                            xy_speed = v_slide
+                            steps_out.append({
+                                'x': cur_x, 'y': cur_y, 'z': cur_z,
+                                'falling': True, 'swim': False, 'state': 'falling',
+                                'source': 'gravity', 'fall_time_ms': st.fall_time_ms,
+                                'vz': round(st.vz, 3), 'step_ms': slide_step_ms,
+                            })
+                            st.fall_time_ms += slide_step_ms
+                            break
                         slide_vz_down = max(0.0, (prev_slide_z - next_z) / dt)
                         steps_out.append({
                             'x': cur_x, 'y': cur_y, 'z': cur_z,
@@ -626,16 +646,6 @@ class MotionSolver:
                         slid_steps += 1
                         st.fall_time_ms += slide_step_ms
                         cur_x, cur_y = next_x, next_y
-                        if prev_slide_z - next_z > 2.6:
-                            # Slid off the edge of a steep rock/roof: resume gravity free-fall from new (cur_x, cur_y).
-                            slid_off_ledge = True
-                            sx, sy = cur_x, cur_y
-                            traveled_xy = 0.0
-                            ux, uy = dh_dir[0], dh_dir[1]
-                            horiz_total = 0.0
-                            clamp_to_target_xy = False
-                            xy_speed = v_slide
-                            break
                         cur_z = next_z
                         cur_src = next_src
                         # Check if sliding entered deep water
