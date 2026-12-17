@@ -839,6 +839,8 @@ def _walk_town_path(
         max_segment=TOWN_MOVE_MAX_SEGMENT,
         max_total=TOWN_MOVE_MAX_TOTAL,
     )
+    final_expected_end = [float(dest_xyz[0]), float(dest_xyz[1]), float(dest_xyz[2])]
+    last_had_fall = False
     for chunk in chunks:
         state = backend.drain()
         if not _is_safe_idle(state, self_guid):
@@ -848,7 +850,7 @@ def _walk_town_path(
             return False, traversed, 'town_chunk_invalid'
         if assess_path_fn is not None and not assess_path_fn(state, here, chunk):
             return False, traversed, 'town_path_live_blocker'
-        from agent_wow_surface import send_solved_follow_path
+        from agent_wow_surface import expected_solved_endpoint, send_solved_follow_path
         reply, solved_info = send_solved_follow_path(
             backend, chunk, run=True, origin=here, drain_between_chunks_fn=backend.drain,
         )
@@ -872,17 +874,26 @@ def _walk_town_path(
                 'cursor': getattr(backend, 'cursor', 0),
                 'epoch': time.time(),
             })
-        expected_end = (
-            solved_info['endpoint']
-            if (solved_info.get('had_fall') and solved_info.get('endpoint'))
-            else [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]
-        )
+        expected_end = expected_solved_endpoint(chunk[-1], solved_info)
+        final_expected_end = list(expected_end)
+        last_had_fall = bool(solved_info.get('had_fall'))
         if math.dist(actual, expected_end) > 0.2:
             return False, traversed, 'town_partial_landing'
         state = backend.drain()
         if not _is_safe_idle(state, self_guid):
             return False, traversed, 'unsafe_after_town_chunk'
-    return math.dist(backend.submitted_position[:3], dest_xyz[:3]) <= 0.2, traversed, 'arrived'
+    end_pos = backend.submitted_position[:3]
+    arrived_ok = (
+        math.dist(end_pos, final_expected_end) <= 0.2
+        and (
+            last_had_fall
+            or (
+                math.hypot(end_pos[0] - dest_xyz[0], end_pos[1] - dest_xyz[1]) <= 0.2
+                and abs(end_pos[2] - dest_xyz[2]) <= 1.5
+            )
+        )
+    )
+    return arrived_ok, traversed, 'arrived'
 
 
 def _select_vendor_consumable_offer(

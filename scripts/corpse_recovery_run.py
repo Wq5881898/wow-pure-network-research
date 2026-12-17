@@ -82,11 +82,8 @@ def follow_detour_corridor(backend, corridor_xyz, *, phase, max_segment=12.0,
             backend.position_context.submitted(land, backend.cursor, f'{phase}_{idx}', time.monotonic())
         state = backend.drain()
         me = state['self']
-        expected_end = (
-            solved_info['endpoint']
-            if (solved_info.get('had_fall') and solved_info.get('endpoint'))
-            else xyz(chunk[-1])
-        )
+        from agent_wow_surface import expected_solved_endpoint
+        expected_end = expected_solved_endpoint(chunk[-1], solved_info)
         err = round(math.dist(actual, expected_end), 4)
         moves.append({
             'chunk': idx,
@@ -222,7 +219,7 @@ def main():
                 'landed': landed,
                 'reclaim_gap': round(math.dist(landed, reclaim[:3]), 4),
             }
-            if math.dist(landed, reclaim[:3]) > 0.2:
+            if math.hypot(landed[0] - reclaim[0], landed[1] - reclaim[1]) > 0.2 or abs(landed[2] - reclaim[2]) > 1.5:
                 raise RuntimeError('ghost did not reach the reclaim point')
         else:
             travel(backend, report=report['ghost_leg'], goal=reclaim, legs=120, radius=20,

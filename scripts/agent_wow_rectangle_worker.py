@@ -29,22 +29,15 @@ from agent_wow_bow_pull import SHOOT, bow_assist_blockers, bow_declined_before_s
 from agent_wow_liquid import OutdoorLiquidMap, swim_segments
 from agent_wow_surface import (
     create_default_motion_solver,
+    expected_solved_endpoint,
     gravity_enabled_by_env,
     send_solved_follow_path,
 )
 
 
 def expected_landing_endpoint(chunk, solved_info=None):
-    """Return expected landing XYZ: solver predicted landing for fall/projectile segments, else chunk[-1]."""
-    if (
-        isinstance(solved_info, dict)
-        and solved_info.get('had_fall')
-        and solved_info.get('endpoint')
-        and len(solved_info['endpoint']) >= 3
-    ):
-        ep = solved_info['endpoint']
-        return [float(ep[0]), float(ep[1]), float(ep[2])]
-    return list(xyz(chunk[-1]))
+    """Return expected landing XYZ: solver predicted landing for fall/surface-snapped segments, else chunk[-1]."""
+    return expected_solved_endpoint(xyz(chunk[-1]), solved_info)
 from agent_wow_target_loop import (
     FAILURE_BLACKLIST_SECONDS, POSTKILL_DWELL_SECONDS, active_objective_counts, choose_from_scan,
     note_failure, occupied, patrol_objective_scores)

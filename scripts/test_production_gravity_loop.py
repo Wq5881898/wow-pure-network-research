@@ -352,9 +352,15 @@ class ProductionGravityLoopTests(unittest.TestCase):
         self.assertEqual(worker.expected_landing_endpoint(chunk, fall_info), [14.9, 0.0, 4.0])
         self.assertLessEqual(math.dist([14.92, 0.0, 4.0], worker.expected_landing_endpoint(chunk, fall_info)), 0.1)
         self.assertGreater(math.dist([10.0, 0.0, 4.0], worker.expected_landing_endpoint(chunk, fall_info)), 0.15)
-        # Ground segment -> strictly compares against chunk[-1]
-        ground_info = {'had_fall': False, 'endpoint': [14.9, 0.0, 4.0]}
+        # Ground segment with bogus XY drift -> strictly compares against chunk[-1]
+        ground_info = {'solved': True, 'had_fall': False, 'endpoint': [14.9, 0.0, 4.0]}
         self.assertEqual(worker.expected_landing_endpoint(chunk, ground_info), [6.0, 0.0, 4.0])
+        # Ground segment with real .map/vmap Z snap (same XY, dz=-0.38 yd vs Detour voxel) -> accepts snapped Z
+        snapped_info = {'solved': True, 'had_fall': False, 'endpoint': [6.0, 0.0, 3.62]}
+        self.assertEqual(worker.expected_landing_endpoint(chunk, snapped_info), [6.0, 0.0, 3.62])
+        # Ground segment jumping >1.5 yd vertically (wrong floor) -> rejected back to chunk[-1]
+        floor_jump_info = {'solved': True, 'had_fall': False, 'endpoint': [6.0, 0.0, 1.5]}
+        self.assertEqual(worker.expected_landing_endpoint(chunk, floor_jump_info), [6.0, 0.0, 4.0])
 
         # Long multi-drop route exceeding bridge 128-pt / 50yd cap: send_solved_follow_path safely
         # re-chunks ONLY at landing points (never cutting at fall=True).
@@ -476,6 +482,31 @@ class ProductionGravityLoopTests(unittest.TestCase):
             )
             self.assertEqual(rep['status'], 'combat_unresolved')
             self.assertTrue(any(p.get('fallSegments') for m, p in sent_ret if m == 'bridge.follow_path'))
+
+        # 4. Ground .map/vmap Z-snap (-0.35 yd vs Detour voxel height, had_fall=False) must NOT trip landing gates
+        snap_solver = MotionSolver(_CliffSurfaceProvider(lambda _x, _y: 38.65))
+        b_town_g, _ = _make_stub_session(snap_solver, [0.0, 0.0, 38.65])
+        b_town_g.state = {'self': {'health': 1000, 'max_health': 1000, 'in_combat': False, 'ghost': False},
+                          'visible_objects': [], 'errors': [], 'transport_poll': {'caught_up': True}}
+        ok_g, _trav_g, reason_g = _walk_town_path(
+            b_town_g,
+            [[0.0, 0.0, 39.0], [5.0, 0.0, 39.0], [10.0, 0.0, 39.0]],
+            [10.0, 0.0, 39.0],
+            self_guid='9',
+            phase='to_vendor',
+        )
+        self.assertTrue(ok_g, f'ground Z-snap should arrive cleanly, got reason={reason_g}')
+        self.assertEqual(reason_g, 'arrived')
+
+        b_corpse_g, _ = _make_stub_session(snap_solver, [0.0, 0.0, 38.65])
+        moves_g, landed_g = follow_detour_corridor(
+            b_corpse_g,
+            [[0.0, 0.0, 39.0], [5.0, 0.0, 39.0], [10.0, 0.0, 39.0]],
+            phase='ghost_run',
+        )
+        self.assertEqual(len(moves_g), 1)
+        self.assertEqual(moves_g[0]['err'], 0.0)
+        self.assertAlmostEqual(landed_g[2], 38.65, places=3)
 
 
 if __name__ == '__main__':

@@ -1423,3 +1423,34 @@ def send_solved_follow_path(
     }
     return last_reply, info
 
+
+def expected_solved_endpoint(raw_end: Any, solved_info: dict[str, Any] | None = None) -> list[float]:
+    """Return expected landing XYZ for a chunk submitted via `send_solved_follow_path`.
+
+    - Fall / projectile / sliding segments (`had_fall=True`): use solver's predicted
+      landing XYZ (projectile inertia can legitimately land yards past `raw_end`).
+    - Ground / vmap / swim surface-snapped segments (`solved=True`, `had_fall=False`):
+      Detour/MMAP voxel Z routinely sits 0.20~0.45 yd above real `.map`/`vmap` terrain.
+      Accept `solved_info['endpoint']` when XY stays locked to `raw_end` (<= 0.15 yd)
+      and vertical snap is within single-floor tolerance (<= 1.5 yd).
+    - Otherwise fall back strictly to `raw_end` so bogus XY drift or floor jumps fail.
+    """
+    if isinstance(raw_end, dict):
+        raw = [float(raw_end['x']), float(raw_end['y']), float(raw_end['z'])]
+    else:
+        raw = [float(raw_end[0]), float(raw_end[1]), float(raw_end[2])]
+    if isinstance(solved_info, dict):
+        ep = solved_info.get('endpoint')
+        if isinstance(ep, (list, tuple)) and len(ep) >= 3:
+            ep3 = [float(ep[0]), float(ep[1]), float(ep[2])]
+            if solved_info.get('had_fall'):
+                return ep3
+            if (
+                solved_info.get('solved')
+                and math.hypot(ep3[0] - raw[0], ep3[1] - raw[1]) <= 0.15
+                and abs(ep3[2] - raw[2]) <= 1.5
+            ):
+                return ep3
+    return raw
+
+
