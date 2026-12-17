@@ -4,6 +4,7 @@ AzerothCore 本地实验的独立工程，使用协议会话、JSON-RPC 事件�
 
 ## 入口
 
+- [3D 路线编辑器：使用、资产与维护交接](docs/3D路线编辑器.md)：点线编辑、第一人称、地图图层、路线库及部署验证入口。
 - 当前独立目录：`C:\APP\opencode\project\wow pure network`（WSL：`/mnt/c/APP/opencode/project/wow pure network`）。所有命令以此目录为 workdir。
 - 迁移与来源清单：`docs/migration/`。原始历史报告中的旧目录仅供溯源，不代表当前执行入口。
 
