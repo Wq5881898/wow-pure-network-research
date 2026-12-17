@@ -21,6 +21,7 @@
 
 ## 复用入口与低 Token 约定
 
+- **3D 路线编辑器**：先读 [使用、资产与维护交接](docs/3D路线编辑器.md) 的相关小节与「维护速查与回归」，以文档和当前源码为准，无需恢复历史对话。需要改变既有默认交互、地图范围或存储行为时先确认，并同步更新文档。
 - **阶段目录与跨级复用**：先用 `python -X utf8 scripts/leveling_catalog.py <LEVEL>` 查 `data/leveling_stages.json`（验收口径见 `docs/238_跨角色升级复用与路线资产.md`）。优先复用共用模块与已验证阶段资产，同猎区跨级用 `--start-level/--stop-level/--stage-id` 覆盖，不为同类角色复制一次性 `.cache` worker 或冗余 stage JSON。
 - **固定练级与诊断入口**：
   - 单段入口：`scripts/leveling_rectangle.py`
