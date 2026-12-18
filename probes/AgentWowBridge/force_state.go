@@ -212,6 +212,64 @@ func (b *bridge) isCharging() bool {
 	return c
 }
 
+func (b *bridge) isClientControlDisabled() bool {
+	b.mu.Lock()
+	d := b.clientControlDisabled
+	b.mu.Unlock()
+	return d
+}
+
+func (b *bridge) isTransferPending() bool {
+	b.mu.Lock()
+	t := b.transferPending
+	b.mu.Unlock()
+	return t
+}
+
+func (b *bridge) isMovementBlocked() bool {
+	b.mu.Lock()
+	blocked := b.rooted || b.clientControlDisabled || b.transferPending || (!b.chargingUntil.IsZero() && time.Now().Before(b.chargingUntil))
+	b.mu.Unlock()
+	return blocked
+}
+
+// SMSG_CLIENT_CONTROL_UPDATE (0x159): Player.cpp:12943-12946
+// PackedGUID + uint8 allowMove (0 = server took control, 1 = client control restored).
+func parseClientControlUpdate(payload []byte) (uint64, bool, bool) {
+	guid, off, ok := readPackedGUID(payload)
+	if !ok || off+1 > len(payload) {
+		return 0, false, false
+	}
+	return guid, payload[off] != 0, true
+}
+
+// SMSG_TRANSFER_PENDING (0x03F): Player.cpp:1561-1565
+// uint32 mapid (+ optional uint32 transportEntry + uint32 origMapId when on transport).
+func parseTransferPending(payload []byte) (uint32, bool) {
+	if len(payload) < 4 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(payload[0:4]), true
+}
+
+// SMSG_NEW_WORLD (0x03E): Player.cpp:1581-1589
+// uint32 mapid + float x, y, z, orientation (20 bytes total).
+func parseNewWorld(payload []byte) (uint32, [4]float32, bool) {
+	var pos [4]float32
+	if len(payload) < 20 {
+		return 0, pos, false
+	}
+	mapID := binary.LittleEndian.Uint32(payload[0:4])
+	for i := 0; i < 4; i++ {
+		v := math.Float32frombits(binary.LittleEndian.Uint32(payload[4+i*4 : 8+i*4]))
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return 0, pos, false
+		}
+		pos[i] = v
+	}
+	return mapID, pos, true
+}
+
 // parseSelfMonsterMove decodes SMSG_MONSTER_MOVE (0x0DD) per MovementPacketBuilder.cpp:44-157
 // and MoveSplineFlag.h:40-71. Returns (guid, destXYZ, facingAngle, hasFacing, durationMs, ok).
 func parseSelfMonsterMove(payload []byte) (uint64, [3]float32, float32, bool, uint32, bool) {
@@ -489,6 +547,57 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 				b.chargingUntil = time.Now().Add(time.Duration(durationMs) * time.Millisecond)
 			} else {
 				b.chargingUntil = time.Time{}
+			}
+		}
+		return
+	}
+
+	// 6. SMSG_CLIENT_CONTROL_UPDATE (0x159): Player.cpp:12943-12946, Unit.cpp:14577,14609
+	// Server disables/restores client movement authority during Fear/Confuse/Charm/BG lock.
+	if opcode == 0x159 {
+		if guid, allowMove, ok := parseClientControlUpdate(payload); ok && guid == self {
+			b.clientControlDisabled = !allowMove
+		}
+		return
+	}
+
+	// 7. SMSG_TRANSFER_PENDING (0x03F) / SMSG_TRANSFER_ABORTED (0x040) / SMSG_NEW_WORLD (0x03E) -> MSG_MOVE_WORLDPORT_ACK (0x0DC)
+	// AzerothCore Player.cpp:1561-1595, MovementHandler.cpp:45-126.
+	if opcode == 0x03f {
+		if _, ok := parseTransferPending(payload); ok {
+			b.transferPending = true
+		}
+		return
+	}
+	if opcode == 0x040 {
+		b.transferPending = false
+		return
+	}
+	if opcode == 0x03e {
+		if mapID, pos, ok := parseNewWorld(payload); ok {
+			b.currentMapID = mapID
+			b.position = pos
+			b.positioned = true
+			b.serverPosition = pos
+			b.serverPositionSeq = b.sequence + 1
+			b.serverPositionValid = true
+			b.transferPending = false
+			b.clientControlDisabled = false
+			b.rooted = false
+			b.chargingUntil = time.Time{}
+			b.moveFlags = 0
+			b.pathSwimming = false
+			b.resetFallState()
+			if b.session != nil {
+				go func() {
+					ackCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					// MovementHandler.cpp:45 HandleMoveWorldportAckOpcode takes empty payload.
+					_, _ = b.session.SendPacket(ackCtx, &mod.SendPacketRequest{
+						Opcode:  0x0dc,
+						Payload: []byte{},
+					})
+				}()
 			}
 		}
 		return

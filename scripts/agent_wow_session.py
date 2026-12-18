@@ -147,6 +147,17 @@ class PureNetworkBackend:
         self.submitted_position = None
         self.observed_position = None
         self.surface_solver = None
+        self.current_map_id = None
+        self.character_geometry = None
+        self.swim_depth = None
+        self.eye_height = None
+        self.control_state = {}
+        self.transfer_pending = False
+        self.mirror_timers = {}
+        self.mirror_timer_safety = None
+        self._last_new_world_seq = 0
+        self._bound_profile_key = None
+        self._map_change_settle_until = 0.0
         self.allow_swim = False
         self.fall_state = None
         self.on_transport = False
@@ -294,6 +305,8 @@ class PureNetworkBackend:
         self.write_checkpoint(force=False, now=poll_wall)
         self.state = decoded
         if decoded.get('login'):
+            if getattr(self, 'current_map_id', None) is None and decoded['login'].get('map') is not None:
+                self.current_map_id = int(decoded['login']['map'])
             self.position_context.update(decoded, self.self_guid, time.monotonic())
             if self.session_start_position is None:
                 self.session_start_position = decoded['login']['position_xyzo'][:3]
@@ -329,7 +342,7 @@ class PureNetworkBackend:
                     self.submitted_position = [float(dest[0]), float(dest[1]), float(dest[2])]
                     last_m_seq = seq
         self._last_self_motion_seq = last_m_seq
-        # Sync observed_position & submitted_position on MSG_MOVE_TELEPORT_ACK (0x0C5).
+        # Sync observed_position & submitted_position on MSG_MOVE_TELEPORT_ACK (0x0C7).
         last_tp_seq = int(getattr(self, '_last_teleport_event_seq', 0))
         for ev in (decoded.get('event_log') or []):
             ev_seq = int(ev.get('sequence') or 0)
@@ -343,6 +356,41 @@ class PureNetworkBackend:
                     self.fall_state = None
                     last_tp_seq = ev_seq
         self._last_teleport_event_seq = last_tp_seq
+        # P1-5: Handle SMSG_NEW_WORLD (0x03E) cross-map transfers: sync map/pos, reset fall/cache, rebuild solver.
+        self.transfer_pending = bool(decoded.get('transfer_pending', False))
+        last_nw_seq = int(getattr(self, '_last_new_world_seq', 0))
+        for ev in (decoded.get('event_log') or []):
+            ev_seq = int(ev.get('sequence') or 0)
+            if ev_seq <= last_nw_seq:
+                continue
+            if ev.get('kind') == 'new_world' and ev.get('position_xyzo') is not None and ev.get('map') is not None:
+                self.handle_new_world(int(ev['map']), ev['position_xyzo'], settle=True)
+                last_nw_seq = ev_seq
+        self._last_new_world_seq = last_nw_seq
+        # P1-2 & P1-3 & P1-4: Sync race/gender DBC geometry, loss-of-control flags, and mirror timers.
+        me_cur = decoded.get('self')
+        if isinstance(me_cur, dict):
+            self.control_state = dict(me_cur.get('control_state') or {})
+            prof_key = (
+                me_cur.get('race_id'),
+                me_cur.get('gender'),
+                me_cur.get('display_id'),
+                me_cur.get('native_display_id'),
+                round(float(me_cur.get('scale_x', 1.0) or 1.0), 4),
+            )
+            if prof_key != getattr(self, '_bound_profile_key', None):
+                from agent_wow_surface import bind_character_profile_from_state
+                bound = bind_character_profile_from_state(self, decoded)
+                if bound is not None:
+                    self._bound_profile_key = prof_key
+        else:
+            self.control_state = {}
+        self.mirror_timers = dict(decoded.get('mirror_timers') or {})
+        from agent_wow_worldstate import mirror_timer_safety_status
+        self.mirror_timer_safety = mirror_timer_safety_status(
+            decoded,
+            self.stream_now() if getattr(self, 'packets', None) else None,
+        )
         # On SMSG_FORCE_MOVE_UNROOT (0x0EA), if still floating mid-air, immediately free-fall straight down.
         last_ur_seq = int(getattr(self, '_last_unroot_event_seq', 0))
         unrooted_now = False
@@ -444,8 +492,75 @@ class PureNetworkBackend:
         if self.surface_solver is None:
             from agent_wow_surface import create_default_motion_solver
             map_id = int(((self.state or {}).get('login') or {}).get('map', 1))
-            self.surface_solver = create_default_motion_solver(map_id, mmaps_dir=MMAPS)
+            self.surface_solver = self._build_surface_solver(map_id, self.state)
+            self.current_map_id = int(map_id)
+            from agent_wow_surface import bind_character_profile_from_state
+            bind_character_profile_from_state(self, self.state)
         return self
+
+    def _build_surface_solver(self, map_id, state=None):
+        from agent_wow_surface import (
+            create_default_motion_solver,
+            extract_character_profile_from_state,
+        )
+        prof_kwargs = extract_character_profile_from_state(state if state is not None else getattr(self, 'state', None)) or {}
+        return create_default_motion_solver(int(map_id), mmaps_dir=MMAPS, **prof_kwargs)
+
+    def ensure_surface_solver_for_map(self, map_id):
+        """Ensure self.surface_solver matches map_id; close & rebuild cleanly on map switch."""
+        target_map = int(map_id)
+        self.current_map_id = target_map
+        from agent_wow_surface import bind_character_profile_from_state, get_surface_solver
+        cur_solver = get_surface_solver(self)
+        if cur_solver is not None and hasattr(cur_solver, 'surface'):
+            if int(getattr(cur_solver.surface, 'map_id', target_map)) == target_map:
+                return cur_solver
+            try:
+                if callable(getattr(cur_solver.surface, 'close', None)):
+                    cur_solver.surface.close()
+            except Exception:
+                pass
+        self.surface_solver = self._build_surface_solver(target_map, getattr(self, 'state', None))
+        bind_character_profile_from_state(self, getattr(self, 'state', None))
+        return self.surface_solver
+
+    def handle_new_world(self, map_id, position_xyzo, *, settle=True):
+        """Synchronize cross-map teleport (SMSG_NEW_WORLD 0x03E): clear old map state & switch solver."""
+        new_map = int(map_id)
+        prev_map = getattr(self, 'current_map_id', None)
+        pos3 = [float(v) for v in position_xyzo[:3]]
+        self.current_map_id = new_map
+        self.observed_position = list(pos3)
+        self.submitted_position = list(pos3)
+        self.current_position = list(pos3)
+        self.fall_state = None
+        self.last_solved_endpoint = None
+        self.last_solved_had_fall = False
+        self.last_solved_points = []
+        self.outbound_route = []
+        self.outbound_origin = None
+        self._escape_route = None
+        self._escape_route_target = None
+        self.transfer_pending = False
+        self.mirror_timers = {}
+        self.mirror_timer_safety = None
+        from agent_wow_surface import get_surface_solver
+        cur_solver = get_surface_solver(self)
+        if cur_solver is not None and hasattr(cur_solver, 'surface'):
+            if int(getattr(cur_solver.surface, 'map_id', new_map)) != new_map:
+                self.ensure_surface_solver_for_map(new_map)
+            elif callable(getattr(cur_solver.surface, 'clear_los_cache', None)):
+                cur_solver.surface.clear_los_cache()
+        elif prev_map is not None and prev_map != new_map:
+            self.surface_solver = self._build_surface_solver(new_map, getattr(self, 'state', None))
+        if settle:
+            try:
+                settle_s = float(os.environ.get('AGENT_WOW_POST_TELEPORT_SETTLE_SEC', '2.0'))
+            except ValueError:
+                settle_s = 2.0
+            if settle_s > 0.0:
+                self._map_change_settle_until = time.monotonic() + min(settle_s, 5.0)
+        return {'map': new_map, 'position': list(pos3), 'map_changed': prev_map != new_map}
 
     def close(self, force=False):
         """Close the session. Refuses to tear down a living in-combat character.
@@ -647,9 +762,29 @@ class PureNetworkBackend:
             chunk_solved_path,
             get_surface_solver,
             gravity_enabled_by_env,
+            movement_control_block_reason,
             resolve_move_speed,
+            swim_safety_guard,
         )
+        settle_until = float(getattr(self, '_map_change_settle_until', 0.0) or 0.0)
+        if settle_until > 0.0:
+            rem_settle = settle_until - time.monotonic()
+            if rem_settle > 0.0:
+                time.sleep(min(rem_settle, 5.0))
+            self._map_change_settle_until = 0.0
+        ctrl_block = movement_control_block_reason(self)
+        if ctrl_block is not None:
+            return [], f'control_blocked: {ctrl_block}'
+        cur_map = getattr(self, 'current_map_id', None)
         solver = get_surface_solver(self)
+        if (
+            isinstance(cur_map, int)
+            and solver is not None
+            and hasattr(solver, 'surface')
+            and int(getattr(solver.surface, 'map_id', cur_map)) != cur_map
+        ):
+            self.ensure_surface_solver_for_map(cur_map)
+            solver = get_surface_solver(self)
         raw_origin = (
             getattr(self, 'submitted_position', None)
             or getattr(self, 'current_position', None)
@@ -681,6 +816,10 @@ class PureNetworkBackend:
             [float(points[-1]['x']), float(points[-1]['y']), float(points[-1]['z'])]
             if points else None
         )
+        if swim_flags and any(swim_flags):
+            guard = swim_safety_guard(self, points, swim_flags, origin=origin)
+            if not guard['allow']:
+                return [], f"mirror_timer_safety_abort: {','.join(guard['reasons'])}"
         chunks = chunk_solved_path(
             points,
             origin=origin,
@@ -717,6 +856,9 @@ class PureNetworkBackend:
             # its incoming stream before sending the next chunk, rather than
             # walking an entire long route with a bounded queue unread.
             state = self.drain()
+            post_ctrl = movement_control_block_reason(self)
+            if post_ctrl is not None:
+                return replies, f'control_blocked: {post_ctrl}'
             if contact_stop and (state['self'].get('in_combat') is True
                                  or state['self'].get('ghost')
                                  or state['self'].get('health', 0) < state['self'].get('max_health', 0)*.7):

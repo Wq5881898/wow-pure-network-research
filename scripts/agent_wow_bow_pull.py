@@ -11,7 +11,8 @@ SHOOT = 3018
 
 def bow_declined_before_shot(branch):
     return branch in {'neighbor_risk_rejected', 'bow_pull_safety_or_range',
-                      'bow_target_assist_risk', 'bow_face_rejected', 'bow_pull_state_changed'}
+                      'bow_target_assist_risk', 'bow_face_rejected',
+                      'bow_pull_state_changed', 'bow_no_line_of_sight'}
 
 
 def melee_entry_blockers(here, target, blockers_at, *, standoff=4.0):
@@ -24,14 +25,18 @@ def melee_entry_blockers(here, target, blockers_at, *, standoff=4.0):
     return list(blockers_at(landing))
 
 
-def choose_pull_route(here, target, blockers_at, hostile_entries):
-    """Stay out of a pack: bow only if melee is risky and the shot is clear."""
+def choose_pull_route(here, target, blockers_at, hostile_entries, *, los_check=None):
+    """Stay out of a pack: bow only if melee is risky and the shot is clear (and LoS is open)."""
     close_risks = melee_entry_blockers(here, target, blockers_at)
     triggers = [r['neighbor'] for r in close_risks if r['entry'] in hostile_entries]
     if not triggers:
         return 'melee', [], []
     firing_risks = list(blockers_at(here))
-    return ('skip' if firing_risks else 'bow'), triggers, firing_risks
+    if firing_risks:
+        return 'skip', triggers, firing_risks
+    if los_check is not None and los_check(here, target) is False:
+        return 'skip', triggers, [{'reason': 'no_line_of_sight'}]
+    return 'bow', triggers, []
 
 
 def bow_assist_blockers(target, units, now_ms, rows, hostile_entries, radius):

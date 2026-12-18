@@ -213,3 +213,97 @@ func TestSelfMonsterMoveChargeSplineSyncAndLock(t *testing.T) {
 		t.Fatalf("catmullrom parse got ok=%v dur=%d dest=%v", ok2, dur2, dest2)
 	}
 }
+
+func TestClientControlUpdateBlocksAndRestoresMovement(t *testing.T) {
+	b := &bridge{guid: "9", position: [4]float32{10, 20, 30, 0}, positioned: true}
+	// SMSG_CLIENT_CONTROL_UPDATE (0x159): PackedGUID(9) + uint8(0) disables client movement.
+	pDisable := append(appendPackedGUID(nil, 9), 0)
+	b.mu.Lock()
+	b.handleForcedMovementPacket(0x159, pDisable, 9)
+	b.mu.Unlock()
+	if !b.isClientControlDisabled() || !b.isMovementBlocked() {
+		t.Fatalf("expected clientControlDisabled=true and isMovementBlocked()=true")
+	}
+	// Another unit's control update must not affect self.
+	pOther := append(appendPackedGUID(nil, 42), 1)
+	b.mu.Lock()
+	b.handleForcedMovementPacket(0x159, pOther, 9)
+	b.mu.Unlock()
+	if !b.isClientControlDisabled() {
+		t.Fatalf("other unit 0x159 must not restore self control")
+	}
+	// Restore self control: uint8(1).
+	pEnable := append(appendPackedGUID(nil, 9), 1)
+	b.mu.Lock()
+	b.handleForcedMovementPacket(0x159, pEnable, 9)
+	b.mu.Unlock()
+	if b.isClientControlDisabled() || b.isMovementBlocked() {
+		t.Fatalf("expected clientControlDisabled=false after allowMove=1")
+	}
+}
+
+func TestTransferPendingNewWorldAndWorldportAck(t *testing.T) {
+	fs := &fakeSessionClient{clockMs: 5555, sentCh: make(chan *mod.SendPacketRequest, 4)}
+	b := &bridge{
+		guid:         "9",
+		session:      fs,
+		position:     [4]float32{100, 200, 30, 0},
+		positioned:   true,
+		currentMapID: 1,
+		pathFalling:  true,
+		pathSwimming: true,
+		sequence:     20,
+	}
+
+	// 1. SMSG_TRANSFER_PENDING (0x03F) sets transferPending and blocks movement.
+	pPending := binary.LittleEndian.AppendUint32(nil, 0) // Eastern Kingdoms (map 0)
+	b.mu.Lock()
+	b.handleForcedMovementPacket(0x03f, pPending, 9)
+	b.mu.Unlock()
+	if !b.isTransferPending() || !b.isMovementBlocked() {
+		t.Fatalf("expected transferPending=true on 0x03F")
+	}
+
+	// 2. SMSG_TRANSFER_ABORTED (0x040) clears transferPending.
+	pAbort := append(binary.LittleEndian.AppendUint32(nil, 0), 1)
+	b.mu.Lock()
+	b.handleForcedMovementPacket(0x040, pAbort, 9)
+	b.mu.Unlock()
+	if b.isTransferPending() {
+		t.Fatalf("expected transferPending=false after 0x040")
+	}
+
+	// 3. Re-enter transfer pending (with stale root & charge lock) then receive SMSG_NEW_WORLD (0x03E) -> must clear all & emit MSG_MOVE_WORLDPORT_ACK (0x0DC).
+	b.mu.Lock()
+	b.rooted = true
+	b.chargingUntil = time.Now().Add(2 * time.Second)
+	b.handleForcedMovementPacket(0x03f, pPending, 9)
+	pNewWorld := binary.LittleEndian.AppendUint32(nil, 0) // map 0
+	for _, v := range []float32{-8949.95, -132.493, 83.5312, 0.0} {
+		pNewWorld = binary.LittleEndian.AppendUint32(pNewWorld, math.Float32bits(v))
+	}
+	b.handleForcedMovementPacket(0x03e, pNewWorld, 9)
+	b.mu.Unlock()
+
+	if b.isTransferPending() || b.isRooted() || b.isCharging() || b.isMovementBlocked() {
+		t.Fatalf("expected transferPending/rooted/charging cleared after 0x03E")
+	}
+	if b.currentMapID != 0 {
+		t.Fatalf("currentMapID=%d want 0", b.currentMapID)
+	}
+	if b.pathFalling || b.pathSwimming {
+		t.Fatalf("expected pathFalling/pathSwimming reset after 0x03E")
+	}
+	tp, ok := b.teleportedSince(20)
+	if !ok || math.Abs(float64(tp[0]+8949.95)) > 1e-2 || math.Abs(float64(tp[2]-83.5312)) > 1e-2 {
+		t.Fatalf("unexpected new world pos=%v ok=%v", tp, ok)
+	}
+	req := <-fs.sentCh
+	if req.Opcode != 0x0dc {
+		t.Fatalf("worldport ack op=0x%x want 0x0dc", req.Opcode)
+	}
+	if len(req.Payload) != 0 {
+		t.Fatalf("worldport ack payload len=%d want 0", len(req.Payload))
+	}
+}
+

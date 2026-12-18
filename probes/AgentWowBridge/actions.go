@@ -144,9 +144,9 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  if b.pathFalling{
   tpPos,tpBetween:=b.teleportedSince(b.fallLastSeq)
   timedOut:=!b.fallLastStep.IsZero() && time.Since(b.fallLastStep)>fallContinueTimeout
-  if b.isRooted() || b.isCharging() || tpBetween || timedOut{
+  if b.isMovementBlocked() || tpBetween || timedOut{
    if tpBetween{p=tpPos}
-   if !b.pathSwimming{
+   if !b.pathSwimming && !b.isTransferPending() && !b.isClientControlDisabled(){
     ft:=uint32(0)
     if !b.fallStart.IsZero(){ft=uint32(time.Since(b.fallStart)/time.Millisecond)}
     stopCtx,cancel:=context.WithTimeout(context.Background(),3*time.Second)
@@ -158,7 +158,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    b.mu.Lock();b.moveFlags=f;b.position=p;b.mu.Unlock()
   }
  }
- if b.isRooted() || b.isCharging(){
+ if b.isMovementBlocked(){
   return &api.StepResponse{SubmittedPosition:p[:],ElapsedMs:0},nil
  }
  allowVertical:=r.JumpStart || len(r.FallSegments)!=0 || b.pathFalling
@@ -174,6 +174,11 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    b.fallLastStep=time.Now()
    b.fallLastSeq=b.sequence
    b.mu.Unlock()
+   return
+  }
+  if b.isTransferPending() || b.isClientControlDisabled(){
+   b.resetFallState()
+   b.mu.Lock();b.moveFlags=0;b.mu.Unlock()
    return
   }
   stop,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
@@ -196,7 +201,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  lastMoveSend:=time.Time{}
  const groundHeartbeatInterval=250*time.Millisecond
  for i,target:=range r.Points{
-  if b.isRooted() || b.isCharging(){interrupted=true;break}
+  if b.isMovementBlocked(){interrupted=true;break}
   if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
    p=tpPos
    interrupted=true
@@ -229,7 +234,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
      timer:=time.NewTimer(wait)
      select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
     }
-    if b.isRooted() || b.isCharging(){interrupted=true;break}
+    if b.isMovementBlocked(){interrupted=true;break}
     if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
      p=tpPos
      interrupted=true
@@ -281,7 +286,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     timer:=time.NewTimer(wait)
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
-   if b.isRooted() || b.isCharging(){interrupted=true;break}
+   if b.isMovementBlocked(){interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     interrupted=true
@@ -324,7 +329,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     timer:=time.NewTimer(wait)
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
-   if b.isRooted() || b.isCharging(){interrupted=true;break}
+   if b.isMovementBlocked(){interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     interrupted=true
@@ -364,7 +369,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    prevYaw=p[3]
    continue
   }
-  if b.isRooted() || b.isCharging(){interrupted=true;break}
+  if b.isMovementBlocked(){interrupted=true;break}
   if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
    p=tpPos
    interrupted=true
@@ -390,7 +395,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   lastStep:=time.Now()
   aborted:=false
   for traveled<distance{
-   if b.isRooted() || b.isCharging(){aborted=true;interrupted=true;break}
+   if b.isMovementBlocked(){aborted=true;interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     aborted=true
@@ -408,7 +413,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
    // Re-check root/charging/teleport right after waking from 25ms tick before advancing p!
-   if b.isRooted() || b.isCharging(){aborted=true;interrupted=true;break}
+   if b.isMovementBlocked(){aborted=true;interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     aborted=true

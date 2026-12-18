@@ -51,6 +51,9 @@ type bridge struct {
   swimBackSpeed float32
   flightSpeed float32
   rooted bool
+  clientControlDisabled bool // SMSG_CLIENT_CONTROL_UPDATE (0x159) allowMove==0 (Fear/Confuse/Charm/BG lock).
+  transferPending bool // SMSG_TRANSFER_PENDING (0x03F) active until SMSG_NEW_WORLD (0x03E) or SMSG_TRANSFER_ABORTED (0x040).
+  currentMapID uint32
   chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
   pathSwimming bool // Protected by action; persists across bounded path calls.
@@ -122,7 +125,7 @@ func(b *bridge) OnPacket(_ context.Context,p *mod.WorldPacket)(*emptypb.Empty,er
    if valid&&attacker==self{select{case b.hit<-target:default:}}
  }
  b.handleForcedMovementPacket(p.Opcode, p.Payload, self)
- if p.Opcode==0x236 && len(p.Payload)==20{for i:=0;i<4;i++{b.position[i]=math.Float32frombits(binary.LittleEndian.Uint32(p.Payload[4+i*4:]))};b.positioned=true;b.serverPosition=b.position;b.serverPositionSeq=b.sequence;b.serverPositionValid=true}
+ if p.Opcode==0x236 && len(p.Payload)==20{b.currentMapID=binary.LittleEndian.Uint32(p.Payload[0:4]);for i:=0;i<4;i++{b.position[i]=math.Float32frombits(binary.LittleEndian.Uint32(p.Payload[4+i*4:]))};b.positioned=true;b.serverPosition=b.position;b.serverPositionSeq=b.sequence;b.serverPositionValid=true}
  b.sequence++
  for len(b.packets)>0 && (len(b.packets)>=1024 || b.bytes+len(p.Payload)>4<<20){
   b.bytes-=len(b.packets[0].Payload);b.packets[0]=nil;b.packets=b.packets[1:];b.dropped++

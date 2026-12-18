@@ -12,6 +12,39 @@ from pathlib import Path
 
 MAX_BYTES = 8 << 20
 
+# Verified against local AzerothCore UnitDefines.h:254-289 and Unit.h:784
+UNIT_FLAG_SERVER_CONTROLLED = 0x00000001
+UNIT_FLAG_DISABLE_MOVE = 0x00000004
+UNIT_FLAG_SILENCED = 0x00002000
+UNIT_FLAG_PACIFIED = 0x00020000
+UNIT_FLAG_STUNNED = 0x00040000
+UNIT_FLAG_IN_COMBAT = 0x00080000
+UNIT_FLAG_TAXI_FLIGHT = 0x00100000
+UNIT_FLAG_DISARMED = 0x00200000
+UNIT_FLAG_CONFUSED = 0x00400000
+UNIT_FLAG_FLEEING = 0x00800000
+UNIT_FLAG_POSSESSED = 0x01000000
+UNIT_FLAG_CROWD_CONTROLLED_MASK = UNIT_FLAG_STUNNED | UNIT_FLAG_CONFUSED | UNIT_FLAG_FLEEING
+MOVEMENTFLAG_ROOT = 0x00000800
+
+# Verified against local AzerothCore Player.h:557-562 (enum MirrorTimerType)
+MIRROR_TIMER_NAMES = {
+    0: "fatigue",
+    1: "breath",
+    2: "fire",
+}
+
+# Verified against local AzerothCore Player.h:825-834 (enum EnviromentalDamage)
+ENVIRONMENTAL_DAMAGE_NAMES = {
+    0: "exhausted",
+    1: "drowning",
+    2: "fall",
+    3: "lava",
+    4: "slime",
+    5: "fire",
+    6: "fall_to_void",
+}
+
 
 class DecodeError(ValueError):
     pass
@@ -34,6 +67,7 @@ class Reader:
     def u8(self): return self.unpack("B")[0]
     def u16(self): return self.unpack("H")[0]
     def u32(self): return self.unpack("I")[0]
+    def i32(self): return self.unpack("i")[0]
 
     def floats(self, n):
         values = self.unpack("f" * n)
@@ -313,6 +347,251 @@ def _decode_force_speed_change(data, *, has_extra_byte=False):
     return None, None
 
 
+def mirror_timer_packet(op, data):
+    """Decode SMSG_START/PAUSE/STOP_MIRROR_TIMER (MiscPackets.cpp:101-126)."""
+    r = Reader(data)
+    if op == 0x1D9:
+        timer_id = r.u32()
+        value = r.u32()
+        max_value = r.u32()
+        scale = r.i32()
+        paused = bool(r.u8())
+        spell_id = r.u32()
+        r.end()
+        return {
+            "timer": timer_id,
+            "name": MIRROR_TIMER_NAMES.get(timer_id, f"timer_{timer_id}"),
+            "value_ms": value,
+            "max_value_ms": max_value,
+            "scale": scale,
+            "paused": paused,
+            "spell_id": spell_id,
+        }
+    if op == 0x1DA:
+        timer_id = r.u32()
+        paused = bool(r.u8())
+        r.end()
+        return {
+            "timer": timer_id,
+            "name": MIRROR_TIMER_NAMES.get(timer_id, f"timer_{timer_id}"),
+            "paused": paused,
+        }
+    if op == 0x1DB:
+        timer_id = r.u32()
+        r.end()
+        return {
+            "timer": timer_id,
+            "name": MIRROR_TIMER_NAMES.get(timer_id, f"timer_{timer_id}"),
+        }
+    raise DecodeError(f"unknown mirror timer opcode {op:#x}")
+
+
+def environmental_damage_packet(data):
+    """Decode SMSG_ENVIRONMENTAL_DAMAGE_LOG 0x1FC (CombatLogPackets.cpp:20-29)."""
+    r = Reader(data)
+    victim = str(r.unpack("Q")[0])
+    dmg_type = r.u8()
+    amount, resisted, absorbed = r.unpack("3I")
+    r.end()
+    return {
+        "victim_guid": victim,
+        "damage_type": dmg_type,
+        "damage_name": ENVIRONMENTAL_DAMAGE_NAMES.get(dmg_type, f"env_{dmg_type}"),
+        "amount": amount,
+        "resisted": resisted,
+        "absorbed": absorbed,
+    }
+
+
+def client_control_update_packet(data):
+    """Decode SMSG_CLIENT_CONTROL_UPDATE 0x159 (Player.cpp:12943-12946)."""
+    r = Reader(data)
+    guid = r.guid()
+    allow_move = bool(r.u8())
+    r.end()
+    return {"guid": guid, "allow_move": allow_move}
+
+
+def transfer_pending_packet(data):
+    """Decode SMSG_TRANSFER_PENDING 0x03F (Player.cpp:1561-1565)."""
+    r = Reader(data)
+    map_id = r.u32()
+    out = {"map": map_id}
+    if r.pos + 8 == len(data):
+        out["transport_entry"] = r.u32()
+        out["orig_map"] = r.u32()
+    r.end()
+    return out
+
+
+def new_world_packet(data):
+    """Decode SMSG_NEW_WORLD 0x03E (Player.cpp:1581-1589)."""
+    r = Reader(data)
+    map_id = r.u32()
+    xyzo = r.floats(4)
+    r.end()
+    return {"map": map_id, "position_xyzo": xyzo}
+
+
+def transfer_aborted_packet(data):
+    """Decode SMSG_TRANSFER_ABORTED 0x040 (Player.cpp:11734-11751)."""
+    r = Reader(data)
+    map_id = r.u32()
+    reason = r.u8()
+    out = {"map": map_id, "reason": reason}
+    if r.pos < len(data):
+        out["arg"] = r.u8()
+    r.end()
+    return out
+
+
+def estimate_mirror_timer(entry, now_monotonic_ms=None):
+    """Estimate current value and remaining seconds for an active mirror timer."""
+    if not isinstance(entry, dict):
+        return None
+    val = int(entry.get("value_ms", 0))
+    max_val = max(1, int(entry.get("max_value_ms", 1)))
+    scale = int(entry.get("scale", 0))
+    paused = bool(entry.get("paused", False))
+    updated_ms = int(entry.get("updated_monotonic_ms", 0) or 0)
+    if now_monotonic_ms is None or paused:
+        elapsed_ms = 0
+    else:
+        elapsed_ms = max(0, int(round(float(now_monotonic_ms))) - updated_ms)
+    current_ms = max(0, min(max_val, val + scale * elapsed_ms))
+    draining = (scale < 0) and not paused
+    if draining:
+        remaining_seconds = round(current_ms / (1000.0 * abs(scale)), 3)
+    elif paused:
+        remaining_seconds = round(current_ms / 1000.0, 3)
+    else:
+        remaining_seconds = None
+    return {
+        "timer": int(entry.get("timer", 0)),
+        "name": str(entry.get("name", "")),
+        "value_ms": val,
+        "current_ms": int(current_ms),
+        "max_value_ms": int(max_val),
+        "ratio": round(current_ms / float(max_val), 4),
+        "scale": scale,
+        "paused": paused,
+        "draining": draining,
+        "remaining_seconds": remaining_seconds,
+        "spell_id": int(entry.get("spell_id", 0)),
+        "updated_sequence": int(entry.get("updated_sequence", 0)),
+        "updated_monotonic_ms": updated_ms,
+    }
+
+
+def mirror_timer_safety_status(
+    state,
+    now_monotonic_ms=None,
+    *,
+    breath_warn_sec=15.0,
+    fatigue_warn_sec=15.0,
+    fire_warn_sec=5.0,
+    hazard_damage_window_ms=6000,
+):
+    """Evaluate underwater breath, fatigue, and lava/slime hazard status from worldstate."""
+    raw_timers = (state or {}).get("mirror_timers") or {}
+    if now_monotonic_ms is None:
+        now_monotonic_ms = 0
+        for t in raw_timers.values():
+            if isinstance(t, dict):
+                now_monotonic_ms = max(now_monotonic_ms, int(t.get("updated_monotonic_ms") or 0))
+        for dmg in ((state or {}).get("environmental_damage") or []):
+            if isinstance(dmg, dict):
+                now_monotonic_ms = max(now_monotonic_ms, int(dmg.get("monotonic_ms") or 0))
+
+    timers = {}
+    reasons = []
+    must_surface = False
+    must_retreat_shore = False
+    in_hazard_liquid = False
+
+    for name, entry in raw_timers.items():
+        est = estimate_mirror_timer(entry, now_monotonic_ms)
+        if est is None:
+            continue
+        timers[name] = est
+        rem = est["remaining_seconds"]
+        if name == "breath" and est["draining"] and rem is not None and rem <= float(breath_warn_sec):
+            must_surface = True
+            reasons.append(f"low_breath:{rem:.1f}s")
+        elif name == "fatigue" and est["draining"] and rem is not None and rem <= float(fatigue_warn_sec):
+            must_retreat_shore = True
+            reasons.append(f"low_fatigue:{rem:.1f}s")
+        elif name == "fire" and est["draining"] and (rem is None or rem <= float(fire_warn_sec)):
+            in_hazard_liquid = True
+            reasons.append(f"hazard_fire:{0.0 if rem is None else rem:.1f}s")
+
+    self_guid = str(((state or {}).get("self") or {}).get("guid") or "")
+    for dmg in reversed((state or {}).get("environmental_damage") or []):
+        if not isinstance(dmg, dict):
+            continue
+        if self_guid and str(dmg.get("victim_guid") or "") != self_guid:
+            continue
+        dmg_ms = int(dmg.get("monotonic_ms") or 0)
+        if now_monotonic_ms and (now_monotonic_ms - dmg_ms) > int(hazard_damage_window_ms):
+            continue
+        dname = dmg.get("damage_name")
+        if dname in ("lava", "slime", "fire"):
+            in_hazard_liquid = True
+            reasons.append(f"env_damage:{dname}")
+            break
+        if dname == "drowning":
+            must_surface = True
+            reasons.append("env_damage:drowning")
+            break
+        if dname == "exhausted":
+            must_retreat_shore = True
+            reasons.append("env_damage:exhausted")
+            break
+
+    return {
+        "safe": not (must_surface or must_retreat_shore or in_hazard_liquid),
+        "must_surface": must_surface,
+        "must_retreat_shore": must_retreat_shore,
+        "in_hazard_liquid": in_hazard_liquid,
+        "need_surface_or_shore": bool(must_surface or must_retreat_shore or in_hazard_liquid),
+        "reasons": reasons,
+        "timers": timers,
+    }
+
+
+def _try_update_active_cast(objects, op, data, seq, monotonic_ms, self_guid=None):
+    """Best-effort cast state tracking from 0x130/0x131/0x132/0x133/0x2A6 without failing strict replay."""
+    try:
+        from agent_wow_spell_cast_evidence import decode_spell
+        dec = decode_spell(op, data)
+    except Exception:
+        return
+    if not dec:
+        return
+    if op == 0x131:
+        caster = str(dec.get("caster") or "")
+        cast_ms = int(dec.get("cast_time_ms") or 0)
+        if caster in objects and cast_ms > 0:
+            objects[caster]["active_cast"] = {
+                "spell": int(dec.get("spell") or 0),
+                "cast_count": int(dec.get("cast_count") or 0),
+                "cast_time_ms": cast_ms,
+                "started_sequence": seq,
+                "started_monotonic_ms": int(monotonic_ms or 0),
+            }
+    elif op in (0x132, 0x133, 0x2A6):
+        caster = str(dec.get("caster") or "")
+        if caster in objects:
+            objects[caster]["active_cast"] = None
+    elif op == 0x130:
+        spell_id = int(dec.get("spell") or 0)
+        targets = [objects[str(self_guid)]] if (self_guid and str(self_guid) in objects) else list(objects.values())
+        for obj in targets:
+            ac = obj.get("active_cast")
+            if isinstance(ac, dict) and (not spell_id or ac.get("spell") == spell_id):
+                obj["active_cast"] = None
+
+
 def summarize(obj):
     out = {k: v for k, v in obj.items() if k != "fields"}
     f = obj["fields"]
@@ -343,7 +622,19 @@ def summarize(obj):
         out["health_transmitted"] = "24" in f
         out["powers"] = [f.get(str(0x19+i), 0) for i in range(7)]
         out["max_powers"] = [f.get(str(0x21+i), 0) for i in range(7)]
+        out["race_id"] = out["bytes0"] & 0xFF
         out["class_id"] = (out["bytes0"] >> 8) & 0xFF
+        out["gender"] = (out["bytes0"] >> 16) & 0xFF
+        out["display_id"] = f.get("67", 0)
+        out["native_display_id"] = f.get("68", 0)
+        if "4" in f:
+            try:
+                _sc = struct.unpack("<f", struct.pack("<I", int(f["4"]) & 0xFFFFFFFF))[0]
+                out["scale_x"] = float(_sc) if (math.isfinite(_sc) and 0.1 <= _sc <= 10.0) else 1.0
+            except (ValueError, struct.error):
+                out["scale_x"] = 1.0
+        else:
+            out["scale_x"] = 1.0
         out["power_type"] = (out["bytes0"] >> 24) & 0xFF
         out["mana"] = out["powers"][0]
         out["max_mana"] = out["max_powers"][0]
@@ -354,6 +645,48 @@ def summarize(obj):
         out["unit_flags"] = f.get("59", 0)
         out["unit_flags_transmitted"] = "59" in f
         out["in_combat"] = bool(f["59"] & 0x80000) if "59" in f else None
+        uf = out["unit_flags"]
+        mv_flags = int((obj.get("movement") or {}).get("movement_flags") or 0)
+        out["stunned"] = bool(uf & UNIT_FLAG_STUNNED)
+        out["confused"] = bool(uf & UNIT_FLAG_CONFUSED)
+        out["fleeing"] = bool(uf & UNIT_FLAG_FLEEING)
+        out["pacified"] = bool(uf & UNIT_FLAG_PACIFIED)
+        out["silenced"] = bool(uf & UNIT_FLAG_SILENCED)
+        out["disarmed"] = bool(uf & UNIT_FLAG_DISARMED)
+        out["server_controlled"] = bool(uf & UNIT_FLAG_SERVER_CONTROLLED)
+        out["disable_move"] = bool(uf & UNIT_FLAG_DISABLE_MOVE)
+        out["taxi_flight"] = bool(uf & UNIT_FLAG_TAXI_FLIGHT)
+        out["possessed"] = bool(uf & UNIT_FLAG_POSSESSED)
+        out["rooted"] = bool(obj.get("force_rooted")) or bool(mv_flags & MOVEMENTFLAG_ROOT)
+        out["client_control_disabled"] = bool(obj.get("client_control_disabled"))
+        out["crowd_controlled"] = bool(uf & UNIT_FLAG_CROWD_CONTROLLED_MASK)
+        out["active_cast"] = obj.get("active_cast")
+        out["casting"] = bool(out["active_cast"])
+        out["movement_blocked"] = bool(
+            out["crowd_controlled"]
+            or out["rooted"]
+            or out["client_control_disabled"]
+            or out["server_controlled"]
+            or out["disable_move"]
+            or out["taxi_flight"]
+        )
+        out["control_state"] = {
+            "stunned": out["stunned"],
+            "confused": out["confused"],
+            "fleeing": out["fleeing"],
+            "pacified": out["pacified"],
+            "silenced": out["silenced"],
+            "disarmed": out["disarmed"],
+            "rooted": out["rooted"],
+            "client_control_disabled": out["client_control_disabled"],
+            "server_controlled": out["server_controlled"],
+            "disable_move": out["disable_move"],
+            "taxi_flight": out["taxi_flight"],
+            "possessed": out["possessed"],
+            "crowd_controlled": out["crowd_controlled"],
+            "casting": out["casting"],
+            "movement_blocked": out["movement_blocked"],
+        }
         out["dynamic_flags"] = f.get("79", 0)
         out["dynamic_flags_transmitted"] = "79" in f
         out["lootable"] = bool(f.get("79", 0) & 0x1)
@@ -375,11 +708,15 @@ def replay(trace, _resume=None):
         login = None
         templates = {}
         motions = []
+        extra = {"mirror_timers": {}, "transfer_pending": False, "environmental_damage": []}
     else:
-        objects,events,errors,last_seq,login,templates,motions=_resume
+        objects,events,errors,last_seq,login,templates,motions=_resume[:7]
+        extra = _resume[7] if len(_resume) >= 8 else {"mirror_timers": {}, "transfer_pending": False, "environmental_damage": []}
     for packet in trace["packets"]:
         seq, op = packet["sequence"], packet["opcode"]
         before = copy.deepcopy(objects)
+        before_extra = copy.deepcopy(extra)
+        before_login = copy.deepcopy(login)
         event_count = len(events)
         try:
             if seq != last_seq+1: raise DecodeError("capture sequence gap")
@@ -417,6 +754,8 @@ def replay(trace, _resume=None):
             elif op in (0x130, 0x131, 0x132, 0x133, 0x2a6, 0x24b, 0x260, 0x495, 0x496):
                 events.append({'sequence':seq, 'kind':'spell_control_raw', 'opcode':op,
                                'payload_base64':base64.b64encode(data).decode()})
+                if op in (0x130, 0x131, 0x132, 0x133, 0x2a6):
+                    _try_update_active_cast(objects, op, data, seq, packet.get('monotonic_ms', 0), self_guid=trace.get('self_guid'))
                 decoded=[]
             elif op in (0x12a, 0x12b, 0x1b1, 0x1b3, 0x1b4, 0x4c0):
                 events.append({'sequence': seq, 'kind': 'training_raw', 'opcode': op,
@@ -490,6 +829,8 @@ def replay(trace, _resume=None):
                 ev = {'sequence':seq,'kind':'force_root' if op == 0x0e8 else 'force_unroot','opcode':op,'payload_base64':base64.b64encode(data).decode()}
                 try:
                     ev['guid'] = Reader(data).guid()
+                    if ev['guid'] in objects:
+                        objects[ev['guid']]['force_rooted'] = (op == 0x0e8)
                 except (DecodeError, ValueError, struct.error):
                     pass
                 events.append(ev);decoded=[]
@@ -508,6 +849,66 @@ def replay(trace, _resume=None):
                 events.append(ev);decoded=[]
             elif op == 0x390:
                 events.append({'sequence':seq,'kind':'time_sync_req','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op == 0x159:
+                ctrl = client_control_update_packet(data)
+                if ctrl["guid"] in objects:
+                    objects[ctrl["guid"]]["client_control_disabled"] = not ctrl["allow_move"]
+                events.append({'sequence':seq,'kind':'client_control_update','opcode':op,**ctrl});decoded=[]
+            elif op == 0x1d9:
+                mt = mirror_timer_packet(op, data)
+                mt.update(active=True, updated_sequence=seq, updated_monotonic_ms=int(packet.get('monotonic_ms') or 0))
+                extra["mirror_timers"][mt["name"]] = mt
+                events.append({'sequence':seq,'kind':'mirror_timer_start','opcode':op,'mirror_timer':dict(mt)});decoded=[]
+            elif op == 0x1da:
+                mt = mirror_timer_packet(op, data)
+                now_ms = int(packet.get('monotonic_ms') or 0)
+                cur = extra["mirror_timers"].get(mt["name"])
+                if isinstance(cur, dict):
+                    est = estimate_mirror_timer(cur, now_ms)
+                    if est is not None:
+                        cur["value_ms"] = est["current_ms"]
+                    cur["paused"] = bool(mt["paused"])
+                    cur["updated_sequence"] = seq
+                    cur["updated_monotonic_ms"] = now_ms
+                events.append({'sequence':seq,'kind':'mirror_timer_pause','opcode':op,'mirror_timer':dict(mt)});decoded=[]
+            elif op == 0x1db:
+                mt = mirror_timer_packet(op, data)
+                extra["mirror_timers"].pop(mt["name"], None)
+                events.append({'sequence':seq,'kind':'mirror_timer_stop','opcode':op,'mirror_timer':dict(mt)});decoded=[]
+            elif op == 0x1fc:
+                dmg = environmental_damage_packet(data)
+                dmg.update(sequence=seq, monotonic_ms=int(packet.get('monotonic_ms') or 0))
+                extra["environmental_damage"].append(dmg)
+                if len(extra["environmental_damage"]) > 64:
+                    del extra["environmental_damage"][:-64]
+                events.append({'sequence':seq,'kind':'environmental_damage','opcode':op,'environmental_damage':dict(dmg)});decoded=[]
+            elif op == 0x03f:
+                tp = transfer_pending_packet(data)
+                extra["transfer_pending"] = True
+                events.append({'sequence':seq,'kind':'transfer_pending','opcode':op,**tp});decoded=[]
+            elif op == 0x040:
+                ab = transfer_aborted_packet(data)
+                extra["transfer_pending"] = False
+                events.append({'sequence':seq,'kind':'transfer_aborted','opcode':op,**ab});decoded=[]
+            elif op == 0x03e:
+                nw = new_world_packet(data)
+                login = {"map": nw["map"], "position_xyzo": list(nw["position_xyzo"])}
+                extra["transfer_pending"] = False
+                extra["mirror_timers"].clear()
+                self_g = str(trace.get("self_guid") or "")
+                kept_self = objects.get(self_g)
+                objects.clear()
+                if kept_self is not None:
+                    kept_self.pop("server_motion", None)
+                    kept_self["force_rooted"] = False
+                    kept_self["client_control_disabled"] = False
+                    kept_self["active_cast"] = None
+                    mv = dict(kept_self.get("movement") or {})
+                    mv["position_xyzo"] = list(nw["position_xyzo"])
+                    kept_self["movement"] = mv
+                    objects[self_g] = kept_self
+                motions.clear()
+                events.append({'sequence':seq,'kind':'new_world','opcode':op,**nw});decoded=[]
             else: raise DecodeError(f"unexpected capture opcode {op:#x}")
             # Decode the entire packet before mutating state.
             for e in decoded:
@@ -530,6 +931,8 @@ def replay(trace, _resume=None):
                 events.append({"sequence": seq, **e})
         except (ValueError, struct.error) as exc:
             objects = before
+            extra = before_extra
+            login = before_login
             del events[event_count:]
             errors.append({"sequence": seq, "opcode": op, "error": str(exc)})
         last_seq = seq
@@ -537,9 +940,9 @@ def replay(trace, _resume=None):
             "field_semantics": "Raw fields retain transmitted indices only; absent summary fields use creation zero-default, not proof of public visibility.",
             "scope": "object lifecycle, last update position and server-directed motion paths; no position interpolation", "packets": last_seq, "events": len(events),
             "login": login, "self": summarize(objects[trace["self_guid"]]) if trace["self_guid"] in objects else None,
-            "visible_objects": [summarize(o) for o in objects.values()], "creature_templates": templates, "motions": motions, "errors": errors, "event_log": events}
+            "visible_objects": [summarize(o) for o in objects.values()], "creature_templates": templates, "motions": motions, "mirror_timers": {k: dict(v) for k, v in extra["mirror_timers"].items()}, "environmental_damage": list(extra["environmental_damage"]), "current_map": (login.get("map") if isinstance(login, dict) else None), "transfer_pending": bool(extra.get("transfer_pending", False)), "errors": errors, "event_log": events}
     if _resume is not None:
-        _resume[:]=[objects,events,errors,last_seq,login,templates,motions]
+        _resume[:]=[objects,events,errors,last_seq,login,templates,motions,extra]
     return result
 
 
@@ -552,7 +955,7 @@ class IncrementalWorld:
     def __init__(self,session_id,self_guid):
         self.session_id=session_id
         self.self_guid=self_guid
-        self._state=[{},[],[],0,None,{},[]]
+        self._state=[{},[],[],0,None,{},[],{"mirror_timers": {}, "transfer_pending": False, "environmental_damage": []}]
         self.packet_count=0
         self._attackers=AttackerIndex(session_id,self_guid)
         # Bound a single decode operation, not the lifetime of a live session.

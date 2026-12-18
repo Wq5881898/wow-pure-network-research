@@ -28,6 +28,7 @@ from agent_wow_run_ledger import record_trial_report
 from agent_wow_bow_pull import SHOOT, bow_assist_blockers, bow_declined_before_shot, choose_pull_route, settled_bow_gap, shot_evidence
 from agent_wow_liquid import OutdoorLiquidMap, swim_segments
 from agent_wow_surface import (
+    check_line_of_sight,
     create_default_motion_solver,
     expected_solved_endpoint,
     gravity_enabled_by_env,
@@ -4982,11 +4983,15 @@ def main():
             ref = estimated_position(v, b.stream_now())[0]
             return st, v, ref
 
+        def bow_los(a, c):
+            return check_line_of_sight(b, a, c)
+
         def bow_route(st, v, ref):
             now = b.stream_now()
             target_at = dict(v, position=ref)
             return choose_pull_route(here, ref,
-                                     lambda pos: neighbor_blockers(st,target_at,pos,now,set(),True), hostile)
+                                     lambda pos: neighbor_blockers(st,target_at,pos,now,set(),True),
+                                     hostile, los_check=bow_los)
 
         def permitted(st, v, ref):
             observe_three(st,'bow_preflight')
@@ -4997,11 +5002,14 @@ def main():
                     and 9 <= math.dist(here, ref) <= 30 and abs(here[2] - ref[2]) <= 5
                     and allowed(v, ref, here, player_level=st['self'].get('level'))
                     and not occupied(v, self_guid)
+                    and bow_los(here, ref) is not False
                     and bow_route(st, v, ref)[0] == 'bow'
                     and (not jadefire_aggressive_pack() or plan_pack(st,here,points([here]),[],v) is not None)
                     and assess_path(st, here, points([here]), v))
 
         st, v, ref = sample()
+        if v is not None and ref is not None and bow_los(here, ref) is False:
+            return end('bow_no_line_of_sight')
         if not permitted(st, v, ref):
             return end('bow_pull_safety_or_range')
         if assist_radius and (blocked := bow_assist_blockers(v, st['visible_objects'], b.stream_now(), rows, hostile, assist_radius)):
@@ -5162,7 +5170,8 @@ def main():
             now = b.stream_now()
             target_at = dict(live, position=ref)
             at = lambda pos: neighbor_blockers(state,target_at,pos,now,set(),True)
-            route_choice, triggers, firing_risks = choose_pull_route(here,ref,at,hostile)
+            route_choice, triggers, firing_risks = choose_pull_route(
+                here, ref, at, hostile, los_check=lambda a, c: check_line_of_sight(b, a, c))
             if route_choice != 'melee':
                 detail['bow_trigger_neighbors'] = triggers
                 outcome=(end('neighbor_risk_rejected',blockers=firing_risks) if route_choice=='skip'
@@ -6451,7 +6460,7 @@ def main():
                 objectives={} if P.get('efficiency_first') else active_objective_counts(P.get('area_inventory',{}),me.get('quest_log',[]))
                 casters=[r for r in view if jadefire_priority_caster(r[1])]
                 picked=(min(casters,key=lambda r:(r[0],r[1]['guid'])) if casters else
-                         choose_from_scan(view,me['level'],player_guid=self_guid,neighbor_xy=neighbor_xy(state,b.stream_now()),active_objectives=objectives,efficiency_first=P.get('efficiency_first',False),prefer_near_level=bool(P.get('prefer_near_level',False))) if view else None)
+                         choose_from_scan(view,me['level'],player_guid=self_guid,neighbor_xy=neighbor_xy(state,b.stream_now()),active_objectives=objectives,efficiency_first=P.get('efficiency_first',False),prefer_near_level=bool(P.get('prefer_near_level',False)),los_check=lambda a, c: check_line_of_sight(b, a, c),origin=here) if view else None)
             if not picked:
                 advanced=False
                 if three_trial is not None:

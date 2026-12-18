@@ -24,6 +24,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import time
 from typing import Any, Callable
 
 from agent_wow_liquid import OutdoorLiquidMap, SWIM_DEPTH
@@ -36,46 +37,86 @@ WOW_GRAVITY = 19.29110527038574  # AzerothCore MovementUtil.cpp:24
 WOW_TERMINAL_VELOCITY = 60.148003  # AzerothCore MovementUtil.cpp
 WOW_JUMP_VELOCITY = 7.955547  # WoW 3.3.5a upward jump velocity (wire zspeed = -7.955547)
 
-# Exact WotLK 3.3.5a collision heights from CreatureDisplayInfo.dbc + CreatureModelData.dbc
-# (field 15) * default race/gender object scale; Unit.cpp:4470 triggers swim at > 0.75 * collision_height.
+# Exact WotLK 3.3.5a collision heights verified directly against local
+# ChrRaces.dbc + CreatureDisplayInfo.dbc + CreatureModelData.dbc and Unit.cpp:17138-17161:
+#   collisionHeight = scaleMod * modelData->CollisionHeight * modelData->Scale * displayInfo->scale
+# Unit.cpp:4470 triggers swim at > 0.75 * collision_height; Object.cpp:1391,1421 uses GetCollisionHeight() for LoS.
 # Keys: (race_id, gender) where gender 0 = male, 1 = female.
 RACE_GENDER_COLLISION_HEIGHT: dict[tuple[int, int], float] = {
-    (1, 0): 2.0310, (1, 1): 1.9130,   # Human
-    (2, 0): 2.0310, (2, 1): 2.0510,   # Orc
-    (3, 0): 1.6070, (3, 1): 1.5280,   # Dwarf
-    (4, 0): 2.4380, (4, 1): 2.2500,   # Night Elf
-    (5, 0): 1.8610, (5, 1): 1.8440,   # Undead
-    (6, 0): 2.2316, (6, 1): 2.6388,   # Tauren (1.653*1.35 M, 2.111*1.25 F)
-    (7, 0): 1.0560, (7, 1): 1.0560,   # Gnome
-    (8, 0): 2.0310, (8, 1): 2.4270,   # Troll
-    (10, 0): 2.0310, (10, 1): 2.0310,  # Blood Elf
-    (11, 0): 2.5410, (11, 1): 2.4640,  # Draenei
+    (1, 0): 2.0310, (1, 1): 1.9130,   # Human (49/50)
+    (2, 0): 2.0310, (2, 1): 2.0510,   # Orc (51/52)
+    (3, 0): 1.6070, (3, 1): 1.5280,   # Dwarf (53/54)
+    (4, 0): 2.4380, (4, 1): 2.2500,   # Night Elf (55/56)
+    (5, 0): 1.8610, (5, 1): 1.8440,   # Undead (57/58)
+    (6, 0): 2.2316, (6, 1): 2.6388,   # Tauren (59: 1.653*1.35 M, 60: 2.111*1.25 F)
+    (7, 0): 1.2144, (7, 1): 1.2144,   # Gnome (1563/1564: 1.056*1.15 displayInfo.scale)
+    (8, 0): 2.0310, (8, 1): 2.4270,   # Troll (1478/1479)
+    (10, 0): 2.0310, (10, 1): 2.0310,  # Blood Elf (15476 M / 15475 F per ChrRaces.dbc)
+    (11, 0): 2.5410, (11, 1): 2.4640,  # Draenei (16125/16126)
 }
 
 DISPLAY_ID_TO_RACE_GENDER: dict[int, tuple[int, int]] = {
     49: (1, 0), 50: (1, 1), 51: (2, 0), 52: (2, 1), 53: (3, 0), 54: (3, 1),
     55: (4, 0), 56: (4, 1), 57: (5, 0), 58: (5, 1), 59: (6, 0), 60: (6, 1),
     1563: (7, 0), 1564: (7, 1), 1478: (8, 0), 1479: (8, 1),
-    15475: (10, 0), 15476: (10, 1), 16125: (11, 0), 16126: (11, 1),
+    15476: (10, 0), 15475: (10, 1), 16125: (11, 0), 16126: (11, 1),
 }
 
 
-def swim_profile_for_character(*, race: int | None = None, gender: int = 0,
-                               display_id: int | None = None,
-                               scale: float = 1.0) -> tuple[float, float]:
-    """Return (swim_depth, swim_submersion) for any WotLK playable race/gender (Unit.cpp:4470)."""
+def character_geometry_profile(
+    *,
+    race: int | None = None,
+    gender: int = 0,
+    display_id: int | None = None,
+    native_display_id: int | None = None,
+    scale: float = 1.0,
+) -> dict[str, Any]:
+    """Return DBC-exact collision_height, eye_height, swim_depth, swim_submersion for playable races."""
     key = None
-    if display_id is not None and int(display_id) in DISPLAY_ID_TO_RACE_GENDER:
+    source = 'default_orc_male'
+    if native_display_id is not None and int(native_display_id) in DISPLAY_ID_TO_RACE_GENDER:
+        key = DISPLAY_ID_TO_RACE_GENDER[int(native_display_id)]
+        source = 'native_display_id'
+    elif display_id is not None and int(display_id) in DISPLAY_ID_TO_RACE_GENDER:
         key = DISPLAY_ID_TO_RACE_GENDER[int(display_id)]
-    elif race is not None:
+        source = 'display_id'
+    elif race is not None and (int(race), 1 if int(gender) else 0) in RACE_GENDER_COLLISION_HEIGHT:
         key = (int(race), 1 if int(gender) else 0)
+        source = 'race_gender'
     base_h = RACE_GENDER_COLLISION_HEIGHT.get(key, 2.0310) if key is not None else 2.0310
-    col_h = max(0.5, base_h * max(0.25, float(scale)))
+    eff_scale = max(0.25, float(scale) if (isinstance(scale, (int, float)) and math.isfinite(scale) and scale > 0) else 1.0)
+    col_h = round(max(0.5, base_h * eff_scale), 4)
     swim_depth = round(col_h * 0.75, 4)
     # +0.03 yd margin ensures liquid_z - z strictly exceeds 0.75 * collision_height
     # so the WoW 3.3.5a client enters horizontal swimming animation cleanly with zero shore Z pop.
     swim_submersion = round(swim_depth + 0.03, 4)
-    return swim_depth, swim_submersion
+    return {
+        'race': key[0] if key is not None else (int(race) if race is not None else None),
+        'gender': key[1] if key is not None else (1 if int(gender) else 0),
+        'display_id': int(display_id) if display_id else None,
+        'native_display_id': int(native_display_id) if native_display_id else None,
+        'scale': eff_scale,
+        'source': source,
+        'collision_height': col_h,
+        'eye_height': col_h,  # AzerothCore Object.cpp:1391,1421 uses z += GetCollisionHeight()
+        'swim_depth': swim_depth,
+        'swim_submersion': swim_submersion,
+    }
+
+
+def swim_profile_for_character(*, race: int | None = None, gender: int = 0,
+                               display_id: int | None = None,
+                               native_display_id: int | None = None,
+                               scale: float = 1.0) -> tuple[float, float]:
+    """Return (swim_depth, swim_submersion) for any WotLK playable race/gender (Unit.cpp:4470)."""
+    prof = character_geometry_profile(
+        race=race,
+        gender=gender,
+        display_id=display_id,
+        native_display_id=native_display_id,
+        scale=scale,
+    )
+    return prof['swim_depth'], prof['swim_submersion']
 
 
 def _to_wsl_path(path: Path | str) -> str:
@@ -251,8 +292,47 @@ class SurfaceProvider:
         self.map_window_down = float(map_window_down)
         self.map_window_up = float(map_window_up)
         self.foot_radius = float(foot_radius)
+        self._los_cache: dict[tuple[int, int, int, int, int, int], bool] = {}
+        self._los_cache_max = 512
+
+    def clear_los_cache(self) -> None:
+        self._los_cache.clear()
+
+    def line_of_sight(
+        self,
+        start: tuple[float, float, float] | list[float],
+        end: tuple[float, float, float] | list[float],
+        *,
+        eye_height: float = 2.0310,
+        target_height: float = 1.5,
+        use_cache: bool = True,
+    ) -> bool | None:
+        """Query VMap 3D line-of-sight with quantized 0.25-yd caching.
+
+        Returns None when VMap is unavailable so callers degrade safely.
+        Offsets match AzerothCore WorldObject::IsWithinLOS (Object.cpp:1382-1427).
+        """
+        if self.vmap is None:
+            return None
+        sx, sy, sz = float(start[0]), float(start[1]), float(start[2]) + float(eye_height)
+        ex, ey, ez = float(end[0]), float(end[1]), float(end[2]) + float(target_height)
+        key = (
+            round(sx * 4.0), round(sy * 4.0), round(sz * 4.0),
+            round(ex * 4.0), round(ey * 4.0), round(ez * 4.0),
+        )
+        if use_cache and key in self._los_cache:
+            return self._los_cache[key]
+        res = self.vmap.line_of_sight(self.map_id, (sx, sy, sz), (ex, ey, ez))
+        if res is None:
+            return None
+        if use_cache:
+            if len(self._los_cache) >= self._los_cache_max:
+                self._los_cache.clear()
+            self._los_cache[key] = bool(res)
+        return bool(res)
 
     def close(self) -> None:
+        self._los_cache.clear()
         if self.vmap is not None:
             self.vmap.close()
 
@@ -391,6 +471,8 @@ class MotionSolver:
     def __init__(self, surface: SurfaceProvider, *,
                  swim_depth: float = SWIM_DEPTH,
                  swim_submersion: float = DEFAULT_SWIM_SUBMERSION,
+                 eye_height: float = 2.0310,
+                 collision_height: float = 2.0310,
                  max_climb_slope_deg: float = DEFAULT_MAX_CLIMB_SLOPE_DEG,
                  max_bridge_step_dz: float = 2.95,
                  gravity: float = WOW_GRAVITY,
@@ -400,12 +482,57 @@ class MotionSolver:
         self.surface = surface
         self.swim_depth = float(swim_depth)
         self.swim_submersion = float(swim_submersion)
+        self.eye_height = float(eye_height)
+        self.collision_height = float(collision_height)
         self.max_climb_slope_deg = float(max_climb_slope_deg)
         self.max_bridge_step_dz = float(max_bridge_step_dz)
         self.gravity = float(gravity)
         self.fall_dt = float(fall_dt)
         self.step_drop_threshold = float(step_drop_threshold)
         self.drop_slope_threshold_deg = float(drop_slope_threshold_deg)
+
+    @property
+    def map_id(self) -> int:
+        return int(self.surface.map_id)
+
+    def bind_character_profile(
+        self,
+        *,
+        race: int | None = None,
+        gender: int = 0,
+        display_id: int | None = None,
+        native_display_id: int | None = None,
+        scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Bind race/gender/displayId/scale DBC swim depth and LoS eye height onto this solver."""
+        prof = character_geometry_profile(
+            race=race,
+            gender=gender,
+            display_id=display_id,
+            native_display_id=native_display_id,
+            scale=scale,
+        )
+        self.swim_depth = float(prof['swim_depth'])
+        self.swim_submersion = float(prof['swim_submersion'])
+        self.eye_height = float(prof['eye_height'])
+        self.collision_height = float(prof['collision_height'])
+        return prof
+
+    def line_of_sight(
+        self,
+        start: tuple[float, float, float] | list[float],
+        end: tuple[float, float, float] | list[float],
+        *,
+        target_height: float = 1.5,
+        use_cache: bool = True,
+    ) -> bool | None:
+        return self.surface.line_of_sight(
+            start,
+            end,
+            eye_height=self.eye_height,
+            target_height=target_height,
+            use_cache=use_cache,
+        )
 
     def _is_bridge_above_water(self, sample: SurfaceSample) -> bool:
         return (sample.source == 'vmap'
@@ -974,6 +1101,7 @@ def create_default_motion_solver(map_id: int, *, mmaps_dir: str | Path | None = 
                                  race: int | None = None,
                                  gender: int = 0,
                                  display_id: int | None = None,
+                                 native_display_id: int | None = None,
                                  scale: float = 1.0) -> MotionSolver | None:
     """Create a MotionSolver from env or standard AzerothCore data layout."""
     if os.environ.get('AGENT_WOW_SURFACE_SNAP', '1').strip().lower() in ('0', 'false', 'off', 'no'):
@@ -995,10 +1123,261 @@ def create_default_motion_solver(map_id: int, *, mmaps_dir: str | Path | None = 
     )
     if provider.terrain is None and provider.vmap is None:
         return None
-    if race is not None or display_id is not None or abs(float(scale) - 1.0) > 1e-4:
-        sd, ss = swim_profile_for_character(race=race, gender=gender, display_id=display_id, scale=scale)
-        return MotionSolver(provider, swim_depth=sd, swim_submersion=ss)
+    if (race is not None or display_id is not None or native_display_id is not None
+            or abs(float(scale) - 1.0) > 1e-4):
+        prof = character_geometry_profile(
+            race=race,
+            gender=gender,
+            display_id=display_id,
+            native_display_id=native_display_id,
+            scale=scale,
+        )
+        return MotionSolver(
+            provider,
+            swim_depth=prof['swim_depth'],
+            swim_submersion=prof['swim_submersion'],
+            eye_height=prof['eye_height'],
+            collision_height=prof['collision_height'],
+        )
     return MotionSolver(provider)
+
+
+def extract_character_profile_from_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extract race/gender/display_id/native_display_id/scale_x from decoded worldstate['self']."""
+    if not isinstance(state, dict):
+        return None
+    me = state.get('self')
+    if not isinstance(me, dict):
+        return None
+    race = me.get('race_id')
+    if not race and me.get('bytes0'):
+        race = int(me['bytes0']) & 0xFF
+    gender = me.get('gender')
+    if gender is None and me.get('bytes0'):
+        gender = (int(me['bytes0']) >> 16) & 0xFF
+    display_id = me.get('display_id') or None
+    native_display_id = me.get('native_display_id') or None
+    scale = me.get('scale_x', 1.0)
+    if not (isinstance(scale, (int, float)) and math.isfinite(scale) and 0.1 <= float(scale) <= 10.0):
+        scale = 1.0
+    if not race and not display_id and not native_display_id and abs(float(scale) - 1.0) < 1e-4:
+        return None
+    return {
+        'race': int(race) if race else None,
+        'gender': int(gender) if gender is not None else 0,
+        'display_id': int(display_id) if display_id else None,
+        'native_display_id': int(native_display_id) if native_display_id else None,
+        'scale': float(scale),
+    }
+
+
+def bind_character_profile_from_state(backend: Any, state: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Bind race/gender/displayId swim_depth & eye_height onto backend and its MotionSolver."""
+    st = state if state is not None else getattr(backend, 'state', None)
+    raw = extract_character_profile_from_state(st)
+    if raw is None:
+        return None
+    prof = character_geometry_profile(**raw)
+    solver = get_surface_solver(backend)
+    if solver is not None and callable(getattr(solver, 'bind_character_profile', None)):
+        prof = solver.bind_character_profile(**raw)
+    backend.character_geometry = dict(prof)
+    backend.swim_depth = float(prof['swim_depth'])
+    backend.eye_height = float(prof['eye_height'])
+    return prof
+
+
+def check_line_of_sight(
+    backend_or_solver: Any,
+    start: tuple[float, float, float] | list[float],
+    end: tuple[float, float, float] | list[float],
+    *,
+    target_height: float = 1.5,
+    use_cache: bool = True,
+) -> bool | None:
+    """Safely query VMap LoS from a backend, MotionSolver, or SurfaceProvider.
+
+    Returns True (clear), False (blocked), or None (VMap unavailable -> graceful degradation).
+    """
+    if backend_or_solver is None:
+        return None
+    if isinstance(backend_or_solver, (MotionSolver, SurfaceProvider)):
+        return backend_or_solver.line_of_sight(start, end, target_height=target_height, use_cache=use_cache)
+    solver = get_surface_solver(backend_or_solver)
+    if solver is None:
+        return None
+    fn = getattr(solver, 'line_of_sight', None)
+    if not callable(fn):
+        return None
+    try:
+        res = fn(start, end, target_height=target_height, use_cache=use_cache)
+    except TypeError:
+        res = fn(start, end)
+    if isinstance(res, bool):
+        return res
+    return None
+
+
+def get_control_state(backend_or_state: Any) -> dict[str, Any]:
+    """Read normalized self loss-of-control flags from a backend or decoded worldstate."""
+    if isinstance(backend_or_state, dict):
+        state = backend_or_state
+        direct = None
+    else:
+        state = getattr(backend_or_state, 'state', None)
+        direct = getattr(backend_or_state, 'control_state', None)
+        if not isinstance(direct, dict):
+            direct = None
+    me = state.get('self') if isinstance(state, dict) else None
+    ctrl = dict(me.get('control_state') or {}) if isinstance(me, dict) else {}
+    if not ctrl and direct:
+        ctrl = dict(direct)
+    if isinstance(state, dict) and state.get('transfer_pending') is True:
+        ctrl['transfer_pending'] = True
+    elif not isinstance(backend_or_state, dict) and getattr(backend_or_state, 'transfer_pending', False) is True:
+        ctrl['transfer_pending'] = True
+    if isinstance(me, dict) and isinstance(me.get('active_cast'), dict):
+        ctrl['active_cast'] = dict(me['active_cast'])
+        ctrl['casting'] = True
+    return ctrl
+
+
+def movement_control_block_reason(
+    backend_or_state: Any,
+    *,
+    now_monotonic_ms: float | None = None,
+    block_while_casting: bool = True,
+) -> str | None:
+    """Return the active reason why client-initiated movement must pause, or None if free to move."""
+    ctrl = get_control_state(backend_or_state)
+    if not ctrl:
+        return None
+    for key in (
+        'transfer_pending',
+        'stunned',
+        'confused',
+        'fleeing',
+        'client_control_disabled',
+        'rooted',
+        'server_controlled',
+        'disable_move',
+        'taxi_flight',
+    ):
+        if ctrl.get(key) is True:
+            return key
+    if block_while_casting:
+        ac = ctrl.get('active_cast')
+        if isinstance(ac, dict) and int(ac.get('cast_time_ms') or 0) > 0:
+            if now_monotonic_ms is None and not isinstance(backend_or_state, dict):
+                fn = getattr(backend_or_state, 'stream_now', None)
+                if callable(fn):
+                    try:
+                        val = fn()
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                            now_monotonic_ms = float(val)
+                    except Exception:
+                        pass
+            if now_monotonic_ms is None:
+                return 'casting'
+            elapsed = float(now_monotonic_ms) - float(ac.get('started_monotonic_ms') or 0)
+            if elapsed < float(ac['cast_time_ms']):
+                return 'casting'
+        elif ctrl.get('casting') is True:
+            return 'casting'
+    return None
+
+
+def required_facing_angle(origin_xyz: list[float] | tuple[float, ...],
+                          target_xyz: list[float] | tuple[float, ...]) -> float:
+    """Compute WoW orientation [0, 2*pi) facing from origin to target."""
+    return math.atan2(float(target_xyz[1]) - float(origin_xyz[1]),
+                      float(target_xyz[0]) - float(origin_xyz[0])) % (2.0 * math.pi)
+
+
+def is_within_facing_cone(
+    origin_xyzo: list[float] | tuple[float, ...],
+    target_xyz: list[float] | tuple[float, ...],
+    *,
+    half_angle_rad: float = math.pi / 2.0,
+) -> bool:
+    """Return True if target lies within +/-half_angle_rad of origin's facing (Spell.cpp:7102: +/-90 deg)."""
+    dx = float(target_xyz[0]) - float(origin_xyzo[0])
+    dy = float(target_xyz[1]) - float(origin_xyzo[1])
+    if math.hypot(dx, dy) <= 1e-4:
+        return True
+    facing = float(origin_xyzo[3]) if len(origin_xyzo) >= 4 else 0.0
+    want = math.atan2(dy, dx) % (2.0 * math.pi)
+    diff = abs((want - facing + math.pi) % (2.0 * math.pi) - math.pi)
+    return diff <= float(half_angle_rad) + 1e-6
+
+
+def swim_safety_guard(
+    backend: Any,
+    points: list[dict[str, float]],
+    swim_segments: list[bool] | None,
+    *,
+    origin: list[float] | tuple[float, float, float] | None = None,
+    now_monotonic_ms: float | None = None,
+    allow_hazard_swim_exit: bool = False,
+    breath_warn_sec: float = 15.0,
+    fatigue_warn_sec: float = 15.0,
+) -> dict[str, Any]:
+    """Guard underwater/deep-sea movement against breath drowning, fatigue, and lava hazards."""
+    state = getattr(backend, 'state', None)
+    if not isinstance(state, dict):
+        return {'allow': True, 'need_surface_or_shore': False, 'reasons': [], 'safety': None}
+    if now_monotonic_ms is None:
+        fn = getattr(backend, 'stream_now', None)
+        if callable(fn):
+            try:
+                val = fn()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    now_monotonic_ms = float(val)
+            except Exception:
+                pass
+    from agent_wow_worldstate import mirror_timer_safety_status
+    safety = mirror_timer_safety_status(
+        state,
+        now_monotonic_ms,
+        breath_warn_sec=breath_warn_sec,
+        fatigue_warn_sec=fatigue_warn_sec,
+    )
+    swims = list(swim_segments) if swim_segments else []
+    if safety['safe'] or not swims or not any(swims) or allow_hazard_swim_exit:
+        return {
+            'allow': True,
+            'need_surface_or_shore': bool(safety['need_surface_or_shore']),
+            'reasons': list(safety['reasons']),
+            'safety': safety,
+        }
+    start_z = float(origin[2]) if (origin is not None and len(origin) >= 3) else float(points[0]['z'])
+    end_z = float(points[-1]['z'])
+    min_z = min(float(p['z']) for p in points)
+    exits_water = (len(swims) == len(points)) and (not swims[-1])
+    if safety['must_surface']:
+        # Refuse diving deeper while breath is low; allow surfacing or exiting water.
+        if not exits_water and (end_z < start_z - 0.1 or min_z < start_z - 0.25):
+            return {
+                'allow': False,
+                'need_surface_or_shore': True,
+                'reasons': list(safety['reasons']),
+                'safety': safety,
+            }
+    if safety['must_retreat_shore'] or safety['in_hazard_liquid']:
+        # Refuse continuing purely in deep/hazard water without reaching dry land.
+        if not exits_water and all(swims):
+            return {
+                'allow': False,
+                'need_surface_or_shore': True,
+                'reasons': list(safety['reasons']),
+                'safety': safety,
+            }
+    return {
+        'allow': True,
+        'need_surface_or_shore': bool(safety['need_surface_or_shore']),
+        'reasons': list(safety['reasons']),
+        'safety': safety,
+    }
 
 
 def get_surface_solver(backend: Any) -> Any | None:
@@ -1283,6 +1662,8 @@ def send_solved_follow_path(
     dismount_before_swim_fn: Callable[[], dict[str, Any] | None] | None = None,
     drain_between_chunks_fn: Callable[[], Any] | None = None,
     on_subchunk_reply: Callable[[list[dict[str, float]], list[bool], list[bool], dict[str, Any]], None] | None = None,
+    block_while_casting: bool = True,
+    allow_hazard_swim_exit: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Unified surface/gravity/swim solver + safe re-chunking wrapper around bridge.follow_path.
 
@@ -1309,7 +1690,45 @@ def send_solved_follow_path(
     else:
         origin_xyz = [float(origin[0]), float(origin[1]), float(origin[2])]
 
+    # P1-5: Respect post-SMSG_NEW_WORLD settle window uniformly across all callers.
+    settle_until = getattr(backend, '_map_change_settle_until', 0.0)
+    if isinstance(settle_until, (int, float)) and not isinstance(settle_until, bool) and settle_until > 0.0:
+        rem_settle = float(settle_until) - time.monotonic()
+        if rem_settle > 0.0:
+            time.sleep(min(rem_settle, 5.0))
+        try:
+            backend._map_change_settle_until = 0.0
+        except Exception:
+            pass
+
+    # P1-3 / C-05 / C-08: Never emit client movement while stunned/confused/fleeing/rooted/transferring/casting.
+    ctrl_block = movement_control_block_reason(backend, block_while_casting=block_while_casting)
+    if ctrl_block is not None:
+        return {
+            'result': {'submittedPosition': list(origin_xyz), 'elapsedMs': 0, 'pausedByControl': ctrl_block},
+        }, {
+            'solved': False,
+            'had_fall': False,
+            'paused_by_control': ctrl_block,
+            'endpoint': list(origin_xyz),
+            'points': [],
+            'summary': {'paused_by_control': ctrl_block},
+            'subchunks': 0,
+        }
+
+    # P1-5: Ensure surface_solver map_id matches current_map_id after any cross-map transfer.
+    cur_map = getattr(backend, 'current_map_id', None)
     solver = get_surface_solver(backend)
+    if (
+        isinstance(cur_map, int)
+        and solver is not None
+        and hasattr(solver, 'surface')
+        and getattr(solver.surface, 'map_id', cur_map) != cur_map
+        and callable(getattr(backend, 'ensure_surface_solver_for_map', None))
+    ):
+        backend.ensure_surface_solver_for_map(cur_map)
+        solver = get_surface_solver(backend)
+
     eff_allow_swim = bool(getattr(backend, 'allow_swim', False)) if allow_swim is None else bool(allow_swim)
     eff_gravity = gravity_enabled_by_env() if enable_gravity is None else bool(enable_gravity)
     eff_on_transport = bool(getattr(backend, 'on_transport', False)) if on_transport is None else bool(on_transport)
@@ -1321,6 +1740,20 @@ def send_solved_follow_path(
             from agent_wow_liquid import swim_segments
             modes = swim_segments(origin_xyz, points, liquid.swim_at)
             if modes and any(modes):
+                guard = swim_safety_guard(
+                    backend, points, modes, origin=origin_xyz,
+                    allow_hazard_swim_exit=allow_hazard_swim_exit,
+                )
+                if not guard['allow']:
+                    return {
+                        'error': 'mirror_timer_safety_abort',
+                        'reasons': guard['reasons'],
+                        'need_surface_or_shore': True,
+                    }, {
+                        'solved': False, 'had_fall': False, 'need_surface_or_shore': True,
+                        'endpoint': list(origin_xyz), 'points': list(points),
+                        'summary': {'mirror_timer_safety': guard['reasons']}, 'subchunks': 0,
+                    }
                 if dismount_before_swim_fn is not None:
                     ev = dismount_before_swim_fn()
                     if ev is not None and ev.get('status') not in ('dismounted', 'not_mounted'):
@@ -1355,6 +1788,25 @@ def send_solved_follow_path(
         [float(solved_pts[-1]['x']), float(solved_pts[-1]['y']), float(solved_pts[-1]['z'])]
         if solved_pts else list(origin_xyz)
     )
+    if eff_allow_swim and solved_pts and any(solved.swim_segments):
+        guard = swim_safety_guard(
+            backend, solved_pts, solved.swim_segments, origin=origin_xyz,
+            allow_hazard_swim_exit=allow_hazard_swim_exit,
+        )
+        if not guard['allow']:
+            return {
+                'error': 'mirror_timer_safety_abort',
+                'reasons': guard['reasons'],
+                'need_surface_or_shore': True,
+            }, {
+                'solved': True,
+                'had_fall': had_fall,
+                'need_surface_or_shore': True,
+                'endpoint': list(origin_xyz),
+                'points': solved_pts,
+                'summary': {**dict(solved.summary), 'mirror_timer_safety': guard['reasons']},
+                'subchunks': 0,
+            }
     subchunks = chunk_solved_path(
         solved_pts,
         origin=origin_xyz,
@@ -1366,6 +1818,7 @@ def send_solved_follow_path(
     last_reply: dict[str, Any] = {'result': {'submittedPosition': list(origin_xyz)}}
     dispatched = 0
     pt_offset = 0
+    paused_reason: str | None = None
     for sc_idx, (sc_pts, sc_swim, sc_fall, sc_len2d, sc_len3d) in enumerate(subchunks):
         sc_cnt = len(sc_pts)
         sc_zspeeds = solved.fall_zspeeds[pt_offset:pt_offset + sc_cnt] if solved.fall_zspeeds else []
@@ -1410,6 +1863,9 @@ def send_solved_follow_path(
                 break
             if sc_idx + 1 < len(subchunks) and drain_between_chunks_fn is not None:
                 drain_between_chunks_fn()
+                paused_reason = movement_control_block_reason(backend, block_while_casting=block_while_casting)
+                if paused_reason is not None:
+                    break
 
     info = {
         'solved': True,
@@ -1421,6 +1877,8 @@ def send_solved_follow_path(
         'summary': dict(solved.summary),
         'subchunks': dispatched,
     }
+    if paused_reason is not None:
+        info['paused_by_control'] = paused_reason
     return last_reply, info
 
 

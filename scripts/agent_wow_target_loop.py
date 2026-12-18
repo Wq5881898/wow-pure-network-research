@@ -88,15 +88,18 @@ def short_step_toward(here, dest, maximum_step=12.0, inside=None):
 
 def choose_from_scan(view, player_level, player_guid='9', neighbor_xy=(),
                      crowd_radius=CROWD_RADIUS, max_crowd=MAX_CROWD, active_objectives=None,
-                     efficiency_first=False, prefer_near_level=False):
+                     efficiency_first=False, prefer_near_level=False,
+                     los_check=None, origin=None, require_los=False):
     """Pick one scan row `(distance, unit, pos, source)`.
 
     Self-attackers win first, nearest GUID as tiebreak. Ordinary rows use the
-    PR18 score `distance + min(crowd,2)*14 + level_score`.
+    PR18 score `distance + min(crowd,2)*14 + level_score`. When `los_check` and
+    `origin` are provided, candidates are checked lazily in score order so open
+    terrain only performs one cached VMap LoS raycast and occluded mobs never
+    beat clear-LoS candidates.
     """
     attackers = []
-    best = None
-    best_key = None
+    ranked = []
     extras = list(neighbor_xy)
     if not extras:
         extras = [row[2][:2] for row in view]
@@ -118,9 +121,20 @@ def choose_from_scan(view, player_level, player_guid='9', neighbor_xy=(),
         key = (0 if efficiency_first else -(active_objectives or {}).get(unit.get('entry'), 0),
                ranking,
                str(unit['guid']))
-        if best_key is None or key < best_key:
-            best, best_key = (distance, unit, pos, source), key
+        ranked.append((key, (distance, unit, pos, source)))
     if attackers:
         attackers.sort()
         return attackers[0][2:]
-    return best
+    if not ranked:
+        return None
+    if los_check is None or origin is None:
+        return min(ranked, key=lambda item: item[0])[1]
+    ranked.sort(key=lambda item: item[0])
+    fallback = None
+    for _key, row in ranked:
+        los = los_check(origin, row[2])
+        if los is not False:
+            return row
+        if fallback is None:
+            fallback = row
+    return None if require_los else fallback
