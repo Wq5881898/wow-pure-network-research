@@ -96,6 +96,18 @@ def _make_stub_session(solver, start_xyz, *, run_speed=None, state=None):
 
 
 class ProductionGravityLoopTests(unittest.TestCase):
+    def test_short_vertical_drop_reaches_bridge_at_contact_not_next_tick(self):
+        solver = MotionSolver(_CliffSurfaceProvider(lambda x, y: 0.0))
+        start = [0., 0., .3913307189941406]
+        steps, _, event = solver.solve_fall_segment(start, [0., 0., 0.], xy_speed=0)
+        self.assertEqual(event['fall_time_ms'], 201)
+        backend, sent = _make_stub_session(solver, start)
+        _, failure = backend._send_path([{k:s[k] for k in 'xyz'} for s in steps], run=True,
+            pre_solved=True, fall_segments=[s['falling'] for s in steps],
+            fall_step_ms=[s['step_ms'] for s in steps], fall_zspeeds=[-s['vz'] for s in steps])
+        self.assertIsNone(failure)
+        self.assertEqual(sent[0][1]['fallStepMs'], [50,50,50,50,1])
+
     def test_send_path_cliff_drop_never_cuts_mid_fall_normal_and_contact_stop(self):
         # Plateau z=20 for x <= 30, cliff drop to z=4 for x > 30, flat ground to x=70.
         provider = _CliffSurfaceProvider(lambda x, _y: 20.0 if x <= 30.0 else 4.0)

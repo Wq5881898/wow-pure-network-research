@@ -12,6 +12,9 @@
 | 来源 | 本机位置 | 版本 | 取得 | 权威范围 |
 |---|---|---|---|---|
 | AzerothCore | `C:\Azerothcore\azerothcore-wotlk` | `eb3cdd1d1` | 原文 | **服务端机制的判定逻辑**：仇恨、leash、尸体回收、任务计数、寻路约束 |
+| AzerothCore 本机地图提取数据 | `build/bin/Debug/data/dbc/AreaTable.dbc` 和 `build/bin/Debug/data/maps/` | 本机提取 | 镜像 | 区域 ID、所属世界及 AREA 网格范围；西瘟疫之地是 Map `0`、Area `28`，按主区及子区的 AREA 网格外包范围约 X `567–3200`、Y `−3100–−367` 码。3D 总览在外包范围外留少量衔接余量 |
+
+- Sorrow Hill 是西瘟疫之地子区 `197`。本机 `acore_world.creature` 的相关 `areaId`、`zoneId` 为 `0`，核对出生点时按本机 `.map` 的 AREA 网格归区（索引见上游 `GridTerrainData::getArea`），再按坐标对照线上结果。见 [3D 路线编辑器](../3D路线编辑器.md#第一人称图层与底图)。
 
 **为什么它比任何网页都重要**：2026-11-01 的"角色反复死亡"根因，全部是服务端判定
 （leash 半径 30 码、leash 计时器 11 秒、判定对象是**出生点**），

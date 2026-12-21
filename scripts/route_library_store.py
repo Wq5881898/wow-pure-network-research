@@ -7,13 +7,24 @@ import sqlite3
 
 
 DB = Path(__file__).resolve().parents[1] / 'data/route_library.sqlite3'
-MAP_REGIONS = {'winter': {'north', 'everlook', 'south', 'overview'},
+MAP_REGIONS = {'winterspring': {'winterspring', 'winterspring-north', 'winterspring-everlook', 'winterspring-south'},
                'dustwallow': {'dustwallow', 'brackenwall'},
                'tanaris': {'tanaris', 'gadgetzan'},
                'azshara': {'azshara', 'valormok', 'bearshead'},
                'stranglethorn': {'stranglethorn', 'stranglethorn-north'},
                **{zone: {zone} for zone in ('duskwood', 'westfall', 'barrens', 'ashenvale',
-                                           'elwynn', 'durotar', 'stormwind', 'orgrimmar')}}
+                                             'western-plaguelands', 'elwynn', 'durotar', 'stormwind', 'orgrimmar')}}
+
+LEGACY_SOURCES = dict(overview='winterspring', north='winterspring-north',
+                      everlook='winterspring-everlook', south='winterspring-south')
+
+
+def canonical_source(source):
+    return LEGACY_SOURCES.get(source, source) if isinstance(source, str) else source
+
+
+def canonical_map(map_key):
+    return 'winterspring' if map_key == 'winter' else map_key
 
 
 def connect():
@@ -34,8 +45,29 @@ def list_routes(map_key):
             'SELECT name, data FROM routes WHERE map = ? ORDER BY name', (map_key,))]
 
 
+def migrate_legacy_maps():
+    """Rename stored identifiers atomically; a name collision rolls back the migration."""
+    if not DB.exists():
+        return
+    with closing(connect()) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        for map_key, name, raw in db.execute(
+            "SELECT map, name, data FROM routes WHERE map IN ('winter', 'winterspring')"
+        ).fetchall():
+            data = json.loads(raw)
+            target = canonical_map(map_key)
+            source = canonical_source(data.get('source'))
+            if target != map_key or source != data.get('source'):
+                data['source'] = source
+                validate_draft(data, target)
+                db.execute('UPDATE routes SET map = ?, data = ? WHERE map = ? AND name = ?',
+                           (target, json.dumps(data, ensure_ascii=False, allow_nan=False), map_key, name))
+
+
 def validate_draft(data, map_key):
-    if not isinstance(data, dict) or data.get('schema') != 'patrol-draft/v1' or data.get('source') not in MAP_REGIONS[map_key] or type(data.get('loop')) is not bool:
+    if (not isinstance(data, dict) or data.get('schema') != 'patrol-draft/v1'
+            or not isinstance(data.get('source'), str) or data['source'] not in MAP_REGIONS[map_key]
+            or type(data.get('loop')) is not bool):
         raise ValueError('路线格式或地图不匹配')
     points, edges = data.get('waypoints'), data.get('edges')
     if not isinstance(points, list) or not 0 < len(points) <= 10000 or not all(
@@ -51,6 +83,8 @@ def validate_draft(data, map_key):
 
 
 def save_route(map_key, name, data, overwrite=False):
+    if isinstance(data, dict) and 'source' in data:
+        data = {**data, 'source': canonical_source(data['source'])}
     validate_draft(data, map_key)
     sql = 'INSERT INTO routes (map, name, data) VALUES (?, ?, ?)'
     if overwrite:

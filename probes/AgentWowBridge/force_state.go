@@ -83,52 +83,153 @@ func parseForceSpeedChange(payload []byte, hasExtraByte bool) (uint64, uint32, f
 	return guid, counter, speed, true
 }
 
-// CMSG_FORCE_*_SPEED_CHANGE_ACK: MovementHandler.cpp:676-680
-// PackedGUID + uint32 counter + MovementInfo (preserving live moveFlags!) + float32 newspeed.
-func forceSpeedAckPayload(guid uint64, counter, flags, clock uint32, p [4]float32, speed float32) []byte {
-	out := appendPackedGUID(nil, guid)
-	out = binary.LittleEndian.AppendUint32(out, counter)
-	out = binary.LittleEndian.AppendUint32(out, flags)
-	out = binary.LittleEndian.AppendUint16(out, 0) // flags2
-	out = binary.LittleEndian.AppendUint32(out, clock)
-	for _, v := range p {
-		out = binary.LittleEndian.AppendUint32(out, math.Float32bits(v))
+// UnitDefines.h:383-408. Root excludes movement, not walking mode or swimming.
+const (
+	moveRoot = 0x00000800
+	moveFalling = 0x00001000
+	maskMoving = 0x0f | 0xc0 | 0x3000 | 0x00c00000 | 0x04000000
+)
+
+type fallSnapshot struct {
+	ms uint32
+	z, x, y, xy float32
+	valid bool
+}
+
+type rootOrder struct {
+	apply bool
+	counter uint32
+}
+
+// Called under action. Publish coordinates and the corresponding velocity together.
+func (b *bridge) publishAirborne(p [4]float32, flags, elapsed uint32, startSeq uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rooted || b.transferPending || b.clientControlDisabled || b.serverPositionSeq > startSeq || time.Now().Before(b.chargingUntil) {
+		return false
 	}
-	if flags&(0x00200000|0x02000000) != 0 {
-		out = binary.LittleEndian.AppendUint32(out, 0) // pitch required when swimming/flying
+	b.position, b.moveFlags = p, flags
+	// Asq #3395 / #3397 / #3402: a vertical jump retains the launch
+	// coefficient in MovementInfo even on the descending half of the arc.
+	z := b.fallZSpeed
+	if b.fallZSpeed0 < 0 && b.fallXY == 0 {
+		z = b.fallZSpeed0
 	}
-	out = binary.LittleEndian.AppendUint32(out, 0) // fallTime
-	out = binary.LittleEndian.AppendUint32(out, math.Float32bits(speed))
-	return out
+	b.ackFall = fallSnapshot{elapsed, z, b.fallCos, b.fallSin, b.fallXY, true}
+	return true
 }
 
 // SMSG_FORCE_MOVE_ROOT (0x0E8) / SMSG_FORCE_MOVE_UNROOT (0x0EA): Unit.cpp:14532
 // PackedGUID + uint32 counter.
 func parseForceRoot(payload []byte) (uint64, uint32, bool) {
 	guid, off, ok := readPackedGUID(payload)
-	if !ok || off+4 > len(payload) {
+	if !ok || off+4 != len(payload) {
 		return 0, 0, false
 	}
 	counter := binary.LittleEndian.Uint32(payload[off : off+4])
 	return guid, counter, true
 }
 
-// CMSG_FORCE_MOVE_ROOT_ACK (0x0E9) / CMSG_FORCE_MOVE_UNROOT_ACK (0x0EB): MovementHandler.cpp:986-989
-// PackedGUID + uint32 counter + MovementInfo.
-func forceRootAckPayload(guid uint64, counter, flags, clock uint32, p [4]float32) []byte {
-	out := appendPackedGUID(nil, guid)
-	out = binary.LittleEndian.AppendUint32(out, counter)
-	out = binary.LittleEndian.AppendUint32(out, flags)
-	out = binary.LittleEndian.AppendUint16(out, 0) // flags2
-	out = binary.LittleEndian.AppendUint32(out, clock)
-	for _, v := range p {
-		out = binary.LittleEndian.AppendUint32(out, math.Float32bits(v))
+func insertMovementCounter(guid uint64, counter uint32, move []byte) []byte {
+	prefix := appendPackedGUID(nil, guid)
+	return append(binary.LittleEndian.AppendUint32(prefix, counter), move[len(prefix):]...)
+}
+
+// Rooted stationary dry ground only. The terrain reader runs in Python;
+// crossing a map, spline, control or position boundary invalidates its proof.
+type rootContact struct {
+	sequence, epoch uint64
+	mapID uint32
+	pos [4]float32
+	checked time.Time
+	floor float32
+	vertical bool
+}
+
+// Caller holds mu. No static terrain confirmation on transports, in liquids,
+// during a movement action, or while another controller owns the player.
+func (b *bridge) rootEligible() bool {
+	return b.rooted && b.rootSeq != 0 && b.positioned && b.moveFlags == moveRoot &&
+		!b.clientControlDisabled && !b.transferPending && !time.Now().Before(b.chargingUntil)
+}
+
+func (b *bridge) confirmRootContact(seq uint64, mapID uint32, xyz [3]float32, floor float32, vertical bool) {
+	b.rootSupport = nil
+	if !b.rootEligible() || seq != b.rootSeq || mapID != b.currentMapID {return}
+	drop:=b.position[2]-floor
+	if vertical {
+		if !(drop>.5 && drop<3.5) {return}
+	} else if !(math.Abs(float64(drop)) <= .005) {return}
+	for i, v := range xyz {
+		if !(math.Abs(float64(v-b.position[i])) < .001) { return }
 	}
-	if flags&(0x00200000|0x02000000) != 0 {
-		out = binary.LittleEndian.AppendUint32(out, 0) // pitch
+	b.rootSupport = &rootContact{seq, b.motionEpoch, mapID, b.position, time.Now(),floor,vertical}
+}
+
+func (b *bridge) validContact(c *rootContact) bool {
+	return c != nil && c.epoch == b.motionEpoch && c.sequence == b.rootSeq &&
+		c.mapID == b.currentMapID && c.pos == b.position && b.positioned &&
+		!b.clientControlDisabled && !b.transferPending && !time.Now().Before(b.chargingUntil) &&
+		time.Since(c.checked) <= 1500*time.Millisecond
+}
+
+// MovementHandler.cpp:676-680,986-989. Reuse the same MovementInfo writer as FollowPath.
+func (b *bridge) enqueueMovementAck(op uint32, guid uint64, counter uint32, speed *float32) {
+	if b.session == nil || b.transferPending || b.clientControlDisabled { return }
+	prev, done, epoch := b.ackTail, make(chan struct{}), b.motionEpoch
+	b.ackTail = done
+	// Preserve the ordered root state, including speed changes queued between root and unroot.
+	transition := b.moveFlags
+	var contact *rootContact
+	if op == 0xeb && transition == 0 && b.validContact(b.rootSupport) && !b.rootSupport.vertical {
+		contact = b.rootSupport
 	}
-	out = binary.LittleEndian.AppendUint32(out, 0) // fallTime
-	return out
+	deadline := time.Now().Add(3*time.Second)
+	go func() {
+		defer close(done)
+		if prev != nil { <-prev }
+		// Serialize a paired release/contact with path starts. Never wait
+		// behind an active movement or take action while holding mu.
+		if contact != nil {
+			if b.action.TryLock() { defer b.action.Unlock() } else { contact = nil }
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		if ctx.Err()!=nil { return }
+		clock, err := b.session.GetClock(ctx, &emptypb.Empty{})
+		if err != nil { return }
+		b.mu.Lock()
+		p, flags, fall := b.position, b.moveFlags, b.ackFall
+		stale := epoch != b.motionEpoch || b.transferPending || b.clientControlDisabled || time.Now().Before(b.chargingUntil)
+		grounded := b.validContact(contact) && !b.rooted && flags == transition
+		b.mu.Unlock()
+		if stale { return }
+		if flags&moveRoot != transition&moveRoot || transition&moveRoot != 0 {
+			flags = transition
+		}
+		if flags&(0x00000200|0x04000000) != 0 { return } // No transport/spline data in this writer.
+		if flags&moveFalling == 0 {
+			// #3414: on the ground the preceding landing time survives,
+			// but no jump tail is present. Never inherit an unfinished fall.
+			if fall.valid { fall = fallSnapshot{} }
+		} else if !fall.valid { return }
+		// Asq #1792 and #1795: release and immediate contact share a clock.
+		// Without positive contact evidence do not infer a landing.
+		if grounded {
+			flags |= moveFalling
+			fall = fallSnapshot{x:float32(math.Cos(float64(p[3]))), y:float32(math.Sin(float64(p[3]))), valid:true}
+		}
+		move := movementPayloadWithFall(guid, flags, clock.ClientTimeMs, p, fall.ms, fall.z, fall.x, fall.y, fall.xy)
+		payload := insertMovementCounter(guid, counter, move)
+		if speed != nil { payload = binary.LittleEndian.AppendUint32(payload, math.Float32bits(*speed)) }
+		if _, err = b.session.SendPacket(ctx, &mod.SendPacketRequest{Opcode: op, Payload: payload}); err != nil || !grounded { return }
+		b.mu.Lock()
+		stillGrounded := b.validContact(contact) && !b.rooted && b.moveFlags == transition
+		b.mu.Unlock()
+		if stillGrounded {
+			_, _ = b.session.SendPacket(ctx, &mod.SendPacketRequest{Opcode: 0xc9, Payload: movementPayload(guid,transition,clock.ClientTimeMs,p)})
+		}
+	}()
 }
 
 // SMSG_TIME_SYNC_REQ (0x390): uint32 counter -> CMSG_TIME_SYNC_RESP (0x391): uint32 counter + uint32 clientTimeMs.
@@ -169,10 +270,11 @@ func parseTeleportPacket(payload []byte) (uint64, uint32, uint32, [4]float32, bo
 }
 
 // Client -> Server MSG_MOVE_TELEPORT_ACK (0x0C7): MovementHandler.cpp:278-282
-// PackedGUID + uint32 flags + uint32 time.
-func teleportAckPayload(guid uint64, flags, clock uint32) []byte {
+// The handler calls the unused word flags, but the client echoes the order
+// counter (Player.cpp:1347; Asq P2 #1985/1987 and #4289/4290).
+func teleportAckPayload(guid uint64, counter, clock uint32) []byte {
 	out := appendPackedGUID(nil, guid)
-	out = binary.LittleEndian.AppendUint32(out, flags)
+	out = binary.LittleEndian.AppendUint32(out, counter)
 	out = binary.LittleEndian.AppendUint32(out, clock)
 	return out
 }
@@ -228,7 +330,7 @@ func (b *bridge) isTransferPending() bool {
 
 func (b *bridge) isMovementBlocked() bool {
 	b.mu.Lock()
-	blocked := b.rooted || b.clientControlDisabled || b.transferPending || (!b.chargingUntil.IsZero() && time.Now().Before(b.chargingUntil))
+	blocked := b.rooted || b.clientControlDisabled || b.transferPending || b.moveFlags&0x200!=0 || (!b.chargingUntil.IsZero() && time.Now().Before(b.chargingUntil))
 	b.mu.Unlock()
 	return blocked
 }
@@ -446,24 +548,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 				case "flight":
 					b.flightSpeed = speed
 				}
-				// b.position & b.moveFlags are kept live by FollowPath; preserving active flags
-				// (e.g. MOVEMENTFLAG_FORWARD) prevents sliding-feet animation glitches on speed change.
-				pos := b.position
-				liveFlags := b.moveFlags &^ 0x00001000 // never include FALLING without jump struct
-				if b.session != nil {
-					go func(ackOp uint32, g uint64, cnt, fl uint32, sp float32, pt [4]float32) {
-						ackCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-						defer cancel()
-						clock, err := b.session.GetClock(ackCtx, &emptypb.Empty{})
-						if err != nil {
-							return
-						}
-						_, _ = b.session.SendPacket(ackCtx, &mod.SendPacketRequest{
-							Opcode:  ackOp,
-							Payload: forceSpeedAckPayload(g, cnt, fl, clock.ClientTimeMs, pt, sp),
-						})
-					}(spec.ackOp, guid, counter, liveFlags, speed, pos)
-				}
+				b.enqueueMovementAck(spec.ackOp, guid, counter, &speed)
 			}
 		}
 		return
@@ -473,43 +558,41 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 	if opcode == 0x0e8 || opcode == 0x0ea {
 		if guid, counter, ok := parseForceRoot(payload); ok && guid == self {
 			applyRoot := opcode == 0x0e8
-			b.rooted = applyRoot
-			ackOp := uint32(0x0eb)
-			ackFlags := uint32(0)
-			if applyRoot {
-				ackOp = 0x0e9
-				ackFlags = 0x00000800 // MOVEMENTFLAG_ROOT
+			if !applyRoot && b.session!=nil && b.rootEligible() && b.validContact(b.rootSupport) && b.rootSupport.vertical && b.action.TryLock() {
+				b.startVerticalRelease(guid,counter,b.rootSupport)
+				return
 			}
-			// b.position is kept live every 25ms by FollowPath; never fall back to stale login serverPosition!
-			pos := b.position
-			if b.session != nil {
-				go func(op uint32, g uint64, cnt, fl uint32, pt [4]float32) {
-					ackCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					defer cancel()
-					clock, err := b.session.GetClock(ackCtx, &emptypb.Empty{})
-					if err != nil {
-						return
-					}
-					_, _ = b.session.SendPacket(ackCtx, &mod.SendPacketRequest{
-						Opcode:  op,
-						Payload: forceRootAckPayload(g, cnt, fl, clock.ClientTimeMs, pt),
-					})
-				}(ackOp, guid, counter, ackFlags, pos)
+			if b.verticalOrders != nil {
+				// The active vertical integrator must bind the ACK to the actual
+				// intermediate height, not the last 25ms sample or destination.
+				select {
+				case b.verticalOrders <- rootOrder{applyRoot, counter}:
+					if applyRoot { b.rootSeq = b.sequence+1; b.rootSupport = nil }
+					return
+				default:
+					b.motionEpoch++ // unexpected overflow: invalidate the arc
+				}
 			}
+			if applyRoot { b.rootSeq = b.sequence+1 }
+			b.applyRootOrder(guid, rootOrder{applyRoot, counter})
 		}
 		return
 	}
 
 	// 4. MSG_MOVE_TELEPORT_ACK (0x0C7): near teleport / Blink / GM summon
 	if opcode == 0x0c7 {
-		if guid, _, flags, pos, ok := parseTeleportPacket(payload); ok && guid == self {
+		if guid, counter, flags, pos, ok := parseTeleportPacket(payload); ok && guid == self {
+			b.motionEpoch++
+			b.ackFall = fallSnapshot{}
+			b.moveFlags = flags
+			if b.rooted { b.moveFlags = (flags &^ maskMoving) | moveRoot }
 			b.position = pos
 			b.positioned = true
 			b.serverPosition = pos
 			b.serverPositionSeq = b.sequence + 1
 			b.serverPositionValid = true
 			if b.session != nil {
-				go func(g uint64, fl uint32) {
+				go func(g uint64, order uint32) {
 					ackCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 					defer cancel()
 					clock, err := b.session.GetClock(ackCtx, &emptypb.Empty{})
@@ -518,9 +601,9 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 					}
 					_, _ = b.session.SendPacket(ackCtx, &mod.SendPacketRequest{
 						Opcode:  0x0c7,
-						Payload: teleportAckPayload(g, fl, clock.ClientTimeMs),
+						Payload: teleportAckPayload(g, order, clock.ClientTimeMs),
 					})
-				}(guid, flags)
+				}(guid, counter)
 			}
 		}
 		return
@@ -530,6 +613,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 	// Sync b.position & b.serverPosition to spline destination and lock FollowPath for durationMs.
 	if opcode == 0x0dd {
 		if guid, dest, faceAngle, hasFace, durationMs, ok := parseSelfMonsterMove(payload); ok && guid == self {
+			b.motionEpoch++
+			b.ackFall = fallSnapshot{}
 			pos := b.position
 			pos[0], pos[1], pos[2] = dest[0], dest[1], dest[2]
 			if hasFace {
@@ -556,6 +641,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 	// Server disables/restores client movement authority during Fear/Confuse/Charm/BG lock.
 	if opcode == 0x159 {
 		if guid, allowMove, ok := parseClientControlUpdate(payload); ok && guid == self {
+			b.motionEpoch++
 			b.clientControlDisabled = !allowMove
 		}
 		return
@@ -565,6 +651,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 	// AzerothCore Player.cpp:1561-1595, MovementHandler.cpp:45-126.
 	if opcode == 0x03f {
 		if _, ok := parseTransferPending(payload); ok {
+			b.motionEpoch++
 			b.transferPending = true
 		}
 		return
@@ -575,6 +662,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 	}
 	if opcode == 0x03e {
 		if mapID, pos, ok := parseNewWorld(payload); ok {
+			b.motionEpoch++
+			b.ackFall = fallSnapshot{}
 			b.currentMapID = mapID
 			b.position = pos
 			b.positioned = true
@@ -602,4 +691,20 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		}
 		return
 	}
+}
+
+// Caller holds mu. The vertical integrator also hands back orders arriving
+// during the landing send, so they cannot disappear at the RPC boundary.
+func (b *bridge) applyRootOrder(guid uint64, order rootOrder) {
+	b.rooted = order.apply
+	ackOp := uint32(0x0eb)
+	if order.apply {
+		ackOp = 0x0e9
+		b.moveFlags = (b.moveFlags &^ maskMoving) | moveRoot
+		b.ackFall = fallSnapshot{}
+	} else {
+		b.moveFlags &^= moveRoot
+	}
+	b.enqueueMovementAck(ackOp, guid, order.counter, nil)
+	b.rootSupport = nil
 }

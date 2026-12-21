@@ -208,6 +208,35 @@ class PureNetworkBackend:
         self._stream_high_water = max(getattr(self, '_stream_high_water', 0), estimate)
         return self._stream_high_water
 
+    def _root_support_proof(self, request):
+        """Confirm dry contact or a short unobstructed vertical column at rooted XYZ."""
+        solver = getattr(self, 'surface_solver', None)
+        if not request or not solver or getattr(self, 'on_transport', False):
+            return None
+        map_id = int(request.get('mapId', 0))
+        seq = int(request.get('sequence', 0))
+        xyz = request.get('xyz') or []
+        if (not 0 < seq <= self.cursor or len(xyz) != 3 or not all(map(math.isfinite, xyz))
+                or self.current_map_id != map_id or solver.map_id != map_id
+                or not solver.surface.terrain or not solver.surface.vmap):
+            return None
+        sample = solver.surface.sample_batch([tuple(xyz)])[0]
+        if sample.ground_z is not None and .5 < xyz[2]-sample.ground_z < 3.5:
+            floor = sample.ground_z
+            base = (*xyz[:2],floor)
+            hit = solver.surface.sample_batch([base])[0]
+            if (hit.source=='map' and hit.water_depth==0 and abs(hit.z-floor)<=.005
+                    and 0<=hit.slope_deg<=solver.max_climb_slope_deg
+                    and (sample.vmap_z is None or sample.vmap_z < floor)
+                    and solver.surface.line_of_sight(base,xyz,eye_height=.01,target_height=0,use_cache=False) is True):
+                return dict(sequence=str(seq),mapId=map_id,xyz=xyz,floorZ=floor,verticalClear=True)
+            return None
+        if (sample.source not in ('map','vmap') or sample.water_depth != 0
+                or not 0 <= sample.slope_deg <= solver.max_climb_slope_deg
+                or not abs(sample.z - xyz[2]) <= .005):
+            return None
+        return dict(sequence=str(seq), mapId=map_id, xyz=xyz, floorZ=sample.z)
+
     def defer_checkpoint(self):
         """Context manager suppressing non-forced packet checkpoint disk I/O during latency-sensitive dispatch."""
         backend = self
@@ -250,11 +279,16 @@ class PureNetworkBackend:
     @timed_operation('receive_decode_checkpoint')
     def drain(self):
         process_evidence = session_process_evidence(self.session)
+        settled_unroot = None
         cursor_before_poll = self.cursor
         caught_up = False
         try:
             for _ in range(32):
-                reply = self.rpc('bridge.poll', {'after': str(self.cursor), 'limit': 128})
+                params = {'after': str(self.cursor), 'limit': 128}
+                proof = self._root_support_proof(getattr(self, '_root_support_request', None))
+                if proof is not None:
+                    params['support'] = proof
+                reply = self.rpc('bridge.poll', params)
                 if 'error' in reply:
                     raise RuntimeError('bridge poll failed; cached world state is unusable')
                 body = reply['result']
@@ -263,6 +297,9 @@ class PureNetworkBackend:
                 if self.session_id and body['sessionId'] != self.session_id:
                     raise RuntimeError('session mismatch')
                 self.session_id = body['sessionId']
+                self._root_support_request = body.get('rootedAt')
+                if body.get('settledUnroot'):
+                    settled_unroot = (int(body['settledUnroot']), body['settledXyz'])
                 for packet in body.get('packets', []):
                     sequence = int(packet['sequence'])
                     if sequence != self.cursor + 1:
@@ -403,7 +440,20 @@ class PureNetworkBackend:
                     unrooted_now = True
                     last_ur_seq = ev_seq
         self._last_unroot_event_seq = last_ur_seq
-        if unrooted_now and not getattr(self, '_settling_unroot_fall', False):
+        if (settled_unroot and unrooted_now and settled_unroot[0]==last_ur_seq
+                and last_ur_seq > max(last_nw_seq,last_tp_seq)):
+            xyz = settled_unroot[1]
+            if len(xyz)!=3 or not all(map(math.isfinite,xyz)):
+                raise RuntimeError('invalid vertical release endpoint')
+            self.submitted_position = list(xyz)
+            self.fall_state = None
+            unrooted_now = False  # already settled by the Bridge; never replay the fall
+        # A confirmed flying hover survives root removal (Asq air01 #829).
+        # CAN_FLY alone is not proof of flight. Never resume a superseded fall.
+        if (unrooted_now and not body.get('flightHover') and not self.transfer_pending
+                and not self.control_state.get('rooted') and not self.control_state.get('client_control_disabled')
+                and last_ur_seq > max(last_nw_seq,last_tp_seq)
+                and not getattr(self, '_settling_unroot_fall', False)):
             solver = getattr(self, 'surface_solver', None)
             cur = self.submitted_position or self.observed_position
             if solver is not None and hasattr(solver, 'surface') and hasattr(solver, 'solve_fall_segment') and cur and len(cur) >= 3:
@@ -435,12 +485,17 @@ class PureNetworkBackend:
                                 fall_flags=vfall,
                                 target_length=50.0,
                             )
+                            offset = 0
                             for sc_pts, sc_swim, sc_fall, _, _ in subchunks:
+                                arc = steps[offset:offset+len(sc_pts)]
+                                offset += len(sc_pts)
                                 sc_params = {'points': sc_pts, 'run': True}
                                 if any(sc_swim):
                                     sc_params['swimSegments'] = sc_swim
                                 if any(sc_fall):
                                     sc_params['fallSegments'] = sc_fall
+                                    sc_params['fallStepMs'] = [s['step_ms'] for s in arc]
+                                    sc_params['fallZspeeds'] = [-s['vz'] if s['falling'] else 0.0 for s in arc]
                                 rep = self.rpc('bridge.follow_path', sc_params)
                                 if 'error' in rep:
                                     break
@@ -756,7 +811,7 @@ class PureNetworkBackend:
         'points': len(points), 'run': run, 'actual_motion_confirmed': False})
     def _send_path(self, points, run=False, contact_stop=False, *,
                    pre_solved=False, swim_segments=None, fall_segments=None,
-                   end_fall_state=None):
+                   end_fall_state=None, fall_step_ms=None, fall_zspeeds=None):
         '''Send densified points in bridge-sized chunks without cutting mid-fall.'''
         from agent_wow_surface import (
             chunk_solved_path,
@@ -810,6 +865,10 @@ class PureNetworkBackend:
             points = solved.points
             swim_flags = list(solved.swim_segments)
             fall_flags = list(solved.fall_segments)
+            fall_step_ms = solved.fall_step_ms
+            fall_zspeeds = solved.fall_zspeeds
+        if any(values and len(values) != len(points) for values in (fall_step_ms, fall_zspeeds)):
+            return [], 'fall metadata does not match path length'
         self.last_solved_points = list(points)
         self.last_solved_had_fall = bool(fall_flags and any(fall_flags))
         self.last_solved_endpoint = (
@@ -828,7 +887,10 @@ class PureNetworkBackend:
             target_length=(7.0 if contact_stop else 30.0),
         )
         replies = []
+        offset = 0
         for points_chunk, swim_chunk, fall_chunk, chunk_len2d, chunk_len3d in chunks:
+            span = slice(offset, offset+len(points_chunk))
+            offset = span.stop
             has_fall = bool(fall_chunk and any(fall_chunk))
             if (chunk_len3d if has_fall else chunk_len2d) < 0.05:
                 continue
@@ -837,6 +899,10 @@ class PureNetworkBackend:
                 rpc_params['swimSegments'] = swim_chunk
             if has_fall:
                 rpc_params['fallSegments'] = fall_chunk
+                if fall_step_ms:
+                    rpc_params['fallStepMs'] = fall_step_ms[span]
+                if fall_zspeeds:
+                    rpc_params['fallZspeeds'] = fall_zspeeds[span]
             reply = self.rpc('bridge.follow_path', rpc_params)
             replies.append(reply)
             if 'error' in reply:

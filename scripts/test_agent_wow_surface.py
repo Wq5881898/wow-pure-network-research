@@ -132,6 +132,11 @@ class SurfaceMotionSolverUnitTests(unittest.TestCase):
         self.assertAlmostEqual(solved.points[0]['z'], 39.144, places=3)
         self.assertEqual(solved.sources, ['fallback_nav'])
 
+    def test_fall_rejects_navigation_height_without_a_physical_floor(self):
+        solver = MotionSolver(SurfaceProvider(map_id=1))
+        with self.assertRaisesRegex(ValueError, 'unverified navigation height'):
+            solver.solve_fall_segment([0, 0, 10], [0, 0, 8])
+
     def test_phase2_gravity_ledge_drop_parabolic_landing_no_penetration(self):
         provider = SurfaceProvider(map_id=1)
         # Ledge at z=20.0 drops sharply to ground at z=16.0 over 0.8 yd horizontal
@@ -519,6 +524,12 @@ class RealAzerothCoreSurfaceTests(unittest.TestCase):
         land = j.events[-1]
         self.assertEqual(land['kind'], 'fall_land')
         self.assertGreater(land.get('slid_steps', 0), 0)
+        self.assertEqual(sum(j.fall_step_ms), land['fall_time_ms'])
+        for i, mode in enumerate(j.states[:-1]):
+            if mode == 'sliding':
+                dx = j.points[i+1]['x'] - j.points[i]['x']
+                dy = j.points[i+1]['y'] - j.points[i]['y']
+                self.assertLessEqual(math.hypot(dx, dy)*1000 / j.fall_step_ms[i+1], 14.001)
         end = j.points[-1]
         t_end = self.solver.surface.terrain.terrain_sample(end['x'], end['y'])
         self.assertIsNotNone(t_end)

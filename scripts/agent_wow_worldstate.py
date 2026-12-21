@@ -256,8 +256,9 @@ def movement(r):
         mf, extra, clock = r.u32(), r.u16(), r.u32()
         result.update(position_xyzo=r.floats(4), movement_flags=mf, movement_clock=clock)
         if mf & 0x200:
-            r.guid(); r.take(16+4+1)
-            if extra & 0x400: r.take(4)
+            ride = dict(guid=r.guid(), local_xyzo=r.floats(4), time=r.u32(), seat=r.unpack('b')[0])
+            if extra & 0x400: ride['time2'] = r.u32()
+            result['transport'] = ride
         if mf & 0x2200000 or extra & 0x20: r.take(4)
         r.take(4)
         if mf & 0x1000: r.take(16)
@@ -285,7 +286,7 @@ def movement(r):
     if flags & 8: r.take(4)
     if flags & 0x10: r.take(4)
     if flags & 4: result["victim_guid"] = r.guid()
-    if flags & 2: r.take(4)
+    if flags & 2: result['transport_progress_ms'] = r.u32()
     if flags & 0x80: r.take(8)
     if flags & 0x200: r.take(8)
     return result
@@ -657,7 +658,9 @@ def summarize(obj):
         out["disable_move"] = bool(uf & UNIT_FLAG_DISABLE_MOVE)
         out["taxi_flight"] = bool(uf & UNIT_FLAG_TAXI_FLIGHT)
         out["possessed"] = bool(uf & UNIT_FLAG_POSSESSED)
-        out["rooted"] = bool(obj.get("force_rooted")) or bool(mv_flags & MOVEMENTFLAG_ROOT)
+        # A later explicit unroot supersedes the cached movement snapshot.
+        # New movement flags retire this override at the update boundary below.
+        out["rooted"] = bool(obj.get("force_rooted", mv_flags & MOVEMENTFLAG_ROOT))
         out["client_control_disabled"] = bool(obj.get("client_control_disabled"))
         out["crowd_controlled"] = bool(uf & UNIT_FLAG_CROWD_CONTROLLED_MASK)
         out["active_cast"] = obj.get("active_cast")
@@ -825,14 +828,22 @@ def replay(trace, _resume=None):
                         if sp_guid in objects:
                             objects[sp_guid].setdefault('speeds_live', {})['swim' if op == 0x0e6 else 'walk'] = sp_val
                 events.append(ev);decoded=[]
+            elif op in (0x343,0x344):
+                # Permission order only; not evidence that the player is airborne.
+                reader = Reader(data)
+                guid, counter = reader.guid(), reader.u32()
+                reader.end()
+                events.append(dict(sequence=seq, kind='flight_permission', guid=guid,
+                                   counter=counter, enabled=op == 0x343, opcode=op))
+                decoded=[]
             elif op in (0x0e8,0x0ea):
                 ev = {'sequence':seq,'kind':'force_root' if op == 0x0e8 else 'force_unroot','opcode':op,'payload_base64':base64.b64encode(data).decode()}
-                try:
-                    ev['guid'] = Reader(data).guid()
-                    if ev['guid'] in objects:
-                        objects[ev['guid']]['force_rooted'] = (op == 0x0e8)
-                except (DecodeError, ValueError, struct.error):
-                    pass
+                root_reader = Reader(data)
+                ev['guid'] = root_reader.guid()
+                ev['counter'] = root_reader.u32()
+                root_reader.end()
+                if ev['guid'] in objects:
+                    objects[ev['guid']]['force_rooted'] = (op == 0x0e8)
                 events.append(ev);decoded=[]
             elif op == 0x0c7:
                 ev = {'sequence':seq,'kind':'teleport_ack','opcode':op,'payload_base64':base64.b64encode(data).decode()}
@@ -926,7 +937,10 @@ def replay(trace, _resume=None):
                     if "59" in e.get("fields", {}):
                         obj['combat_flag_sequence'] = seq
                         obj['combat_flag_packet_ms'] = packet.get('monotonic_ms')
-                    if "movement" in e: obj["movement"] = e["movement"]
+                if "movement" in e:
+                    obj["movement"] = e["movement"]
+                    if 'movement_flags' in e['movement']:
+                        obj.pop('force_rooted', None)
                     obj["last_seq"] = seq
                 events.append({"sequence": seq, **e})
         except (ValueError, struct.error) as exc:

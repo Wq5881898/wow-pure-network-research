@@ -51,12 +51,23 @@ type bridge struct {
   swimBackSpeed float32
   flightSpeed float32
   rooted bool
+  rootSeq uint64
+  rootSupport *rootContact
+  release *verticalRelease // mu-protected; one owner across a root → unroot transition
+  verticalOrders chan rootOrder // Only while a verified vertical arc owns control, protected by mu.
   clientControlDisabled bool // SMSG_CLIENT_CONTROL_UPDATE (0x159) allowMove==0 (Fear/Confuse/Charm/BG lock).
   transferPending bool // SMSG_TRANSFER_PENDING (0x03F) active until SMSG_NEW_WORLD (0x03E) or SMSG_TRANSFER_ABORTED (0x040).
   currentMapID uint32
   chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
+  ackFall fallSnapshot // Same mu-protected sample as position and moveFlags, never read action-owned integrator fields from OnPacket.
+  ackTail chan struct{} // FIFO for position-bearing ACKs; protected by mu.
+  motionEpoch uint64 // Invalidate delayed replies across a relocation or transfer.
+  motion *motionCapture // Per FollowPath call, serialized by action.
   pathSwimming bool // Protected by action; persists across bounded path calls.
+  fallClientStart uint32 // Clock of the first submitted fall frame, including across chunks.
+  fallClientElapsed uint32
+  shoreContact *[3]float32 // single-use, independently checked shallow support (action lock)
   pathFalling bool // Protected by action; persists across bounded path calls while airborne.
   fallStart time.Time
   fallLastStep time.Time
@@ -93,6 +104,7 @@ func movementPayload(guid uint64, flags, clock uint32,p [4]float32)[]byte{
 func(b *bridge) Step(ctx context.Context,r *api.StepRequest)(*api.StepResponse,error){
  if math.IsNaN(float64(r.Distance))||math.IsInf(float64(r.Distance),0)||r.Distance<=0||r.Distance>1{return nil,status.Error(codes.InvalidArgument,"distance must be finite and in (0,1] yards")}
  b.action.Lock();defer b.action.Unlock()
+ if b.pathFalling || b.isMovementBlocked(){return nil,status.Error(codes.FailedPrecondition,"step requires resolved movement")}
  b.mu.Lock();p:=b.position;ready:=b.positioned;b.positioned=false;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required; reconnect before another step")}
  guid,err:=strconv.ParseUint(b.guid,10,64);if err!=nil{return nil,err}
@@ -135,17 +147,34 @@ func(b *bridge) OnPacket(_ context.Context,p *mod.WorldPacket)(*emptypb.Empty,er
  return &emptypb.Empty{},nil
 }
 
-func(b *bridge) Poll(_ context.Context,r *api.PollRequest)(*api.PollResponse,error){
+func(b *bridge) Poll(ctx context.Context,r *api.PollRequest)(*api.PollResponse,error){
  limit:=r.Limit;if limit==0{limit=64};if limit>128{return nil,status.Error(codes.InvalidArgument,"limit exceeds 128")}
- b.mu.Lock();defer b.mu.Unlock()
+ b.mu.Lock()
+ for b.release!=nil && b.release.done!=nil {
+  done:=b.release.done
+  b.mu.Unlock()
+  select {case <-ctx.Done():return nil,ctx.Err();case <-done:}
+  b.mu.Lock()
+ }
+ defer b.mu.Unlock()
  if r.After>b.sequence{return nil,status.Error(codes.InvalidArgument,"cursor is ahead of stream")}
  first:=b.sequence+1;if len(b.packets)>0{first=b.packets[0].Sequence}
- out:=&api.PollResponse{SessionId:b.sessionID,SelfGuid:b.guid,FirstSequence:first,LastSequence:b.sequence,Gap:r.After<first-1,Dropped:b.dropped}
+  out:=&api.PollResponse{SessionId:b.sessionID,SelfGuid:b.guid,FirstSequence:first,LastSequence:b.sequence,Gap:r.After<first-1,Dropped:b.dropped}
+ out.FlightHover=b.positioned && !b.transferPending && !b.clientControlDisabled && b.moveFlags &^ moveRoot == flightPermit|moveFlying
+ if !out.Gap && b.rootEligible() {
+  out.RootedAt=&api.RootSupport{Sequence:b.rootSeq,MapId:b.currentMapID,Xyz:append([]float32(nil),b.position[:3]...)}
+  if s:=r.Support;s!=nil && s.FloorZ!=nil && s.Sequence==b.rootSeq && r.After>=s.Sequence && s.MapId==b.currentMapID && len(s.Xyz)==3 {
+    b.confirmRootContact(s.Sequence,s.MapId,[3]float32{s.Xyz[0],s.Xyz[1],s.Xyz[2]},*s.FloorZ,s.VerticalClear)
+  }
+ }
  size:=0
  for _,p:=range b.packets{
   if p.Sequence<=r.After{continue}
   if len(out.Packets)>=int(limit)||size+len(p.Payload)>1<<20{break}
   out.Packets=append(out.Packets,proto.Clone(p).(*api.Packet));size+=len(p.Payload)
+ }
+ if v:=b.release;v!=nil && v.err==nil && v.epoch==b.motionEpoch && v.seq>r.After && len(out.Packets)>0 && out.Packets[len(out.Packets)-1].Sequence>=v.seq {
+  out.SettledUnroot=v.seq;out.SettledXyz=append([]float32(nil),v.xyz[:]...)
  }
  return out,nil
 }

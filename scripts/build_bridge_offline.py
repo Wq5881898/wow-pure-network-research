@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--core', type=Path, default=Path.home() / 'wow-research/agent-wow')
+    parser.add_argument('--asq-root-test', action='store_true', help='Include the isolated, single-use Asq root probe')
     args = parser.parse_args()
     output, core = args.output.resolve(), args.core.resolve()
     if not output.parent.is_dir() or output.exists() or not (core / 'go.mod').is_file():
@@ -23,6 +24,24 @@ def main():
     for path in source.iterdir():
         if path.is_file():
             shutil.copy2(path, output / path.name)
+    if args.asq_root_test:
+        harness = source.parents[1] / 'tools/asq_root'
+        shutil.copy2(harness/'probe.go', output/'probe.go')
+        shutil.copy2(harness/'coast.go', output/'coast.go')
+        shutil.copy2(harness/'lift.go', output/'lift.go')
+        shutil.copy2(harness/'probe_test.go', output/'probe_test.go')
+        for filename, marker, addition in (
+            ('module.proto', 'service Bridge {', '  rpc AsqRootTest(AsqTestRequest) returns (StepResponse);'),
+            ('module.yaml', '\nrpc:', '  asq_root_test: /research.bridge.v1.Bridge/AsqRootTest'),
+            ('module.yaml', '\npackets:', '  SMSG_MOVE_SET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket\n  SMSG_MOVE_UNSET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket'),
+        ):
+            path = output / filename
+            text = path.read_text(encoding='utf-8')
+            if text.count(marker) != 1:
+                raise RuntimeError('unexpected bridge service declaration')
+            path.write_text(text.replace(marker, marker+'\n'+addition), encoding='utf-8')
+        with (output/'module.proto').open('a', encoding='utf-8') as stream:
+            stream.write('\nmessage AsqTestRequest { string phase = 1; optional float floor_z = 2; repeated float support_xy = 3; uint64 lift_guid = 4; uint64 lift_seq = 5; uint32 progress_ms = 6; repeated float base = 7; }\n')
     tools = output / 'tools'
     tools.mkdir()
     env = {**os.environ, 'GOPROXY': 'https://goproxy.cn,direct', 'CGO_ENABLED': '0',

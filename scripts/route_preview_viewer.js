@@ -2,13 +2,18 @@ import * as T from 'three';
 import {OrbitControls} from '/OrbitControls.js';
 
 const $ = id => document.getElementById(id);
-const area=new URLSearchParams(location.search).get('region');
-const regionMaps=new Map([['north','winter'],['everlook','winter'],['south','winter'],['overview','winter'],['dustwallow','dustwallow'],['brackenwall','dustwallow'],['tanaris','tanaris'],['gadgetzan','tanaris'],['azshara','azshara'],['valormok','azshara'],['bearshead','azshara']]);
-const mapNames={winter:'冬泉谷',dustwallow:'尘泥沼泽',tanaris:'塔纳利斯',azshara:'艾萨拉',stranglethorn:'荆棘谷',duskwood:'暮色森林',westfall:'西部荒野',barrens:'贫瘠之地',ashenvale:'灰谷',elwynn:'艾尔文森林',durotar:'杜隆塔尔',stormwind:'暴风城',orgrimmar:'奥格瑞玛'};
-for(const zone of ['stranglethorn','duskwood','westfall','barrens','ashenvale','elwynn','durotar','stormwind','orgrimmar'])regionMaps.set(zone,zone);
-const mapForRegion=region=>regionMaps.get(region)??null;
-regionMaps.set('stranglethorn-north','stranglethorn');
+const legacySources=new Map([['north','winterspring-north'],['everlook','winterspring-everlook'],['south','winterspring-south'],['overview','winterspring']]);
+const canonicalSource=source=>legacySources.get(source)??source;
+const area=canonicalSource(new URLSearchParams(location.search).get('region'));
+const mapNames={winterspring:'冬泉谷',dustwallow:'尘泥沼泽',tanaris:'塔纳利斯',azshara:'艾萨拉',stranglethorn:'荆棘谷',duskwood:'暮色森林',westfall:'西部荒野','western-plaguelands':'西瘟疫之地',barrens:'贫瘠之地',ashenvale:'灰谷',elwynn:'艾尔文森林',durotar:'杜隆塔尔',stormwind:'暴风城',orgrimmar:'奥格瑞玛'};
+const regionMaps=new Map(Object.keys(mapNames).map(map=>[map,map]));
+for(const [map,sources] of Object.entries({winterspring:['winterspring-north','winterspring-everlook','winterspring-south'],dustwallow:['brackenwall'],tanaris:['gadgetzan'],azshara:['valormok','bearshead'],stranglethorn:['stranglethorn-north']}))for(const source of sources)regionMaps.set(source,map);
+const mapForRegion=region=>regionMaps.get(canonicalSource(region))??null;
 const selectedMap=()=>mapForRegion($('region').value);
+function readMapStorage(prefix,suffix=''){
+    const map=selectedMap(),value=localStorage.getItem(prefix+map+suffix);
+    return value??(map==='winterspring'?localStorage.getItem(prefix+'winter'+suffix):null);
+}
 const route=[];
 function updateRouteCheckButton(){const button=$('run');button.hidden=!loadedBounds||!edges.length;button.disabled=button.hidden||checking}
 const world = ([x,y,z]) => new T.Vector3(-y-4710,z-660,7440-x);
@@ -94,7 +99,7 @@ const terrainGroup=new T.Group();scene.add(terrainGroup);
 $('terrain').onchange=()=>{terrainGroup.visible=$('terrain').checked;invalidate()};
 const overlayGroup=new T.Group();scene.add(overlayGroup);
 let overlayGrid=null, overlayRevision=0, overlayImage=null, overlayClicks=[];
-const defaultWinterOverlay={src:'/winter-map.png',a:[6908.895,-4808.52,266,197],b:[7626.088,-4296.3726,157,64]};
+const defaultOverlays={winterspring:{src:'/winterspring-map.png',a:[6908.895,-4808.52,266,197],b:[7626.088,-4296.3726,157,64]}};
 function clearOverlay(){overlayRevision++;overlayGrid=null;for(const mesh of overlayGroup.children)mesh.material.map.dispose();unload(overlayGroup)}
 function overlayProjection({a,b}){
     const sx=(a[1]-b[1])/(b[2]-a[2]),sy=(a[0]-b[0])/(b[3]-a[3]);
@@ -105,8 +110,8 @@ function refreshOverlay(){
     const rev=++overlayRevision,grid=overlayGrid;
     for(const mesh of overlayGroup.children)mesh.material.map.dispose();unload(overlayGroup);
     if(!$('mapTexture').checked||!grid||!selectedMap()){invalidate();return}
-    let config;try{config=JSON.parse(localStorage.getItem('route-overlay:'+selectedMap())||'null')}catch{}
-    config??=selectedMap()==='winter'?defaultWinterOverlay:null;
+    let config;try{config=JSON.parse(readMapStorage('route-overlay:')||'null')}catch{}
+    config??=defaultOverlays[selectedMap()];
     if(!config){$('overlayStatus').textContent='该地图还没有配准底图，请上传截图。';invalidate();return}
     const image=new Image();
     image.onload=()=>{if(rev!==overlayRevision)return;try{
@@ -206,6 +211,7 @@ function terrainMesh({x,y,step,rows,cells}){
 
 const modelGroup=new T.Group();scene.add(modelGroup);
 let landing=false, overview=null, loadedBounds=null, press=null;
+let collisionReady=false;
 let gpsPointer=null, lastGpsRay=-Infinity, gpsTimer;
 const gpsHud=$('gpsHud'), gpsRay=new T.Raycaster();
 function surfaceAt(clientX,clientY,inspect=false){
@@ -214,7 +220,17 @@ function surfaceAt(clientX,clientY,inspect=false){
     gpsRay.setFromCamera(new T.Vector2((clientX-r.left)/r.width*2-1,1-(clientY-r.top)/r.height*2),camera);
     return gpsRay.intersectObjects([terrainGroup,modelGroup].filter(g=>g.visible),true).find(h=>h.face&&(inspect||isSelectableSurface(h)));
 }
-function isSelectableSurface(hit){return hit.face.normal.clone().transformDirection(hit.object.isInstancedMesh?instanceMatrix(hit):hit.object.matrixWorld).y>.45}
+function surfaceUp(hit){return hit.face.normal.clone().transformDirection(hit.object.isInstancedMesh?instanceMatrix(hit):hit.object.matrixWorld).y}
+function isSelectableSurface(hit){return surfaceUp(hit)>.45}
+const eyeGroundRay=new T.Raycaster(undefined,new T.Vector3(0,-1,0));
+function eyeGroundPoint(){
+    if(!loadedBounds||!collisionReady)return null;
+    eyeGroundRay.ray.origin.copy(camera.position);
+    // Visibility toggles only affect display, not what can catch a vertical drop.
+    terrainGroup.updateMatrixWorld(true);modelGroup.updateMatrixWorld(true);
+    const hit=eyeGroundRay.intersectObjects([terrainGroup,modelGroup],true).find(h=>h.face&&surfaceUp(h)>1e-6);
+    return hit?worldXYZ(hit.point):null;
+}
 const cellSlopeText=cell=>cell?`\n地形格平均坡度 ${cell[0].toFixed(1)}°${cell[1]?' · 水域':''}`:'';
 function updateGpsHud(){
     if(overview){const p=worldXYZ(camera.position);gpsHud.hidden=false;gpsHud.style.left='10px';gpsHud.style.top='10px';
@@ -280,7 +296,7 @@ function walk(time){if(!overview)return;const dt=Math.min(.05,Math.max(0,(time-l
 }
 function exitEye(){if(!overview)return;if(recording)finishEyeTrack();const old=overview;overview=null;stopLook();keys.clear();cancelAnimationFrame(eyeFrame);camera.position.copy(old.position);camera.zoom=old.zoom;camera.updateProjectionMatrix();controls.target.copy(old.target);controls.enabled=true;controls.update();$('exitEye').hidden=$('eyeTools').hidden=true;for(const id of ['land','reset','fit','closer','farther','continent','zone','region','goGps'])$(id).disabled=id==='fit'&&!route.length;$('navigationHint').textContent='已返回地图预览。';invalidate()}
 $('exitEye').onclick=exitEye;
-function markEye(){if(!overview||checking)return;addWaypoint(eyeFoot());$('recordStatus').textContent=`已记录脚位点 #${route.length}`}
+function markEye(){if(!overview||checking)return;const point=eyeGroundPoint();if(!point){$('recordStatus').textContent=collisionReady?'正下方没有可落脚的表面，未打点。':'碰撞数据尚未就绪，未打点。';return}addWaypoint(point);$('recordStatus').textContent=`已记录贴地点 #${route.length}`}
 function finishEyeTrack(){stopTrack();$('eyeRecord').textContent='开始录制 (R)'}
 function toggleEyeTrack(){if(!overview||checking)return;if(recording){finishEyeTrack();return}startTrack();$('eyeRecord').textContent='停止录制 (R)'}
 $('eyeMark').onclick=markEye;$('eyeRecord').onclick=toggleEyeTrack;
@@ -513,11 +529,15 @@ function addWaypoint(xyz,linkPrevious=false){
     draftChanged();
 }
 function selectEdge(i){selectWaypoint(-1);edgeIndex=i;positionEdges();$('edgeHint').textContent=`已选线段 #${edges[i][0]+1} → #${edges[i][1]+1} · 拖动端点可换接路点`;invalidate()}
-function reconnectEdge(index,end,target){
+function canReconnectEdge(index,end,target){
     const edge=edges[index];
     if(!edge||!(end===0||end===1)||!route[target]||edge.includes(target))return false;
     const next=[...edge];next[end]=target;
-    if(edges.some(([a,b],i)=>i!==index&&a===next[0]&&b===next[1]))return false;
+    return !edges.some(([a,b],i)=>i!==index&&a===next[0]&&b===next[1]);
+}
+function reconnectEdge(index,end,target){
+    if(!canReconnectEdge(index,end,target))return false;
+    const edge=edges[index];
     edge[end]=target; // Preserve the identity of the closing edge for export and undo.
     draftChanged();selectEdge(index);$('edgeHint').textContent=`已重接 #${edge[0]+1} → #${edge[1]+1}`;return true;
 }
@@ -525,10 +545,26 @@ function rebuildEdgePicker(){
     edgeLabels=edges.map(([a,b])=>({a:world(route[a]).add(new T.Vector3(0,.55,0)),b:world(route[b]).add(new T.Vector3(0,.55,0))}));
 }
 function positionEdges(){const svg=$('edgeOverlay'),edge=edgeLabels[edgeIndex],r=$('view').getBoundingClientRect();
-    const reconnect=waypointDrag?.moved?waypointDrag.reconnect:menuLink?.reconnect;
-    const projected=edge&&reconnect?.edge!==edgeIndex&&lookPointer===null&&!lookPending?projectMapEdge(edge,r):null;
+    const drag=waypointDrag?.moved&&waypointDrag.reconnect?.edge===edgeIndex?waypointDrag:null;
+    let projected=null,dashed=false;
+    if(edge&&lookPointer===null&&!lookPending&&menuLink?.reconnect?.edge!==edgeIndex){
+        if(!drag)projected=projectMapEdge(edge,r);
+        else{
+            const {end}=drag.reconnect;
+            const fixed=end===0?edge.b:edge.a;
+            if(!checking&&canReconnectEdge(edgeIndex,end,drag.target)){
+                const target=waypointLabels[drag.target].point.clone().add(new T.Vector3(0,.55,0));
+                projected=projectMapEdge(end===0?{a:target,b:fixed}:{a:fixed,b:target},r);
+            }else{
+                const anchor=projectOnMap(edgeDisplayPoint(fixed),r);
+                if(anchor)projected=[anchor,[drag.pointer[0]-r.left,drag.pointer[1]-r.top]];
+                dashed=true;
+            }
+        }
+    }
     svg.style.display=projected?'block':'none';if(!projected)return;svg.hidden=false;
     const [a,b]=projected;
+    if(dashed)selectedEdgeStroke.setAttribute('stroke-dasharray','16 18');else selectedEdgeStroke.removeAttribute('stroke-dasharray');
     for(const [key,value] of Object.entries({x1:a[0],y1:a[1],x2:b[0],y2:b[1]}))svg.firstElementChild.setAttribute(key,value);
 }
 function removeEdge(index){const [edge]=edges.splice(index,1);if(edge===closing){closing=null;loop=false}clearEdgePick();draftChanged()}
@@ -587,8 +623,7 @@ function openRouteMenu(x,y,target=null){
     routeMenu.hidden=false;routeMenu.style.left=`${Math.max(0,Math.min(x-r.left,r.width-routeMenu.offsetWidth))}px`;routeMenu.style.top=`${Math.max(0,Math.min(y-r.top,r.height-routeMenu.offsetHeight))}px`;
 }
 function positionLinkPreview(){
-    const drag=waypointDrag?.moved&&waypointDrag.reconnect?waypointDrag:null;
-    const link=drag?{from:edges[drag.reconnect.edge][1-drag.reconnect.end],x:drag.pointer[0],y:drag.pointer[1]}:menuLink;
+    const link=menuLink;
     const visible=!!link&&lookPointer===null&&!lookPending;linkPreview.style.display=visible?'block':'none';if(!visible)return;
     const r=mapView.getBoundingClientRect(),p=projectOnMap(waypointLabels[link.from].point.clone().add(new T.Vector3(0,overview?ROUTE_DISPLAY_LIFT:.65,0)),r),line=linkPreview.firstElementChild;
     line.style.display=p?'':'none';if(!p)return;
@@ -625,11 +660,30 @@ mapView.addEventListener('click',e=>{if(!menuLink||routeMenu.contains(e.target))
 document.addEventListener('pointerdown',e=>{if(!routeMenu.contains(e.target))closeRouteMenu()});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeRouteMenu();if(menuLink){cancelMenuLink();$('edgeHint').textContent='已取消连线。'}}});
 let recording=null;
-function eyeFoot(){const p=worldXYZ(camera.position);p[2]-=1.7;return p.map(v=>Number(v.toFixed(3)))}
-function startTrack(){recording={points:[eyeFoot()],last:performance.now()};$('recordStatus').textContent='● 正在记录轨迹，按 R 停止。'}
-function sampleTrack(time,force=false){if(!recording||(!force&&time-recording.last<200))return;recording.last=time;const point=eyeFoot();if(dist(point,recording.points.at(-1))>=(force ? .05 : .5))recording.points.push(point);if(!force&&recording.points.length>=4000)finishEyeTrack()}
-function stopTrack(){if(!recording)return;sampleTrack(performance.now(),true);const {points}=recording;recording=null;const start=route.length;route.push(...points);for(let i=1;i<points.length;i++)edges.push([start+i-1,start+i]);draftChanged();$('recordStatus').textContent=`已保存轨迹：${points.length} 个采样点。`}
-const storageKey=()=>`route-preview-draft:v1:${selectedMap()}`;
+function startTrack(){recording={points:[],breaks:new Set(),gap:false,last:-Infinity};sampleTrack(performance.now())}
+function sampleTrack(time,force=false){
+    if(!recording||recording.points.length>=4000||(!force&&time-recording.last<200))return;
+    recording.last=time;
+    const {points,breaks}=recording,point=eyeGroundPoint();
+    if(!point){recording.gap=true;$('recordStatus').textContent=collisionReady?'● 录制中：正下方没有落点，跳过此处。':'● 录制中：等待碰撞数据。';return}
+    const previous=points.at(-1);
+    if(!previous||recording.gap||dist(point,previous)>=(force ? .05 : .5)){
+        if(recording.gap)breaks.add(points.length);
+        points.push(point.map(v=>Number(v.toFixed(3))));recording.gap=false;
+    }
+    $('recordStatus').textContent='● 正在记录贴地轨迹，按 R 停止。';
+    if(!force&&points.length>=4000)finishEyeTrack();
+}
+function stopTrack(){
+    if(!recording)return;
+    sampleTrack(performance.now(),true);const {points,breaks}=recording;recording=null;
+    if(!points.length){$('recordStatus').textContent='没有采到有效落点，未生成轨迹。';return}
+    const start=route.length;route.push(...points);
+    for(let i=1;i<points.length;i++)if(!breaks.has(i))edges.push([start+i-1,start+i]);
+    draftChanged();$('recordStatus').textContent=`已保存贴地轨迹：${points.length} 个采样点。`;
+}
+const draftStoragePrefix='route-preview-draft:v1:';
+const storageKey=()=>draftStoragePrefix+selectedMap();
 const draftData=()=>({schema:'patrol-draft/v1',source:$('region').value,loop,waypoints:route.map(xyz=>({xyz})),edges,closingEdge:edges.indexOf(closing),nav_validated:false});
 function validDraft(d){return d?.schema==='patrol-draft/v1'&&typeof d.loop==='boolean'&&Array.isArray(d.waypoints)&&d.waypoints.every(p=>Array.isArray(p?.xyz)&&p.xyz.length===3&&p.xyz.every(Number.isFinite))&&(d.edges===undefined||Array.isArray(d.edges)&&d.edges.every(e=>Array.isArray(e)&&e.length===2&&e[0]!==e[1]&&e.every(i=>Number.isInteger(i)&&i>=0&&i<d.waypoints.length)))}
 function applyDraft(d){route.splice(0,route.length,...d.waypoints.map(p=>p.xyz));edges=d.edges?d.edges.map(e=>[...e]):orderedEdges(route.length,d.loop);closing=d.edges?edges[d.closingEdge]??null:d.loop&&route.length>2?edges.at(-1):null;loop=d.loop;selectedWaypoint=-1;clearEdgePick()}
@@ -648,10 +702,15 @@ document.addEventListener('keydown',e=>{if(!(e.ctrlKey||e.metaKey)||e.altKey||e.
     const key=e.key.toLowerCase();if(key==='z'||key==='y'){e.preventDefault();if(e.repeat)return;if(key==='y'||e.shiftKey)stepHistory(redoStack,undoStack);else stepHistory(undoStack,redoStack)}
 });
 const namedKey=()=>storageKey()+':named';
-function namedDrafts(){const data=JSON.parse(localStorage.getItem(namedKey())||'[]');return Array.isArray(data)?data:[]}
+function namedDrafts(){const data=JSON.parse(readMapStorage(draftStoragePrefix,':named')||'[]');return Array.isArray(data)?data:[]}
 const serverRoutes=new Map();
 const libraryRevisions=new Map();
 let libraryBusy=false;
+let openedServerRoute=null;
+function resetRouteHistory(){
+    undoStack.length=redoStack.length=0;
+    currentSnapshot=JSON.stringify(draftData());
+}
 async function libraryRequest(map,item){
     const response=await fetch('/route-library?'+encodeURIComponent(map),item?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(item)}:{cache:'no-store'});
     const result=await response.json();
@@ -686,43 +745,49 @@ const seededRoutes=[
     {id:'grinding_loop',name:'练级闭环',source:'brackenwall',loop:true},
     {id:'theramore_vendor_highway',name:'塞拉摩商人路线',source:'dustwallow',loop:false},
     {id:'dustwallow-ooze',name:'软泥怪（97 点导出恢复）',source:'dustwallow',loop:true,asset:'/preview-dustwallow-ooze'},
-    {id:'wintergps',name:'冬泉谷 57–60 GPS 闭环',source:'north',loop:true,stage:'57_60_winterspring_wintergps'},
-    {id:'wintergps-original',name:'冬泉谷 57–60 · 原始贴地规划',source:'north',loop:true,stage:'57_60_winterspring_wintergps',detailed:true},
+    {id:'wintergps',name:'冬泉谷 57–60 GPS 闭环',source:'winterspring-north',loop:true,stage:'57_60_winterspring_wintergps'},
+    {id:'wintergps-original',name:'冬泉谷 57–60 · 原始贴地规划',source:'winterspring-north',loop:true,asset:'/preview-planned-route?winterspring-wintergps'},
 ];
 function routeLibrary(){
     const map=selectedMap();if(!map)return [];
     let entries=[],recent;
-    try{entries=namedDrafts().filter(entry=>typeof entry?.name==='string'&&validDraft(entry.data)&&(!entry.data.source||mapForRegion(entry.data.source)===map));recent=JSON.parse(localStorage.getItem(storageKey())||'null')}catch{}
+    try{entries=namedDrafts().filter(entry=>typeof entry?.name==='string'&&validDraft(entry.data)&&(!entry.data.source||mapForRegion(entry.data.source)===map));recent=JSON.parse(readMapStorage(draftStoragePrefix)||'null')}catch{}
     const persisted=serverRoutes.get(map)||[];
     entries=entries.filter(entry=>!persisted.some(saved=>saved.name===entry.name));
     return [...seededRoutes.filter(seed=>mapForRegion(seed.source)===map&&![...persisted,...entries].some(entry=>entry.name===seed.name)).map(seed=>({key:'seed:'+seed.id,name:seed.name,load:async()=>{
-        const points=seed.asset?await get(seed.asset):seed.detailed?(await get('/preview-winter-original')):seed.stage?(await get('/plans/'+seed.stage)).patrol:(await get('/preview-dustwallow-routes'))[seed.id];
+        const points=seed.asset?await get(seed.asset):seed.stage?(await get('/plans/'+seed.stage)).patrol:(await get('/preview-dustwallow-routes'))[seed.id];
         return {schema:'patrol-draft/v1',source:seed.source,loop:seed.loop,waypoints:points.map(xyz=>({xyz})),nav_validated:false};
     }})), ...persisted.map(entry=>({key:'server:'+entry.name,name:entry.name,removable:true,load:()=>entry.data})), ...entries.map(entry=>({key:'user:'+entry.name,name:entry.name,removable:true,load:()=>entry.data})),
     ...(validDraft(recent)&&recent.waypoints.length&&mapForRegion(recent.source)===map?[{key:'recent',name:'恢复最近编辑',load:()=>recent}]:[])];
 }
-function updateLibraryButtons(){const value=$('savedRoutes').value;$('loadSaved').disabled=!value;$('deleteSaved').disabled=libraryBusy||!['user:','server:'].some(prefix=>value.startsWith(prefix));$('saveRoute').disabled=libraryBusy||!selectedMap()||!route.length}
+function updateLibraryButtons(){const value=$('savedRoutes').value;$('loadSaved').disabled=libraryBusy||!value;$('deleteSaved').disabled=libraryBusy||!['user:','server:'].some(prefix=>value.startsWith(prefix));$('saveRouteAs').disabled=$('saveRoute').disabled=libraryBusy||!selectedMap()||!route.length}
 function refreshNamed(selected=''){const list=$('savedRoutes'),entries=routeLibrary();list.replaceChildren(new Option(!selectedMap()?'先选择地图':entries.length?'选择路线':'此地图暂无路线',''));for(const {name,key} of entries)list.add(new Option(name,key));list.value=entries.some(e=>e.key===selected)?selected:'';list.disabled=$('routeFile').disabled=!selectedMap();updateLibraryButtons()}
-$('saveRoute').onclick=async()=>{
+async function saveCurrentRoute(saveAs){
     const map=selectedMap();if(!map||!route.length||libraryBusy)return;
     if(waypointDrag){$('saveStatus').textContent='请先松开鼠标，完成路点拖动后再保存。';return}
-    const now=new Date(),stamp=new Date(now-now.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ').replace(':','-');
-    const name=prompt('路线名称',`${mapNames[map]} ${stamp}`)?.trim();if(!name)return;
-    const overwrite=routeLibrary().some(e=>e.name===name&&e.key!=='recent');
-    if(overwrite&&!confirm(`更新路线库中的「${name}」？`))return;
+    const opened=openedServerRoute?.map===map?openedServerRoute:null;
+    const overwrite=!!opened&&!saveAs;
+    let name=opened?.name;
+    if(!overwrite){
+        const now=new Date(),stamp=new Date(now-now.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ').replace(':','-');
+        name=prompt(saveAs?'另存为：路线名称':'路线名称',opened?`${Array.from(opened.name).slice(0,117).join('')} 副本`:`${mapNames[map]} ${stamp}`)?.trim();
+        if(!name)return;
+        if(routeLibrary().some(e=>e.name===name&&e.key!=='recent')){$('saveStatus').textContent='已有同名路线，请使用其他名称。';return}
+    }
     const data=JSON.parse(JSON.stringify(draftData())),shape=routeShape();
     libraryBusy=true;updateLibraryButtons();$('saveStatus').textContent='正在保存到服务器…';
     try{
-        const item={action:'save',name,data,overwrite};
-        try{await libraryRequest(map,item)}catch(error){if(error.status!==409||overwrite)throw error;if(!confirm(`服务器已有「${name}」，是否更新？`)){$('saveStatus').textContent='已取消保存';return}await libraryRequest(map,{...item,overwrite:true})}
+        await libraryRequest(map,{action:'save',name,data,overwrite});
         const entries=await libraryRequest(map),stored=entries.find(e=>e.name===name);
         if(!stored||JSON.stringify(stored.data)!==JSON.stringify(data))throw Error('服务器回读与待保存路线不一致');
         libraryRevisions.set(map,(libraryRevisions.get(map)||0)+1);serverRoutes.set(map,entries);
-        if(selectedMap()===map){savedRouteShape=shape;refreshNamed('server:'+name)}
+        openedServerRoute={map,name};savedRouteShape=shape;refreshNamed('server:'+name);
         $('saveStatus').textContent=`保存成功：「${name}」已写入服务器并回读确认（${data.waypoints.length} 点 · ${data.edges.length} 线）`;
     }catch(error){$('saveStatus').textContent=`保存失败：${error.message}。请重试或导出备份。`}
     finally{libraryBusy=false;updateLibraryButtons()}
-};
+}
+$('saveRoute').onclick=()=>saveCurrentRoute(false);
+$('saveRouteAs').onclick=()=>saveCurrentRoute(true);
 $('deleteSaved').onclick=async()=>{
     const map=selectedMap(),entry=routeLibrary().find(e=>e.key===$('savedRoutes').value);
     if(!entry?.removable||libraryBusy)return;
@@ -731,29 +796,34 @@ $('deleteSaved').onclick=async()=>{
     libraryBusy=true;updateLibraryButtons();
     try{if(onServer){
         await libraryRequest(map,{action:'delete',name:entry.name});libraryRevisions.set(map,(libraryRevisions.get(map)||0)+1);serverRoutes.set(map,(serverRoutes.get(map)||[]).filter(e=>e.name!==entry.name));
+        if(openedServerRoute?.map===map&&openedServerRoute.name===entry.name){openedServerRoute=null;savedRouteShape=''}
     }else localStorage.setItem(namedKey(),JSON.stringify(namedDrafts().filter(d=>d?.name!==entry.name)));
     if(selectedMap()===map)refreshNamed();$('saveStatus').textContent=`已从${onServer?'服务器路线库':'此浏览器'}删除「${entry.name}」`}
     catch(error){$('saveStatus').textContent=`删除失败：${error.message}`}finally{libraryBusy=false;updateLibraryButtons()}
 };
 $('loadSaved').onclick=async()=>{
-    if(checking||overview)return;
-    const select=$('savedRoutes'),button=$('loadSaved'),entry=routeLibrary().find(v=>v.key===select.value);
+    if(checking||overview||libraryBusy)return;
+    const map=selectedMap(),entry=routeLibrary().find(v=>v.key===$('savedRoutes').value);
     if(!entry||!canReplaceRoute())return;
-    const before=JSON.stringify(draftData());select.disabled=button.disabled=$('deleteSaved').disabled=true;
+    const before=JSON.stringify(draftData());libraryBusy=true;updateLibraryButtons();
     try{const d=await entry.load();if(!validDraft(d))throw Error('路线格式无效');
         if(checking||overview||JSON.stringify(draftData())!==before){$('saveStatus').textContent='当前编辑内容已变化，请重新打开路线';return}
-        applyDraft(d);if(mapForRegion(d.source)===selectedMap()&&$('region').value!==d.source){$('region').value=previousRegion=d.source;loadRegion()}
-        if(entry.key!=='recent')savedRouteShape=routeShape();draftChanged();$('navigationHint').textContent=`已打开「${entry.name}」`;if(loadedBounds)$('fit').click();
-    }catch{$('saveStatus').textContent='路线读取失败'}finally{select.disabled=!selectedMap();updateLibraryButtons()}
+        const source=canonicalSource(d.source);
+        applyDraft(d);if(mapForRegion(source)===selectedMap()&&$('region').value!==source){$('region').value=previousRegion=source;loadRegion()}
+        openedServerRoute=entry.key.startsWith('server:')?{map,name:entry.name}:null;
+        savedRouteShape=entry.key==='recent'?'':routeShape();resetRouteHistory();draftChanged();$('navigationHint').textContent=`已打开「${entry.name}」`;if(loadedBounds)$('fit').click();
+    }catch{$('saveStatus').textContent='路线读取失败'}finally{libraryBusy=false;updateLibraryButtons()}
 };
 $('savedRoutes').onchange=updateLibraryButtons;
 $('routeFile').onchange=async e=>{const input=e.target,file=input.files[0];input.value='';if(!file||checking||overview)return;
-    try{const d=JSON.parse((await file.text()).replace(/^\uFEFF/,''));if(!validDraft(d))throw Error('格式或坐标无效');if(checking||overview)return;
+    if(libraryBusy)return;
+    try{const d=JSON.parse((await file.text()).replace(/^\uFEFF/,''));if(!validDraft(d))throw Error('格式或坐标无效');if(checking||overview||libraryBusy)return;
         if(!selectedMap()||d.source&&mapForRegion(d.source)!==selectedMap())throw Error('请先打开对应地图再导入');
         if(!canReplaceRoute())return;
         applyDraft(d);
-        if(d.source&&d.source!==$('region').value){$('region').value=previousRegion=d.source;loadRegion()}
-        savedRouteShape=routeShape();draftChanged();$('saveStatus').textContent='已导入 · '+$('saveStatus').textContent;
+        const source=canonicalSource(d.source);
+        if(source&&source!==$('region').value){$('region').value=previousRegion=source;loadRegion()}
+        openedServerRoute=null;savedRouteShape=routeShape();resetRouteHistory();draftChanged();$('saveStatus').textContent='已导入 · '+$('saveStatus').textContent;
     }catch(err){$('saveStatus').textContent='导入失败：'+err.message}
 };
 function refreshDraft(){
@@ -765,7 +835,7 @@ function refreshDraft(){
         line.computeLineDistances();line.renderOrder=10;draftLayer.add(line)}
     rebuildEyeRoute();rebuildWaypointLabels();rebuildEdgePicker();$('draftCount').textContent=`${route.length} 点 · ${edges.length} 线`;updateRouteCheckButton();$('fit').disabled=!route.length;updateLibraryButtons();$('newRoute').disabled=!selectedMap()||checking;$('exportRoute').disabled=!route.length;invalidate()
 }
-$('newRoute').onclick=()=>{if(!selectedMap()||checking||overview||!canReplaceRoute())return;applyDraft({waypoints:[],edges:[],loop:false});savedRouteShape=routeShape();$('savedRoutes').value='';updateLibraryButtons();draftChanged();$('navigationHint').textContent='新路线已就绪，右键地面加点。'};
+$('newRoute').onclick=()=>{if(!selectedMap()||checking||overview||libraryBusy||!canReplaceRoute())return;applyDraft({waypoints:[],edges:[],loop:false});openedServerRoute=null;savedRouteShape=routeShape();resetRouteHistory();$('savedRoutes').value='';updateLibraryButtons();draftChanged();$('navigationHint').textContent='新路线已就绪，右键地面加点。'};
 $('exportRoute').onclick=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(draftData(),null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='route-draft.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
 const paths=new T.Group();scene.add(paths);
 const dist=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
@@ -796,7 +866,7 @@ function syncMonsterLayer(){
     if(state.points!==null){
         if(!state.drawn){state.drawn=true;drawMonsterPoints(state.points)}
         else lastMonsterMode=null;
-        toggle.title=`本区 ${state.points.length} 个${mapForRegion(state.region)==='winter'?'历史遭遇点':'服务器配置出生点'}（非实时）`;
+        toggle.title=`本区 ${state.points.length} 个${mapForRegion(state.region)==='winterspring'?'历史遭遇点':'服务器配置出生点'}（非实时）`;
         if(!state.points.length)$('monsterCount').textContent=overview?'怪点 0 · NPC 0（100 码内）':'怪点 0 · NPC 0';
         invalidate();return;
     }
@@ -814,6 +884,7 @@ function syncMonsterLayer(){
 }
 function unload(group){for(const mesh of [...group.children]){mesh.geometry.dispose();mesh.material.dispose();mesh.dispose?.();group.remove(mesh)}}
 function loadRegion(){const region=$('region').value,token=++generation;clearOverlay();unload(terrainGroup);unload(modelGroup);unload(monsterLayer);$('status').textContent='载入地形…';$('modelStatus').textContent='';
+    collisionReady=false;
     recordedMonsters=[];spawnLoad=region?{region,points:null,pending:false,drawn:false}:null;
     $('markers').disabled=!region;$('markers').title='开启后加载怪点';syncMonsterLayer();
     finishWaypointDrag();
@@ -822,10 +893,10 @@ function loadRegion(){const region=$('region').value,token=++generation;clearOve
     updateRouteCheckButton();
     if(!region){$('status').textContent='请选择地图区域';$('modelStatus').textContent='';return}
     get('/preview-terrain?'+region).then(d=>{if(token!==generation)return;terrainMesh(d);refreshOverlay();const x=d.x+(d.rows.length-1)*d.step/2,y=d.y+(d.rows[0].length-1)*d.step/2;loadedBounds=[d.x,2*x-d.x,d.y,2*y-d.y];regionCenter=world([x,y,d.rows[Math.floor(d.rows.length/2)][Math.floor(d.rows[0].length/2)]?.[0]??0]);regionSpan=Math.max(d.rows.length,d.rows[0].length)*d.step;if(route.length)$('fit').click();else view();$('status').textContent=`采样 ${d.step} 码`;updateRouteCheckButton();invalidate()}).catch(()=>{if(token===generation)$('status').textContent='地形载入失败'});
-    get('/preview-obstacles?'+region).then(d=>{if(token===generation){collisionMeshes(d);invalidate()}}).catch(()=>{if(token===generation)$('modelStatus').textContent='碰撞模型载入失败'});
+    get('/preview-obstacles?'+region).then(d=>{if(token===generation){collisionMeshes(d);collisionReady=true;invalidate()}}).catch(()=>{if(token===generation)$('modelStatus').textContent='碰撞模型载入失败'});
 }
 const regionSelect=$('region'),continentSelect=$('continent'),zoneSelect=$('zone');
-const easternMaps=new Set(['stranglethorn','duskwood','westfall','elwynn','stormwind']);
+const easternMaps=new Set(['stranglethorn','duskwood','westfall','western-plaguelands','elwynn','stormwind']);
 const continentForMap=map=>easternMaps.has(map)?'eastern':'kalimdor';
 const regionOptions=[...regionSelect.options].filter(o=>mapForRegion(o.value)).map(o=>[o.value,o.textContent]);
 function fillSelect(select,placeholder,options,value=''){
@@ -847,11 +918,11 @@ let previousRegion=regionSelect.value;
 $('markers').checked=false;
 function changeMapSelection(continent,map,region){
     const restore=()=>{const prior=mapForRegion(previousRegion);setMapSelectors(prior?continentForMap(prior):'',prior||'',previousRegion)};
-    if(checking||overview){restore();return}
+    if(checking||overview||libraryBusy){restore();return}
     if(mapForRegion(region)!==mapForRegion(previousRegion)&&!canReplaceRoute()){restore();return}
     setMapSelectors(continent,map,region);
     if(mapForRegion(previousRegion)!==selectedMap()){
-        applyDraft({waypoints:[],loop:false,edges:[]});savedRouteShape=routeShape();undoStack.length=redoStack.length=0;unload(paths);$('result').replaceChildren();$('saveStatus').textContent='';refreshNamed();loadServerRoutes();
+        applyDraft({waypoints:[],loop:false,edges:[]});openedServerRoute=null;savedRouteShape=routeShape();undoStack.length=redoStack.length=0;unload(paths);$('result').replaceChildren();$('saveStatus').textContent='';refreshNamed();loadServerRoutes();
     }
     previousRegion=regionSelect.value;currentSnapshot=JSON.stringify(draftData());refreshDraft();loadRegion();
 }

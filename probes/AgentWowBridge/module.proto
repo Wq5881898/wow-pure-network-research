@@ -3,12 +3,19 @@ package research.bridge.v1;
 option go_package = "wow-research/bridge/api;api";
 import "api/module/v1/session.proto";
 import "google/protobuf/empty.proto";
-message PollRequest { uint64 after = 1; uint32 limit = 2; }
+message RootSupport {
+  uint64 sequence = 1;
+  uint32 map_id = 2;
+  repeated float xyz = 3;
+  optional float floor_z = 4;
+  bool vertical_clear = 5;
+}
+message PollRequest { uint64 after = 1; uint32 limit = 2; RootSupport support = 3; }
 message CreatureQueryRequest { uint32 entry = 1; uint64 guid = 2; }
 message StepRequest { float distance = 1; }
-message StepResponse { repeated float submitted_position = 1; uint32 elapsed_ms = 2; }
+message StepResponse { repeated float submitted_position = 1; uint32 elapsed_ms = 2; string motion_json = 3; }
 message Waypoint { float x = 1; float y = 2; float z = 3; }
-message PathRequest { repeated Waypoint points = 1; bool run = 2; bool swim = 3; repeated bool swim_segments = 4; repeated bool fall_segments = 5; bool jump_start = 6; repeated float fall_zspeeds = 7; repeated uint32 fall_step_ms = 8; }
+message PathRequest { repeated Waypoint points = 1; bool run = 2; bool swim = 3; repeated bool swim_segments = 4; repeated bool fall_segments = 5; bool jump_start = 6; repeated float fall_zspeeds = 7; repeated uint32 fall_step_ms = 8; bool record_motion = 9; }
 message AttackRequest { uint64 guid = 1; }
 message FaceRequest { float angle = 1; }
 message LootRequest { uint64 guid = 1; }
@@ -36,6 +43,10 @@ message PollResponse {
  bool gap = 5;
  repeated Packet packets = 6;
  uint64 dropped = 7;
+ RootSupport rooted_at = 8;
+ bool flight_hover = 9;
+ uint64 settled_unroot = 10;
+ repeated float settled_xyz = 11;
 }
 service Bridge {
   rpc TaxiStatusQuery(LootRequest) returns (google.protobuf.Empty);

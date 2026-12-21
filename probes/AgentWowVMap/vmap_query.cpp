@@ -214,7 +214,10 @@ public:
 
         uint32_t offsetFront[3], offsetBack[3], offsetFront3[3], offsetBack3[3];
         for (int i = 0; i < 3; ++i) {
-            offsetFront[i] = floatToBits(r.dir[i]) >> 31;
+            // Inverse model rotations can produce -0.0 on a parallel axis.
+            // Use the same sign predicate as safeAxisT and invDir; reading
+            // the sign bit here reverses the children for -0.0 only.
+            offsetFront[i] = r.dir[i] < 0.0f ? 1u : 0u;
             offsetBack[i] = offsetFront[i] ^ 1u;
             offsetFront3[i] = offsetFront[i] * 3u;
             offsetBack3[i] = offsetBack[i] * 3u;

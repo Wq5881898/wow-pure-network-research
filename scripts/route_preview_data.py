@@ -8,14 +8,14 @@ from pathlib import Path
 
 from agent_wow_liquid import OutdoorLiquidMap
 
-BOUNDS = (6860, 8020, -5160, -4260)
+WINTERSPRING_NORTH = 'winterspring-north'
 REGIONS = {
-    'north': BOUNDS,
+    WINTERSPRING_NORTH: (6860, 8020, -5160, -4260),
     'dustwallow': (-5500, -2100, -6950, -2200),
     'brackenwall': (-3775, -2800, -3375, -2450),
-    'everlook': (6400, 7250, -5550, -3850),
-    'south': (4600, 6500, -5500, -4050),
-    'overview': (4500, 8200, -5900, -3200),
+    'winterspring-everlook': (6400, 7250, -5550, -3850),
+    'winterspring-south': (4600, 6500, -5500, -4050),
+    'winterspring': (4500, 8200, -5900, -3200),
     'tanaris': (-12800, -5350, -6400, -1025),
     'gadgetzan': (-7525, -6900, -3900, -3300),
     'azshara': (1050, 6400, -8550, -3625),
@@ -25,6 +25,7 @@ REGIONS = {
     'stranglethorn-north': (-12600, -11100, -975, 1400),
     'duskwood': (-11340, -9860, -1800, 780),
     'westfall': (-11940, -6380, 320, 3740),
+    'western-plaguelands': (480, 3280, -3180, -280),
     'barrens': (-5140, 1700, -6940, -720),
     'ashenvale': (1220, 4280, -4080, 3740),
     'elwynn': (-10200, -7980, -1740, 1080),
@@ -32,9 +33,10 @@ REGIONS = {
     'stormwind': (-9335, -7995, 195, 2135),
     'orgrimmar': (1395, 2270, -4970, -3865),
 }
-EASTERN_REGIONS = {'stranglethorn', 'stranglethorn-north', 'duskwood', 'westfall', 'elwynn', 'stormwind'}
-OVERVIEW_REGIONS = {'overview', 'dustwallow', 'tanaris', 'azshara', 'barrens', 'ashenvale',
-                    'stranglethorn', 'duskwood', 'westfall', 'elwynn', 'durotar'}
+EASTERN_REGIONS = {'stranglethorn', 'stranglethorn-north', 'duskwood', 'westfall',
+                   'western-plaguelands', 'elwynn', 'stormwind'}
+OVERVIEW_REGIONS = {'winterspring', 'dustwallow', 'tanaris', 'azshara', 'barrens', 'ashenvale',
+                    'stranglethorn', 'duskwood', 'westfall', 'western-plaguelands', 'elwynn', 'durotar'}
 
 
 def region_map_id(region):
@@ -42,7 +44,7 @@ def region_map_id(region):
 
 
 @lru_cache(maxsize=1)
-def terrain(region='north'):
+def terrain(region=WINTERSPRING_NORTH):
     maps = Path('C:/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/maps')
     source = OutdoorLiquidMap(maps, region_map_id(region))
     x0, x1, y0, y1 = REGIONS[region]
@@ -75,7 +77,7 @@ def terrain_cells(rows, step):
 
 
 @lru_cache(maxsize=1)
-def obstacles(region='north'):
+def obstacles(region=WINTERSPRING_NORTH):
     directory = Path('C:/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/vmaps')
     x0,x1,y0,y1 = REGIONS[region]
     half = 32 * 533.33333

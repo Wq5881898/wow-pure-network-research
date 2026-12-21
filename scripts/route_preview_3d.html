@@ -9,14 +9,14 @@
 <label>地图 <select id="zone" disabled><option value="">选择地图</option></select></label>
 <label>视图 <select id="region" disabled>
 <option value="">请选择地图区域</option>
-<optgroup label="冬泉谷 (Winterspring)"><option value="north">北部路线</option><option value="everlook">永望镇／麦索瑞尔周边</option><option value="south">南部峡谷</option><option value="overview">冬泉谷大范围总览</option></optgroup>
+<optgroup label="冬泉谷 (Winterspring)"><option value="winterspring">冬泉谷大范围总览</option><option value="winterspring-north">北部路线</option><option value="winterspring-everlook">永望镇／麦索瑞尔周边</option><option value="winterspring-south">南部峡谷</option></optgroup>
 <optgroup label="尘泥沼泽 (Dustwallow Marsh)"><option value="dustwallow">尘泥沼泽总览</option><option value="brackenwall">蕨墙村 (Brackenwall Village) 细览</option></optgroup>
 <optgroup label="塔纳利斯 (Tanaris)"><option value="tanaris">塔纳利斯总览</option><option value="gadgetzan">加基森 (Gadgetzan) 细览</option></optgroup>
 <optgroup label="艾萨拉 (Azshara)"><option value="azshara">艾萨拉总览</option><option value="valormok">瓦罗莫克 (Valormok) 细览</option><option value="bearshead">熊头 (Bear’s Head) 细览</option></optgroup>
-<optgroup label="东部王国"><option value="stranglethorn">荆棘谷 (Stranglethorn Vale)</option><option value="stranglethorn-north">北荆棘谷 · 高清细览</option><option value="duskwood">暮色森林 (Duskwood)</option><option value="westfall">西部荒野 (Westfall)</option><option value="elwynn">艾尔文森林 (Elwynn Forest)</option><option value="stormwind">暴风城 (Stormwind City)</option></optgroup>
+<optgroup label="东部王国"><option value="stranglethorn">荆棘谷 (Stranglethorn Vale)</option><option value="stranglethorn-north">北荆棘谷 · 高清细览</option><option value="duskwood">暮色森林 (Duskwood)</option><option value="westfall">西部荒野 (Westfall)</option><option value="western-plaguelands">西瘟疫之地 (Western Plaguelands)</option><option value="elwynn">艾尔文森林 (Elwynn Forest)</option><option value="stormwind">暴风城 (Stormwind City)</option></optgroup>
 <optgroup label="卡利姆多"><option value="barrens">贫瘠之地 (The Barrens)</option><option value="ashenvale">灰谷 (Ashenvale)</option><option value="durotar">杜隆塔尔 (Durotar)</option><option value="orgrimmar">奥格瑞玛 (Orgrimmar)</option></optgroup>
 </select></label>
-<label>路线库 <select id="savedRoutes" disabled><option value="">先选择地图</option></select></label><button id="loadSaved" disabled>打开路线</button><button id="deleteSaved" disabled>删除已保存路线</button><button id="saveRoute" disabled>保存到路线库</button>
+<label>路线库 <select id="savedRoutes" disabled><option value="">先选择地图</option></select></label><button id="loadSaved" disabled>打开路线</button><button id="deleteSaved" disabled>删除已保存路线</button><button id="saveRoute" disabled>保存</button><button id="saveRouteAs" disabled>另存为</button>
 <button id="newRoute" disabled>新建路线</button><button id="run" hidden disabled title="检查已连线的路点之间能否找到走法，并在地图上显示结果">检查路线</button> <output id="draftCount"></output>
 <label>导入路线 <input id="routeFile" type="file" accept=".json,application/json" disabled></label><button id="exportRoute">导出路线</button><output id="saveStatus" aria-live="polite"></output>
 <output id="edgeHint" aria-live="polite"></output>

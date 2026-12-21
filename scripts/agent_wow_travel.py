@@ -52,6 +52,14 @@ def movement_batches(points, start, distance=7.0):
         yield batch
 
 
+def _solved_metadata(solved, count, trimmed=False):
+    from agent_wow_surface import FallState
+    return dict(solved=True, swim_segments=solved.swim_segments[:count],
+                fall_segments=solved.fall_segments[:count],
+                fall_step_ms=solved.fall_step_ms[:count], fall_zspeeds=solved.fall_zspeeds[:count],
+                end_fall_state=FallState(active=False) if trimmed else solved.end_fall_state)
+
+
 def movement_batches_with_modes(points, start, distance=7.0, fall_segments=None, swim_segments=None):
     '''Batch solved points without cutting inside an airborne fall=True run.'''
     from agent_wow_surface import chunk_solved_path
@@ -339,8 +347,7 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
                             'detour': True,
                             'bearing_degrees': round(math.degrees(angle) % 360, 1)}
                 if solved_meta is not None:
-                    from agent_wow_surface import FallState
-                    fallback.update({'solved': True, 'swim_segments': list(solved_meta.swim_segments[:len(points)]), 'fall_segments': list(solved_meta.fall_segments[:len(points)]), 'end_fall_state': FallState(active=False) if trimmed else solved_meta.end_fall_state})
+                    fallback.update(_solved_metadata(solved_meta, len(points), trimmed))
             continue
         if best is None or progress > best['progress']:
             best = {'points': points, 'length': round(travelled, 2),
@@ -349,8 +356,7 @@ def plan_leg(backend, goal, radius=40.0, bearings=16, allow_detour=True,
                     'goal_distance': round(remaining, 2),
                     'bearing_degrees': round(math.degrees(angle) % 360, 1)}
             if solved_meta is not None:
-                from agent_wow_surface import FallState
-                best.update({'solved': True, 'swim_segments': list(solved_meta.swim_segments[:len(points)]), 'fall_segments': list(solved_meta.fall_segments[:len(points)]), 'end_fall_state': FallState(active=False) if trimmed else solved_meta.end_fall_state})
+                best.update(_solved_metadata(solved_meta, len(points), trimmed))
         if angle == bearing and end is goal:
             break
     return best if best is not None else fallback
@@ -444,7 +450,8 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
         solver = get_surface_solver(backend)
         if solver is not None and leg.get('points') and not leg.get('solved'):
             solved_leg = solver.solve_path(start, leg['points'], allow_swim=bool(getattr(backend, 'allow_swim', False)), enable_gravity=gravity_enabled_by_env(), run_speed=resolve_run_speed(backend), fall_state=getattr(backend, 'fall_state', None), on_transport=bool(getattr(backend, 'on_transport', False)))
-            leg = {**leg, 'points': solved_leg.points, 'swim_segments': list(solved_leg.swim_segments), 'fall_segments': list(solved_leg.fall_segments), 'end_fall_state': solved_leg.end_fall_state, 'solved': True, 'end': [solved_leg.points[-1]['x'], solved_leg.points[-1]['y'], solved_leg.points[-1]['z']]}
+            leg = {**leg, 'points': solved_leg.points, **_solved_metadata(solved_leg, len(solved_leg.points)),
+                   'end': [solved_leg.points[-1][k] for k in 'xyz']}
         visited.append(list(leg['end']))
         try:
             with (activity.phase('return_route_precheck', leg=index) if activity else nullcontext()):
@@ -502,17 +509,20 @@ def travel(backend, *, report, goal, legs=6, radius=40.0, stop_distance=60.0,
             batch_items = list(movement_batches_with_modes(leg['points'], previous, distance=batch_distance, fall_segments=leg.get('fall_segments'), swim_segments=leg.get('swim_segments')))
         else:
             batch_items = [(b, None, None) for b in movement_batches(leg['points'], previous, distance=batch_distance)]
+        offset = 0
         for b_idx, (batch, batch_swim, batch_fall) in enumerate(batch_items):
+            span = slice(offset, offset+len(batch))
+            offset = span.stop
             point = batch[-1]
             destination = [point[k] for k in ('x','y','z')]
             batch_has_fall = bool(batch_fall and any(batch_fall))
             if (math.dist(previous, destination) if batch_has_fall else math.dist(previous[:2], destination[:2])) < .05:
                 continue
             if leg_is_solved:
-                try:
-                    sent, failure = backend._send_path(batch, run=True, pre_solved=True, swim_segments=batch_swim, fall_segments=batch_fall, end_fall_state=(leg.get('end_fall_state') if b_idx == len(batch_items) - 1 else None))
-                except TypeError:
-                    sent, failure = backend._send_path([dict(zip(('x','y','z'), previous)), *batch], run=True)
+                timing = {k:leg[k][span] for k in ('fall_step_ms','fall_zspeeds') if batch_has_fall and leg.get(k)}
+                sent, failure = backend._send_path(batch, run=True, pre_solved=True, swim_segments=batch_swim,
+                    fall_segments=batch_fall, **timing,
+                    end_fall_state=leg.get('end_fall_state') if b_idx == len(batch_items) - 1 else None)
             else:
                 sent, failure = backend._send_path([dict(zip(('x','y','z'), previous)), *batch], run=True)
             replies.extend(sent)

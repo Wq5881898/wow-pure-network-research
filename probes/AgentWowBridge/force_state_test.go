@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"math"
 	"testing"
 	"time"
+	api "wow-research/bridge/api"
 
 	mod "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
@@ -16,6 +19,151 @@ type fakeSessionClient struct {
 	mod.SessionClient
 	clockMs uint32
 	sentCh  chan *mod.SendPacketRequest
+}
+
+// These are incoming records from agent_wow_bridge_tc06_standby_1797490472.packets.json.
+// They exercise local state invariants, not reference client ACK parity.
+func replayTC06(t *testing.T, b *bridge, seq int) {
+	t.Helper()
+	records := map[int]struct{ op uint32; body string }{
+		1538: {0xe8,"010b03000000"},
+		1637: {0xe2,"010b040000000000002841"},
+		1640: {0xea,"010b07000000"},
+		1642: {0xc7,"010b08000000000000000000904c000ba4a81ec43d4086c5021a2242d6dead4000000000"},
+	}
+	in, ok := records[seq]
+	if !ok { t.Fatal(seq) }
+	data, err := hex.DecodeString(in.body)
+	if err != nil { t.Fatal(err) }
+	b.mu.Lock()
+	b.handleForcedMovementPacket(in.op, data, 11)
+	b.mu.Unlock()
+}
+
+func TestTC06PreservesSwimmingThroughRootSpeedUnroot(t *testing.T) {
+	fs := &fakeSessionClient{clockMs: 9999, sentCh: make(chan *mod.SendPacketRequest, 3)}
+	b := &bridge{session:fs, guid:"11", positioned:true, moveFlags:0x00200001}
+	for _, seq := range []int{1538,1637,1640} { replayTC06(t,b,seq) }
+	for _, op := range []uint32{0xe9,0xe3,0xeb} {
+		select {
+		case ack := <-fs.sentCh:
+			flags := binary.LittleEndian.Uint32(ack.Payload[6:])
+			if ack.Opcode != op || flags&0x00200000==0 || flags&maskMoving!=0 || (op!=0xeb && flags&moveRoot==0) || (op==0xeb && flags&moveRoot!=0) {
+				t.Fatalf("wrong transition op=%x flags=%x", ack.Opcode, flags)
+			}
+		case <-time.After(time.Second): t.Fatal("missing ack")
+		}
+	}
+}
+
+// Use observed coordinates/clocks as inputs; independently reconstruct the
+// order counter, flags, jump fields, fall time and speed from preceding events.
+func TestAsqCapturedRootAndSpeed(t *testing.T) {
+	records := asqRecords(t, "ASQ_FORCE_PKT", "42c04cd12650034e778d1cba5469d9c6a05f537843751c1add1452703088cd9b")
+	u32 := binary.LittleEndian.Uint32
+	for _, seq := range []int{1752, 3224, 3240, 3400, 3413} {
+		ack := map[int]int{1752:1754, 3224:3226, 3240:3241, 3400:3402, 3413:3414}[seq]
+		req, reply := records[seq-1], records[ack-1]
+		if string(req[:4]) != "SMSG" || string(reply[:4]) != "CMSG" { t.Fatal("direction mismatch") }
+		body := reply[44:]
+		clock := u32(body[12:])
+		fs := &fakeSessionClient{clockMs: clock, sentCh: make(chan *mod.SendPacketRequest, 1)}
+		b := &bridge{guid:"10", session:fs, positioned:true}
+		for i := range b.position { b.position[i] = math.Float32frombits(u32(body[16+i*4:])) }
+		switch seq {
+		case 3224:
+			b.moveFlags = u32(records[3220-1][46:])
+		case 3400:
+			jump := records[3395-1][44:]
+			_, _, b.fallZSpeed0, b.fallCos, b.fallSin, b.fallXY, _ = decodeFallFull(jump)
+			ms := clock-u32(jump[8:])
+			b.fallZSpeed = b.fallZSpeed0 + float32(wowGravity*float64(ms)/1000)
+			if b.fallZSpeed <= 0 || !b.publishAirborne(b.position, u32(jump[2:]), ms, 0) { t.Fatal("expected descent") }
+		case 3413:
+			_, b.ackFall.ms, _, _, _, _, _ = decodeFallFull(records[3404-1][44:])
+		}
+		b.mu.Lock()
+		b.handleForcedMovementPacket(u32(req[40:]), req[44:], 10)
+		b.mu.Unlock()
+		select {
+		case got := <-fs.sentCh:
+			if got.Opcode != u32(reply[40:]) || !bytes.Equal(got.Payload,body) { t.Fatalf("ACK mismatch #%d",ack) }
+		case <-time.After(time.Second): t.Fatalf("missing ACK #%d",ack)
+		}
+	}
+}
+
+func TestAsqGroundRelease(t *testing.T) {
+	records := asqRecords(t, "ASQ_FORCE_PKT", "42c04cd12650034e778d1cba5469d9c6a05f537843751c1add1452703088cd9b")
+	u32 := binary.LittleEndian.Uint32
+	for _, mode := range []string{"contact", "no-proof", "wrong-map", "old-root", "expired", "air", "moved"} {
+		t.Run(mode, func(t *testing.T) {
+			fs := &fakeSessionClient{clockMs:u32(records[1792-1][56:]), sentCh:make(chan *mod.SendPacketRequest, 3)}
+			b := &bridge{guid:"10", positioned:true, sequence:1751, started:time.Now()}
+			for i := range b.position { b.position[i]=math.Float32frombits(u32(records[1754-1][60+4*i:])) }
+			apply := func(seq int) {
+				rec := records[seq-1]
+				_, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode:u32(rec[40:]), Payload:rec[44:]})
+				if err != nil { t.Fatal(err) }
+			}
+			apply(1752)
+			page, err := b.Poll(context.Background(), &api.PollRequest{After:1751})
+			if err!=nil || page.RootedAt==nil { t.Fatal("missing root snapshot") }
+			support:=page.RootedAt
+			floor:=float32(61.21555933163185) // Map 0 terrain at #1754, independently checked in Python
+			support.FloorZ=&floor
+			switch mode {
+			case "wrong-map": support.MapId++
+			case "old-root": support.Sequence--
+			case "air": floor-=1
+			case "no-proof": support=nil
+			}
+			if _, err=b.Poll(context.Background(),&api.PollRequest{After:1752,Support:support});err!=nil { t.Fatal(err) }
+			if mode=="expired" { b.rootSupport.checked=time.Now().Add(-time.Minute) }
+			if mode=="moved" { b.position[2]++ }
+			b.session=fs
+			apply(1791)
+			select {case <-b.ackTail: case <-time.After(time.Second): t.Fatal("release blocked")}
+			if mode!="contact" {
+				if len(fs.sentCh)!=1 || (<-fs.sentCh).Opcode!=0xeb { t.Fatal("unverified landing") }
+				return
+			}
+			if len(fs.sentCh)!=2 { t.Fatal("expected release and contact") }
+			for _,seq:=range []int{1792,1795} {
+				got, want:=<-fs.sentCh, records[seq-1]
+				if got.Opcode!=u32(want[40:]) || !bytes.Equal(got.Payload,want[44:]) { t.Fatalf("reference differs #%d",seq) }
+			}
+		})
+	}
+}
+
+func TestTC06AirborneSpeedUsesCompleteSample(t *testing.T) {
+	fs := &fakeSessionClient{clockMs: 9999, sentCh: make(chan *mod.SendPacketRequest, 1)}
+	b := &bridge{session:fs, guid:"11", positioned:true, fallZSpeed:5.631, fallCos:1, fallXY:7}
+	pos := [4]float32{-420.43,-4263.34,42.96,0}
+	if !b.publishAirborne(pos,moveFalling|1,1301,0) { t.Fatal("sample rejected") }
+	replayTC06(t,b,1637)
+	select {
+	case ack := <-fs.sentCh:
+		move := movementPayloadWithFall(11,moveFalling|1,9999,pos,1301,b.fallZSpeed,1,0,7)
+		if len(ack.Payload)!=len(move)+8 || !bytes.Equal(ack.Payload[6:len(ack.Payload)-4],move[2:]) { t.Fatal("lost airborne movement info") }
+	case <-time.After(time.Second): t.Fatal("missing speed ack")
+	}
+}
+
+func TestTC06QueuedAckInvalidatedByTeleport(t *testing.T) {
+	fs := &fakeSessionClient{clockMs: 9999, sentCh: make(chan *mod.SendPacketRequest, 3)}
+	gate := make(chan struct{})
+	b := &bridge{session:fs, guid:"11", positioned:true, ackTail:gate}
+	replayTC06(t,b,1637)
+	replayTC06(t,b,1642)
+	close(gate)
+	select { case <-b.ackTail: case <-time.After(time.Second): t.Fatal("blocked queue") }
+	select {
+	case ack := <-fs.sentCh:
+		if ack.Opcode!=0xc7 || len(fs.sentCh)!=0 { t.Fatal("stale speed ack after teleport") }
+	case <-time.After(time.Second): t.Fatal("missing teleport ack")
+	}
 }
 
 func (f *fakeSessionClient) GetClock(_ context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*mod.ClockResponse, error) {
@@ -124,6 +272,21 @@ func TestTimeSyncReqResp(t *testing.T) {
 	}
 	if ts := binary.LittleEndian.Uint32(req.Payload[4:8]); ts != 555666 {
 		t.Fatalf("timestamp=%d want 555666", ts)
+	}
+}
+
+func TestAsqTeleportOrderEcho(t *testing.T) {
+	records:=asqRecords(t,"ASQ_P2_PKT","950c47aebd1da882d3cbae62f04b422f588e1e1fdbbc6657545e8d7d367669bf")
+	for _,pair:=range [][2]int{{1033,1034},{1985,1987},{4289,4290}} {
+		ack:=records[pair[1]-1][44:]
+		fs:=&fakeSessionClient{clockMs:binary.LittleEndian.Uint32(ack[6:]),sentCh:make(chan *mod.SendPacketRequest,1)}
+		b:=&bridge{guid:"10",session:fs}
+		b.handleForcedMovementPacket(0xc7,records[pair[0]-1][44:],10)
+		select {
+		case p:=<-fs.sentCh:
+			if p.Opcode!=0xc7 || string(p.Payload)!=string(ack) {t.Fatalf("wrong teleport ACK #%d",pair[1])}
+		case <-time.After(time.Second):t.Fatal("missing teleport ACK")
+		}
 	}
 }
 
@@ -306,4 +469,3 @@ func TestTransferPendingNewWorldAndWorldportAck(t *testing.T) {
 		t.Fatalf("worldport ack payload len=%d want 0", len(req.Payload))
 	}
 }
-

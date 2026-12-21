@@ -615,6 +615,18 @@ class MotionSolver:
             return sm.z, sm.source
         return fallback_z, 'fallback_nav'
 
+    def _vertical_contact_ms(self, drop: float, vz: float, budget_ms: int) -> int:
+        """Descending intersection with a fixed height, including terminal velocity."""
+        terminal = WOW_TERMINAL_VELOCITY
+        g = self.gravity
+        to_terminal = max(0.0, (terminal + vz) / g)
+        before_terminal = (terminal - vz) * to_terminal / 2
+        if drop > before_terminal:
+            seconds = to_terminal + (drop - before_terminal) / terminal
+        else:
+            seconds = (vz + math.sqrt(max(0.0, vz*vz + 2*g*drop))) / g
+        return max(1, min(budget_ms, round(1000 * seconds)))
+
     def solve_fall_segment(self, start_xyz: list[float], target_xyz: list[float],
                            *, xy_speed: float = 7.0, allow_swim: bool = False,
                            initial_state: FallState | None = None,
@@ -657,8 +669,11 @@ class MotionSolver:
             # Sub-step dt if near terminal velocity so |dz| stays safely <= 2.5 yd (< bridge 3.0 yd cap).
             step_dt = dt if abs(st.vz) < 48.0 else min(dt, 2.4 / max(abs(st.vz), 1.0))
             step_ms = max(1, int(round(step_dt * 1000)))
+            # Integrate on the same millisecond clock used by the Bridge.
+            step_dt = step_ms / 1000.0
             st.fall_time_ms += step_ms
             prev_z = cur_z
+            prev_x, prev_y = cur_x, cur_y
             prev_vz = st.vz
             st.vz = max(-WOW_TERMINAL_VELOCITY, st.vz - g * step_dt)
             cur_z += 0.5 * (prev_vz + st.vz) * step_dt
@@ -680,10 +695,18 @@ class MotionSolver:
             sm = self.surface.sample_batch([(cur_x, cur_y, ref_probe)])[0]
             support_z, support_src = self._surface_contact_z(sm, prev_z, cur_z, tz)
 
+            # Only a vertical step has a fixed support plane. Never shorten a
+            # horizontal step while keeping the original (later) XY endpoint.
+            vertical = cur_x == prev_x and cur_y == prev_y
+
             # Check deep-water entry (only when descending, or already submerged).
             if allow_swim and st.vz <= 0.0 and sm.liquid_z is not None and sm.ground_z is not None and sm.water_depth > self.swim_depth and not self._is_bridge_above_water(sm):
                 swim_z = max(sm.ground_z + 0.25, sm.liquid_z - self.swim_submersion)
                 if cur_z <= swim_z:
+                    if vertical and prev_z >= swim_z:
+                        actual_ms = self._vertical_contact_ms(prev_z-swim_z, prev_vz, step_ms)
+                        st.fall_time_ms += actual_ms-step_ms
+                        step_ms = actual_ms
                     cur_z = swim_z
                     steps_out.append({
                         'x': cur_x, 'y': cur_y, 'z': cur_z,
@@ -697,6 +720,13 @@ class MotionSolver:
 
             # Check solid ground/vmap contact while descending (never stops during upward jump rise).
             if st.vz <= 0.0 and cur_z <= support_z:
+                if support_src not in ('map', 'vmap'):
+                    raise ValueError('fall cannot land on unverified navigation height')
+                if vertical and prev_z >= support_z:
+                    actual_ms = self._vertical_contact_ms(prev_z-support_z, prev_vz, step_ms)
+                    st.fall_time_ms += actual_ms-step_ms
+                    step_ms = actual_ms
+                    st.vz = max(-WOW_TERMINAL_VELOCITY, prev_vz - g*step_ms/1000.0)
                 cur_z = support_z
                 if support_src == 'map' and sm.source != 'map' and self.surface.terrain is not None:
                     t_hit = self.surface.terrain.terrain_sample(cur_x, cur_y)
@@ -730,6 +760,12 @@ class MotionSolver:
                         next_y = cur_y + dh_dir[1] * step_xy
                         sm_next = self.surface.sample_batch([(next_x, next_y, cur_z + 0.5)])[0]
                         next_z, next_src = self._surface_contact_z(sm_next, cur_z + 0.5, cur_z - 2.6, cur_z)
+                        if next_src not in ('map', 'vmap'):
+                            raise ValueError('slide lost physical surface')
+                        if next_src == 'vmap' and sm_next.source != 'vmap':
+                            sm_next = self.surface.sample_batch([(next_x, next_y, next_z)])[0]
+                            if sm_next.source != 'vmap':
+                                raise ValueError('slide VMap contact unconfirmed')
                         next_slope = sm_next.slope_deg
                         if next_src == 'map' and self.surface.terrain is not None:
                             t_slide = self.surface.terrain.terrain_sample(next_x, next_y)
@@ -768,7 +804,9 @@ class MotionSolver:
                             'falling': True, 'swim': False, 'state': 'sliding',
                             'source': cur_src, 'fall_time_ms': st.fall_time_ms,
                             'vz': round(-min(WOW_TERMINAL_VELOCITY, slide_vz_down), 3),
-                            'step_ms': slide_step_ms,
+                            # First contact ends the adaptive free-fall tick. Only the
+                            # next position is reached after a full slide tick.
+                            'step_ms': slide_step_ms if slid_steps else step_ms,
                         })
                         slid_steps += 1
                         st.fall_time_ms += slide_step_ms
@@ -797,11 +835,15 @@ class MotionSolver:
                 if slid_off_ledge:
                     continue
 
+                if (sm.source != support_src or not math.isfinite(sm.slope_deg)
+                        or sm.slope_deg > self.max_climb_slope_deg):
+                    raise ValueError('slide ended without a verified standable surface')
                 land_state = 'wade' if self._is_shallow_wade(sm) else 'ground'
                 steps_out.append({
                     'x': cur_x, 'y': cur_y, 'z': cur_z,
                     'falling': False, 'swim': False, 'state': land_state,
-                    'source': support_src, 'fall_time_ms': st.fall_time_ms, 'vz': 0.0, 'step_ms': step_ms,
+                    'source': support_src, 'fall_time_ms': st.fall_time_ms, 'vz': 0.0,
+                    'step_ms': slide_step_ms if slid_steps else step_ms,
                 })
                 land_event = {'kind': 'fall_land', 'fall_time_ms': st.fall_time_ms,
                               'slid_steps': slid_steps,
@@ -1910,5 +1952,3 @@ def expected_solved_endpoint(raw_end: Any, solved_info: dict[str, Any] | None = 
             ):
                 return ep3
     return raw
-
-

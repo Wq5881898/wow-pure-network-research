@@ -12,6 +12,7 @@ import (
 func(b *bridge) Face(ctx context.Context,r *api.FaceRequest)(*emptypb.Empty,error){
  if math.IsNaN(float64(r.Angle))||math.IsInf(float64(r.Angle),0){return nil,status.Error(codes.InvalidArgument,"angle must be finite")}
  b.action.Lock();defer b.action.Unlock()
+ if b.pathFalling || b.isMovementBlocked(){return nil,status.Error(codes.FailedPrecondition,"face requires resolved movement")}
  b.mu.Lock();p:=b.position;ready:=b.positioned;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
  p[3]=float32(math.Mod(float64(r.Angle)+2*math.Pi,2*math.Pi))

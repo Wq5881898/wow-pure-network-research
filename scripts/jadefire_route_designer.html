@@ -3,16 +3,16 @@
 <h1>巡逻路线设计器</h1><label>阶段 <select id="stage"></select></label> <span id="legend"></span>　蓝线：手工草稿。上北下南。<p>更换底图：<input id="photo" type="file" accept="image/png,image/jpeg,image/webp"> 在预览中依次点击 A、B，再填写世界 X,Y。</p><div id="cal" hidden><img id="preview" style="max-width:100%;max-height:40vh;cursor:crosshair"><p id="picked"></p>A <input id="ca" placeholder="世界 X,Y"> B <input id="cb" placeholder="世界 X,Y"><button id="apply">应用校准</button></div>
 <p><output id="pointCoords" aria-live="polite">点击地图上的标点查看坐标</output></p>
 <button id="join" disabled>选中点加入路径</button><button id="remove" disabled>从路径移除选中项</button>
-<label>3D 地图 <select id="previewRegion"><option value="north">冬泉谷 (Winterspring)</option><option value="dustwallow">尘泥沼泽 (Dustwallow Marsh)</option></select></label><button id="preview3d">打开 3D 地图</button>
+<label>3D 地图 <select id="previewRegion"><option value="winterspring-north">冬泉谷北部 (Winterspring)</option><option value="dustwallow">尘泥沼泽 (Dustwallow Marsh)</option></select></label><button id="preview3d">打开 3D 地图</button>
 <details open><summary>路径顺序（拖动排序，也可用 ↑ ↓）</summary><ol id="routeList"></ol></details>
 <input id="file" type="file" accept=".json"><button id="undo">撤销末点</button><button id="save">导出闭环草稿</button><label><input type="checkbox" id="bg" checked>显示底图</label>　<label>缩放 <input type="range" id="zoom" min="1" max="3" value="1" step="0.1"></label>　↑ 北 <svg id="map" aria-label="刷怪点示意图"></svg><p id="order"></p><p id="msg"></p>
 <label>追加世界坐标 X,Y,Z <input id="xyz" placeholder="6475,-955,432.275"></label><button id="add">加入路线</button>
 <script>
 const $=id=>document.getElementById(id), svg=$('map'); let spots=[],route=[],source='';
-const jade={src:'/basemap.png',A:[6547.9766,-1015.0105,119,34],B:[6278.1826,-609.38135,14,97],width:222,height:134};let base=jade,plan=[],picks=[],request=0;
+const jade={src:'/felwood-jadefire-map.png',A:[6547.9766,-1015.0105,119,34],B:[6278.1826,-609.38135,14,97],width:222,height:134};let base=jade,plan=[],picks=[],request=0;
 function node(tag,attrs){let n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);svg.append(n);return n}
-const winterDraft='winter57-60-manual', winter={src:'/winter-map.png',A:[6908.895,-4808.52,266,197],B:[7626.088,-4296.3726,157,64],width:367,height:236};
-$('preview3d').onclick=()=>{const region=$('previewRegion').value;const winterSelected=source===winterDraft||source.includes('winterspring');sessionStorage.setItem('route-preview',JSON.stringify({route:region==='north'&&winterSelected?(route.length?route.map(p=>p.nav_pos):plan):[],spots:region==='north'&&winterSelected?spots.map(p=>p.nav_pos):[]}));window.open('/preview3d?region='+encodeURIComponent(region),'_blank')};
+const winterDraft='winter57-60-manual', winter={src:'/winterspring-map.png',A:[6908.895,-4808.52,266,197],B:[7626.088,-4296.3726,157,64],width:367,height:236};
+$('preview3d').onclick=()=>window.open('/preview3d?region='+encodeURIComponent($('previewRegion').value),'_blank');
 const winterGPS=[
 [6974.314,-4902.669,693.93713],[7028.077,-4884.6387,696.0004],[7145.465,-4885.1987,703.01715],
 [7225.446,-4918.4375,720.3652],[7232.7185,-5005.842,732.01514],[7269.0244,-4999.225,729.57275],
