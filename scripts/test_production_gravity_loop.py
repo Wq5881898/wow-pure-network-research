@@ -726,6 +726,102 @@ class ProductionGravityLoopTests(unittest.TestCase):
         self.assertFalse(resumed_bad)
         self.assertEqual(rec_bad['status'], 'aborted_reentry_endpoint')
 
+    def test_field_leash_multi_chunk_retreat_survives_ground_snapped_chunk_seam(self):
+        import agent_wow_rectangle_worker as worker
+
+        # Exact ora_vot_1_5_20261226_r2 Move 301 coordinates: Detour Z=38.80844 vs
+        # .map ground Z=38.193817 (dz=-0.614623 yd > MAX_VERTICAL_SEAM=0.55 yd).
+        start = [-544.11426, -4271.3145, 41.851776]
+        chunk_end_detour = [-571.35809, -4260.59717, 38.80844]
+        anchor = [-618.518, -4251.67, 38.718]
+
+        leg1 = [
+            {
+                'x': start[0] + (chunk_end_detour[0] - start[0]) * (i / 21.0),
+                'y': start[1] + (chunk_end_detour[1] - start[1]) * (i / 21.0),
+                'z': start[2] + (chunk_end_detour[2] - start[2]) * (i / 21.0),
+            }
+            for i in range(22)
+        ]
+        leg2 = [
+            {
+                'x': chunk_end_detour[0] + (anchor[0] - chunk_end_detour[0]) * (i / 35.0),
+                'y': chunk_end_detour[1] + (anchor[1] - chunk_end_detour[1]) * (i / 35.0),
+                'z': chunk_end_detour[2] + (anchor[2] - chunk_end_detour[2]) * (i / 35.0),
+            }
+            for i in range(1, 36)
+        ]
+
+        # Real .map height dips by -0.614623 yd at chunk_end_detour and matches anchor at anchor.
+        def _vot_return_ground(x, _y):
+            if x >= start[0]:
+                return start[2]
+            if x >= chunk_end_detour[0]:
+                t = (start[0] - x) / (start[0] - chunk_end_detour[0])
+                return start[2] + (38.193817 - start[2]) * t
+            t = min(1.0, (chunk_end_detour[0] - x) / (chunk_end_detour[0] - anchor[0]))
+            return 38.193817 + (anchor[2] - 38.193817) * t
+
+        solver = MotionSolver(_CliffSurfaceProvider(_vot_return_ground))
+        backend, _sent = _make_stub_session(solver, start)
+        pos_box = {'pos': list(start)}
+        esc_box = {'esc': {'origin': list(start), 'points': leg1 + leg2, 'safe_anchor': list(anchor)}}
+        moves = []
+
+        def rpc_fn(method, params):
+            if method != 'bridge.follow_path':
+                return {'result': {'ok': True}}
+            reply, solved_info = send_solved_follow_path(
+                backend,
+                params['points'],
+                run=bool(params.get('run', True)),
+                origin=pos_box['pos'],
+                target_length=50.0,
+            )
+            rpc_fn.last_solved_info = solved_info
+            return reply
+
+        rpc_fn.last_solved_info = None
+
+        resumed, rec = worker.execute_field_leash_retreat_and_resume(
+            reason='test_ora_r2_seam',
+            kills_so_far=72,
+            anchor=anchor,
+            self_guid='14',
+            hostile=set(),
+            deadline=1000.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos_box['pos'],
+            set_pos=lambda p: pos_box.__setitem__('pos', list(p[:3])),
+            get_escape=lambda: esc_box['esc'],
+            set_escape=lambda e: esc_box.__setitem__('esc', e),
+            rpc_fn=rpc_fn,
+            drain_fn=lambda: {
+                'self': {
+                    'level': 4, 'health': 127, 'max_health': 127, 'ghost': False,
+                    'in_combat': math.dist(pos_box['pos'], anchor) > 0.25,
+                },
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+            },
+            stream_now_fn=lambda: 0,
+            wait_recovery_fn=lambda *_a, **_kw: ('ready', {}),
+            inside_fn=lambda _p: False,
+            return_to_bounds_fn=lambda: True,
+            fallback_anchor_resume_fn=lambda: (False, {'status': 'reached_anchor'}),
+            record_move_fn=lambda phase, orig, ch, act: moves.append((phase, orig, ch, act)),
+            clock=lambda: 0.0,
+            wall_clock=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+        self.assertFalse(resumed)
+        self.assertTrue(rec['reached_anchor'])
+        self.assertGreaterEqual(rec['chunks_retreated'], 2)
+        self.assertLessEqual(math.dist(pos_box['pos'], anchor), 0.1)
+        # Verify the first chunk landed at snapped Z=38.193817 (dz=-0.6146 vs Detour Z=38.80844).
+        self.assertAlmostEqual(moves[0][3][2], 38.193817, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

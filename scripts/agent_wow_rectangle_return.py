@@ -65,3 +65,32 @@ def return_chunks(points, origin, anchor, *, max_segment=7, max_total=7):
     if math.dist(here, anchor) > .1:
         raise ValueError('chunked return endpoint not covered')
     return chunks
+
+
+def remaining_return_suffix(chunks):
+    """Flatten `chunks[1:]` without repeating each chunk's leading boundary copy.
+
+    `_chunks` starts every subsequent chunk with a copy of the previous chunk's
+    final waypoint (`chunks[k][0] == chunks[k-1][-1]`). After `chunks[0]` lands
+    at a surface-snapped `actual` position, keeping `chunks[1][0]` would place
+    a stale pre-snap copy of the already-reached endpoint right after `actual`,
+    creating a synthetic vertical-only seam whenever terrain Z differs from
+    Detour voxel Z by more than `MAX_VERTICAL_SEAM`.
+    """
+    if len(chunks) <= 1:
+        return []
+    prev_end = xyz(chunks[0][-1])
+    suffix = []
+    for tail in chunks[1:]:
+        if not tail:
+            continue
+        start_idx = 0
+        if (
+            len(tail) > 1
+            and math.dist(xyz(tail[0]), prev_end) < BRIDGE_MIN_HORIZONTAL_STEP
+        ):
+            start_idx = 1
+        suffix.extend(tail[start_idx:])
+        prev_end = xyz(tail[-1])
+    return suffix
+

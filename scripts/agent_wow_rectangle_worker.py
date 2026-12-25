@@ -16,7 +16,7 @@ from agent_wow_scene_hold import held
 from agent_wow_observed_nav import NavCandidateUnavailable,ObservedNav,PlanningYield
 from agent_wow_stage_cache import staged_build
 from agent_wow_combat_outcome import CombatOutcome
-from agent_wow_rectangle_return import return_chunks, saved_return_suffix
+from agent_wow_rectangle_return import remaining_return_suffix, return_chunks, saved_return_suffix
 from agent_wow_rectangle_surface import ProjectionFailures, melee_surface_prefix, surface_prefix
 from agent_wow_accepted_escape import bind_reverse,accepted_prefix
 from agent_wow_direct_escape import build,xyz,shape,surface
@@ -3067,7 +3067,7 @@ def execute_field_leash_retreat_and_resume(
             expected_end = expected_landing_endpoint(chunk, getattr(rpc_fn, 'last_solved_info', None))
             if math.dist(actual, expected_end) > 0.1:
                 raise RuntimeError('partial field leash recovery endpoint; retain owner')
-            suffix = [p for tail in chunks[1:] for p in tail]
+            suffix = remaining_return_suffix(chunks)
             new_escape = dict(escape, origin=actual, points=points([actual]) + suffix)
             set_escape(new_escape)
             rec['chunks_retreated'] += 1
@@ -4773,7 +4773,7 @@ def main():
                 if math.dist(actual,expected_end)>.1:
                     d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'cursor':b.cursor}
                     raise RuntimeError('partial recovery endpoint; retain owner')
-                suffix=[p for tail in chunks[1:] for p in tail]
+                suffix=remaining_return_suffix(chunks)
                 escape=dict(escape,origin=actual,points=points([actual])+suffix);b._escape_route=b.travel_return_route=escape
                 d['moves'].append({'phase':'recovery','origin':here,'points':chunk,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
                 cur_state=b.drain()
