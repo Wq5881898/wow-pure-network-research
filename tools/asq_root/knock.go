@@ -17,6 +17,57 @@ import (
 
 const knockFlags = 1 | moveFalling | 0x4000 // FORWARD | FALLING | PENDING_STOP, even at zero XY speed.
 
+// swimStartPayload builds MSG_MOVE_START_SWIM (0x0CA) matching the verified
+// 36-byte WoW 3.3.5a client packet (asq_20261225_knock_water_ref01.pkt #834):
+// flags=0x00200000 (SWIMMING only), pitch=0.0, fallTime preserved.
+func swimStartPayload(guid uint64, clock, fallMs uint32, p [4]float32) []byte {
+    const swimFlag = uint32(0x00200000)
+    out := appendPackedGUID(nil, guid)
+    out = binary.LittleEndian.AppendUint32(out, swimFlag)
+    out = binary.LittleEndian.AppendUint16(out, 0)
+    out = binary.LittleEndian.AppendUint32(out, clock)
+    for _, v := range p {
+        out = binary.LittleEndian.AppendUint32(out, math.Float32bits(v))
+    }
+    out = binary.LittleEndian.AppendUint32(out, 0)      // pitch = 0.0
+    out = binary.LittleEndian.AppendUint32(out, fallMs) // preserved fallTime
+    return out
+}
+
+// waterContact returns the first descending time (s) and XYZ where the knockback
+// arc drops to or below (liquidZ - swimDepth), matching Asq Crystal Lake #834.
+func (v impulse) waterContact(origin [4]float32, liquidZ, swimDepth float64) (float64, [4]float32, bool) {
+    targetZ := liquidZ - swimDepth
+    lo := -float64(v.wireZ) / wowGravity
+    if lo < 0 {
+        lo = 0
+    }
+    zAt := func(sec float64) float64 {
+        return float64(origin[2]) - float64(v.wireZ)*sec - .5*wowGravity*sec*sec
+    }
+    for hi := lo + .001; hi <= 2.5; hi += .001 {
+        if zAt(hi) > targetZ {
+            lo = hi
+            continue
+        }
+        for j := 0; j < 24; j++ {
+            mid := .5 * (lo + hi)
+            if zAt(mid) > targetZ {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        d := float64(v.xy) * hi
+        p := origin
+        p[0] += float32(float64(v.x) * d)
+        p[1] += float32(float64(v.y) * d)
+        p[2] = float32(zAt(hi))
+        return hi, p, true
+    }
+    return 0, origin, false
+}
+
 type impulse struct {
     counter uint32
     x,y,xy,wireZ float32

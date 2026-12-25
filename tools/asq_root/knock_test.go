@@ -67,3 +67,41 @@ func TestKnockGeneralDirections(t *testing.T) {
         }
     }
 }
+
+func TestKnockWaterReference(t *testing.T) {
+    records:=asqRecords(t,"ASQ_KNOCK_WATER_PKT","2704d1c4d21b2ac03d18e7a0137cfeecc1d21775264e1d15fbba86f26351b23b")
+    u32:=binary.LittleEndian.Uint32
+    v,ok:=readGeneralImpulse(records[803-1][44:],false)
+    if !ok {t.Fatal("readGeneralImpulse water order")}
+    ack:=records[804-1][44:]
+    withoutCounter:=append(append([]byte{},ack[:2]...),ack[6:]...)
+    origin,_,_,_,_,_,_:=decodeFallFull(withoutCounter)
+    start:=u32(withoutCounter[8:])
+    if !bytes.Equal(ack,insertMovementCounter(10,v.counter,v.body(start,0,origin))) {
+        t.Fatal("water ACK mismatch")
+    }
+    for _,id:=range []int{818,828} {
+        raw:=records[id-1][44:]
+        dt:=u32(raw[8:])-start
+        pos,_,_,_,_,_,_:=decodeFallFull(raw)
+        if !bytes.Equal(raw,v.body(start+dt,dt,pos)) {t.Fatal("water heartbeat mismatch",id)}
+    }
+    swimRaw:=records[834-1][44:]
+    swimDt:=u32(swimRaw[8:])-start
+    swimPos,_,_,_,_,_,_:=decodeFallFull(swimRaw)
+    // decodeFallFull skips pitch when SWIMMING; read exact xyzo directly from #834 payload (offset 12..28).
+    f32:=func(off int)float32{return math.Float32frombits(u32(swimRaw[off:]))}
+    swimPos=[4]float32{f32(12),f32(16),f32(20),f32(24)}
+    wantSwim:=swimStartPayload(10,start+swimDt,swimDt,swimPos)
+    if !bytes.Equal(swimRaw,wantSwim) {
+        t.Fatalf("MSG_MOVE_START_SWIM mismatch:\ngot =%x\nwant=%x",swimRaw,wantSwim)
+    }
+    // Verify parabolic entry matches liquid_z=57.631035 minus measured immersion 1.566475 yd.
+    sec,pos,ok:=v.waterContact(origin,57.631035,1.566475)
+    if !ok || math.Abs(sec*1000-float64(swimDt))>1.0 {
+        t.Fatalf("waterContact dt mismatch: pred=%.2f ref=%d ok=%v",sec*1000,swimDt,ok)
+    }
+    if math.Abs(float64(pos[0]-swimPos[0]))>.01 || math.Abs(float64(pos[1]-swimPos[1]))>.01 || math.Abs(float64(pos[2]-swimPos[2]))>.005 {
+        t.Fatalf("waterContact pos mismatch: pred=%v ref=%v",pos,swimPos)
+    }
+}
