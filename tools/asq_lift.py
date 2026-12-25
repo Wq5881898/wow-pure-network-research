@@ -52,12 +52,12 @@ def platforms(op,data):
         yield obj['guid'],base,mv['transport_progress_ms']
 
 
-def walk_support(surface,origin,exit_side=False):
+def walk_support(surface,origin,exit_side=False,up=False):
     # The gap between these two static floors is supported only by 4170.
     # #134/#135 and #330/#333 bracket the actual changes of support.
     x,y,_=origin
-    yaw=math.radians(30 if exit_side else 120)
-    z=68.55182 if exit_side else 129.993912
+    yaw=math.radians((300 if exit_side else 210) if up else (30 if exit_side else 120))
+    z=68.55182 if exit_side!=up else 129.993912
     distances=range(50,84) if exit_side else range(37)
     points=[(x+.1*d*math.cos(yaw),y+.1*d*math.sin(yaw),z) for d in distances]
     hits=surface.vmap.query_heights(1,points,z_offset=.6,max_dist=1.2)
@@ -67,16 +67,21 @@ def walk_support(surface,origin,exit_side=False):
     return hits[0]['z']
 
 
-def lift_test(backend,phase,walk=False):
+def lift_test(backend,phase,walk=False,up=False):
     import agent_wow_session as session
     path=animation(Path(session.MMAPS).parent/'dbc')
     stage=(-1282.24,182.791797,129.993912) if walk else (-1310.,190.,59.227744)
+    if up:
+        require(walk and abs(height(path,16000)+61.244316)<.001 and height(path,16000)==height(path,19000),'lower stop schedule')
+        stage=(-1279.234,193.6852,68.55182)
+    departure=15000 if up else 0
+    arrival=15000-departure
     pre=create_default_motion_solver(1,mmaps_dir=session.MMAPS)
     try:
         support=pre.surface.sample_batch([stage])[0]
         if walk:
-            walk_support(pre.surface,stage)
-            walk_support(pre.surface,(-1286.2056,189.6602,68.8757),True)
+            walk_support(pre.surface,stage,up=up)
+            walk_support(pre.surface,(-1286.3328,189.58665,68.87566) if up else (-1286.2056,189.6602,68.8757),True,up)
         require(support.source==('vmap' if walk else 'map') and support.water_depth==0 and support.slope_deg<5 and
                 abs(support.z-stage[2])<.005 and pre.surface.line_of_sight(stage,(*stage[:2],stage[2]+4),
                 eye_height=.05,target_height=0,use_cache=False) is True,'stage unsupported')
@@ -98,9 +103,9 @@ def lift_test(backend,phase,walk=False):
         raise RuntimeError('transfer timeout')
 
     first=backend.cursor
-    phase('walk-stage' if walk else 'lift-stage')
-    wait_map(1,stage)
+    phase('up-stage' if up else 'walk-stage' if walk else 'lift-stage')
     try:
+        wait_map(1,stage)
         found=[(pkt,*platform) for pkt in backend.packets if pkt['sequence']>first
                for platform in platforms(pkt['opcode'],base64.b64decode(pkt['payload_base64']))]
         require(len(found)==1,'no unique live lift')
@@ -112,28 +117,28 @@ def lift_test(backend,phase,walk=False):
             require(me['health']==1793 and me['in_combat'] is False and backend.current_map_id==1 and
                     not backend.transfer_pending and math.dist(backend.submitted_position[:3],stage)<.005,'stage changed')
             at=int(progress+backend.stream_now()-pkt['monotonic_ms'])%path[-1][0]
-            if 1150<=at<=2050 and height(path,at)==0:
+            if 1150<=at-departure<=2050 and height(path,at)==height(path,departure):
                 break
             time.sleep(.18)
         else:
-            raise RuntimeError('upper stop unavailable')
+            raise RuntimeError('departure stop unavailable')
         if walk:
-            floor=walk_support(backend.surface_solver.surface,stage)
+            floor=walk_support(backend.surface_solver.surface,stage,up=up)
             require(backend.state['self']['movement']['speeds'][1]==7,'unexpected run speed')
             phase('walk-in',liftGuid=guid,liftSeq=str(pkt['sequence']),progressMs=progress,base=base,floorZ=floor)
             backend.on_transport=True
             center=backend.submitted_position[:3]
-            require(math.dist(center,[-1286.24,189.72,130.12])<.16,'missed center')
-            lower=walk_support(backend.surface_solver.surface,center,True)
+            require(math.dist(center,[-1286.24,189.72,130.12+height(path,departure)])<(.3 if up else .16),'missed center')
+            exit_floor=walk_support(backend.surface_solver.surface,center,True,up)
             deadline=time.monotonic()+19
             last=-2000
             while time.monotonic()<deadline:
                 me=backend.drain()['self']
                 require(me['health']==1793 and me['in_combat'] is False and backend.current_map_id==1,'ride interrupted')
                 at=int(progress+backend.stream_now()-pkt['monotonic_ms'])%path[-1][0]
-                if 16100<=at<=16800:
+                if 1100<=at-arrival<=1800 and height(path,at)==height(path,arrival):
                     phase('lift-gps')
-                    phase('walk-out',floorZ=lower)
+                    phase('walk-out',floorZ=exit_floor)
                     backend.on_transport=False
                     time.sleep(.4)
                     phase('lift-gps')
@@ -142,11 +147,11 @@ def lift_test(backend,phase,walk=False):
                     support=backend.surface_solver.surface.sample_batch([tuple(end)])[0]
                     require(support.source=='vmap' and abs(end[2]-support.z)<.002,'exit support')
                     return
-                if at-last>=2000:
+                if (at-last)%path[-1][0]>=2000:
                     phase('lift-gps')
                     last=at
                 time.sleep(.16)
-            raise RuntimeError('missed lower stop')
+            raise RuntimeError('missed arrival stop')
         phase('lift-board',liftGuid=guid,liftSeq=str(pkt['sequence']),progressMs=progress,base=base)
         backend.on_transport=True
         # No path requests while aboard. Sample actual server positions;

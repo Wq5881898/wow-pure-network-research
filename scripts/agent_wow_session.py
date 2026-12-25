@@ -348,7 +348,8 @@ class PureNetworkBackend:
             if self.session_start_position is None:
                 self.session_start_position = decoded['login']['position_xyzo'][:3]
         if decoded.get('self'):
-            self.observed_position = decoded['self']['movement']['position_xyzo'][:3]
+            observed = decoded['self'].get('movement', {}).get('position_xyzo')
+            self.observed_position = observed[:3] if observed else None
             me_dec = decoded['self']
             if isinstance(me_dec.get('run_speed'), (int, float)) and 0.1 <= float(me_dec['run_speed']) <= 30.0:
                 self.run_speed = float(me_dec['run_speed'])
@@ -381,6 +382,7 @@ class PureNetworkBackend:
         self._last_self_motion_seq = last_m_seq
         # Sync observed_position & submitted_position on MSG_MOVE_TELEPORT_ACK (0x0C7).
         last_tp_seq = int(getattr(self, '_last_teleport_event_seq', 0))
+        latest_teleport = None
         for ev in (decoded.get('event_log') or []):
             ev_seq = int(ev.get('sequence') or 0)
             if ev_seq <= last_tp_seq:
@@ -388,9 +390,7 @@ class PureNetworkBackend:
             if ev.get('kind') == 'teleport_ack' and ev.get('position_xyzo'):
                 if not ev.get('guid') or str(ev.get('guid')) == str(self.self_guid):
                     tp_xyz = [float(v) for v in ev['position_xyzo'][:3]]
-                    self.observed_position = list(tp_xyz)
-                    self.submitted_position = list(tp_xyz)
-                    self.fall_state = None
+                    latest_teleport = (tp_xyz, ev.get('movement_flags'))
                     last_tp_seq = ev_seq
         self._last_teleport_event_seq = last_tp_seq
         # P1-5: Handle SMSG_NEW_WORLD (0x03E) cross-map transfers: sync map/pos, reset fall/cache, rebuild solver.
@@ -400,10 +400,24 @@ class PureNetworkBackend:
             ev_seq = int(ev.get('sequence') or 0)
             if ev_seq <= last_nw_seq:
                 continue
-            if ev.get('kind') == 'new_world' and ev.get('position_xyzo') is not None and ev.get('map') is not None:
+            if ev.get('kind') == 'new_world' and 'local_xyzo' in ev:
+                self.on_transport = True
+                self.current_map_id = int(ev['map'])
+                self.current_position = self.submitted_position = self.observed_position = None
+                self.fall_state = None
+                last_nw_seq = ev_seq
+            elif ev.get('kind') in ('new_world','transport_arrival') and ev.get('position_xyzo') is not None and ev.get('map') is not None:
+                self.on_transport = ev.get('kind') == 'transport_arrival'
                 self.handle_new_world(int(ev['map']), ev['position_xyzo'], settle=True)
                 last_nw_seq = ev_seq
         self._last_new_world_seq = last_nw_seq
+        if latest_teleport and last_tp_seq > last_nw_seq:
+            tp_xyz, tp_flags = latest_teleport
+            self.observed_position = list(tp_xyz)
+            self.submitted_position = list(tp_xyz)
+            self.fall_state = None
+            if tp_flags is not None:
+                self.on_transport = bool(tp_flags & 0x200)
         # P1-2 & P1-3 & P1-4: Sync race/gender DBC geometry, loss-of-control flags, and mirror timers.
         me_cur = decoded.get('self')
         if isinstance(me_cur, dict):
@@ -450,7 +464,7 @@ class PureNetworkBackend:
             unrooted_now = False  # already settled by the Bridge; never replay the fall
         # A confirmed flying hover survives root removal (Asq air01 #829).
         # CAN_FLY alone is not proof of flight. Never resume a superseded fall.
-        if (unrooted_now and not body.get('flightHover') and not self.transfer_pending
+        if (unrooted_now and not body.get('flightHover') and not self.transfer_pending and not getattr(self,'on_transport',False)
                 and not self.control_state.get('rooted') and not self.control_state.get('client_control_disabled')
                 and last_ur_seq > max(last_nw_seq,last_tp_seq)
                 and not getattr(self, '_settling_unroot_fall', False)):

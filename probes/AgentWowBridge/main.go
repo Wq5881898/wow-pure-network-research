@@ -57,6 +57,9 @@ type bridge struct {
   verticalOrders chan rootOrder // Only while a verified vertical arc owns control, protected by mu.
   clientControlDisabled bool // SMSG_CLIENT_CONTROL_UPDATE (0x159) allowMove==0 (Fear/Confuse/Charm/BG lock).
   transferPending bool // SMSG_TRANSFER_PENDING (0x03F) active until SMSG_NEW_WORLD (0x03E) or SMSG_TRANSFER_ABORTED (0x040).
+  pendingTransport bool // NEW_WORLD will contain passenger-local XYZO.
+  transportLocal [4]float32
+  transportUnresolved bool // No authoritative world position for movement or ACKs.
   currentMapID uint32
   chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).

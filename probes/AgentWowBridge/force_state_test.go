@@ -290,6 +290,29 @@ func TestAsqTeleportOrderEcho(t *testing.T) {
 	}
 }
 
+func TestTransportTransferNeverPublishesLocalPosition(t *testing.T) {
+    records:=asqRecords(t,"ASQ_P2_PKT","950c47aebd1da882d3cbae62f04b422f588e1e1fdbbc6657545e8d7d367669bf")
+    fs:=&fakeSessionClient{sentCh:make(chan *mod.SendPacketRequest,1)}
+    b:=&bridge{guid:"10",session:fs}
+    for _,ids:=range [][3]int{{1267,1269,1275},{1511,1513,1518},{1826,1828,1832},{2665,2667,2672},{3397,3399,3403},{3766,3768,3774}} {
+        for _,id:=range ids[:2] {
+            rec:=records[id-1]
+            b.mu.Lock()
+            b.handleForcedMovementPacket(binary.LittleEndian.Uint32(rec[40:]),rec[44:],10)
+            b.mu.Unlock()
+        }
+        select {
+        case ack:=<-fs.sentCh:
+            ref:=records[ids[2]-1]
+            if ack.Opcode!=binary.LittleEndian.Uint32(ref[40:]) || len(ack.Payload)!=0 || len(ref)!=44 {t.Fatal(ids)}
+        case <-time.After(time.Second):t.Fatal("missing worldport ack")
+        }
+        ride:=ids[0]!=3766
+        if b.isMovementBlocked()!=ride || b.positioned==ride || b.serverPositionValid==ride {t.Fatal(ids)}
+        if ride && (b.position==b.transportLocal || b.serverPosition==b.transportLocal) {t.Fatal("local offset exposed")}
+    }
+}
+
 func TestTeleportPacketUpdatesPositionAndAcks(t *testing.T) {
 	fs := &fakeSessionClient{clockMs: 77777, sentCh: make(chan *mod.SendPacketRequest, 2)}
 	b := &bridge{guid: "11", session: fs, position: [4]float32{0, 0, 0, 0}, positioned: true, sequence: 5}

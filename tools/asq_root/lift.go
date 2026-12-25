@@ -37,6 +37,7 @@ func liftMovement(p,base [4]float32, guid uint64, clock,phase,fall,flags uint32)
 var walkAnchor time.Time
 var walkGuid, walkEpoch uint64
 var walkBase [4]float32
+var walkUp bool
 
 func (b *bridge) walkLift(ctx context.Context,r *api.AsqTestRequest,p [4]float32,flags uint32,epoch uint64) (*api.StepResponse,error) {
     bad:=status.Error(codes.Aborted,"walk lift gate")
@@ -46,11 +47,14 @@ func (b *bridge) walkLift(ctx context.Context,r *api.AsqTestRequest,p [4]float32
         return &api.StepResponse{},err
     }
     if r.FloorZ==nil || math.Abs(b.currentMoveSpeed(true,false)-7)>.001 {return nil,bad}
-    entering:=r.Phase=="walk-in" && probePhase=="walk-stage"
+    entering:=r.Phase=="walk-in" && (probePhase=="walk-stage" || probePhase=="up-stage")
     if entering {
+        walkUp=probePhase=="up-stage"
+        stage:=[4]float32{-1282.24,182.791797,129.993912,2.094395}
+        if walkUp {stage=[4]float32{-1279.234,193.6852,68.55182,3.665191}}
         if flags!=0 || len(r.Base)!=4 || r.LiftGuid==0 || r.ProgressMs>=30033 ||
-            !(math.Abs(float64(p[0]+1282.24))<.001 && math.Abs(float64(p[1]-182.791797))<.001 &&
-            math.Abs(float64(p[2]-*r.FloorZ))<.001 && math.Abs(float64(p[2])-129.993912)<.001 && math.Abs(float64(p[3])-2.094395)<.00001) {return nil,bad}
+            !(math.Abs(float64(p[0]-stage[0]))<.001 && math.Abs(float64(p[1]-stage[1]))<.001 &&
+            math.Abs(float64(p[2]-*r.FloorZ))<.001 && math.Abs(float64(p[2]-stage[2]))<.001 && math.Abs(float64(p[3]-stage[3]))<.00001) {return nil,bad}
         for i,v:=range []float32{-1286.24,189.72,130.08,-1.07338} {if !(math.Abs(float64(r.Base[i]-v))<.0001){return nil,bad}}
         b.mu.Lock()
         walkAnchor=time.Time{}
@@ -61,21 +65,32 @@ func (b *bridge) walkLift(ctx context.Context,r *api.AsqTestRequest,p [4]float32
         }
         b.mu.Unlock()
         walkBase,walkGuid,walkEpoch=[4]float32(r.Base),r.LiftGuid,epoch
-    } else if r.Phase!="walk-out" || probePhase!="walk-in" || flags!=0x200 || walkEpoch!=epoch ||
-        !(math.Abs(float64(*r.FloorZ)-68.55182)<.001 && math.Hypot(float64(p[0]-walkBase[0]),float64(p[1]-walkBase[1]))<.16) {return nil,bad}
+    } else {
+        floor,radius:=68.55182,.16
+        if walkUp {floor,radius=129.993912,.3}
+        if r.Phase!="walk-out" || probePhase!="walk-in" || flags!=0x200 || walkEpoch!=epoch ||
+            !(math.Abs(float64(*r.FloorZ)-floor)<.001 && math.Hypot(float64(p[0]-walkBase[0]),float64(p[1]-walkBase[1]))<radius) {return nil,bad}
+    }
     if walkAnchor.IsZero() || time.Since(walkAnchor)>90*time.Second {return nil,bad}
     phase:=func()uint32{return uint32(time.Since(walkAnchor).Milliseconds())%30033}
     lower:=uint32(0)
     base:=walkBase
-    if !entering {lower=15000;base[2]-=61.244316}
+    if entering==walkUp {lower=15000;base[2]-=61.244316}
     if phase()<lower+550 || phase()>lower+2400 {return nil,bad}
     probePhase=r.Phase
     origin:=p
     sn,cs:=math.Sincos(float64(p[3]))
     if !entering {cs,sn=sn,-cs}
+    if !entering && walkUp {cs,sn=-cs,-sn}
     type frame struct{ms,op,mask uint32}
     plan:=[]frame{{0,0xb5,1},{500,0xee,1},{533,0x38d,0x201},{1033,0xee,0x201},{1133,0xb7,0x200}}
     if !entering {plan=[]frame{{0,0xb9,0x208},{500,0xee,0x208},{735,0x38d,0x208},{1150,0xba,0}}}
+    if walkUp {
+        // B #640 is still stepping over the rim at 500ms. Delay attachment
+        // until the center ray reaches the flat Elevatorcar deck at 550ms.
+        plan=[]frame{{0,0xb5,1},{550,0x38d,0x201},{1050,0xee,0x201},{1171,0xb7,0x200}}
+        if !entering {plan=[]frame{{0,0xb8,0x204},{500,0xee,0x204},{719,0x38d,0x204},{1156,0xba,0}}}
+    }
     var start,dt uint32
     for _,f:=range plan {
         var clock uint32
@@ -101,7 +116,10 @@ func (b *bridge) walkLift(ctx context.Context,r *api.AsqTestRequest,p [4]float32
         p[2]=*r.FloorZ
         var raw []byte
         if f.mask&0x200!=0 {
-            if guid!=0 {p[2]=base[2]+.0400390625}
+            if guid!=0 {
+                p[2]=base[2]+.0400390625
+                if walkUp {p[2]=base[2]+.0399782658}
+            }
             raw=liftMovement(p,base,guid,clock,at,ft,f.mask)
         } else {raw=movementPayloadWithFall(10,f.mask,clock,p,ft,0,0,0,0)}
         if _,err:=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:f.op,Payload:raw});err!=nil{return nil,err}

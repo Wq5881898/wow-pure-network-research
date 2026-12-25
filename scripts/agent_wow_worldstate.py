@@ -737,6 +737,15 @@ def replay(trace, _resume=None):
                 template = creature_query(data)
                 templates[str(template["entry"])] = template
                 decoded = []
+            elif op == 0x0ef:
+                # Unit.cpp:15403-15409. This is an impulse, not a position.
+                r = Reader(data)
+                guid, counter = r.guid(), r.u32()
+                dx, dy, speed, wire_z = r.floats(4)
+                r.end()
+                events.append(dict(sequence=seq, kind='knockback', opcode=op, guid=guid,
+                                   counter=counter, direction=[dx, dy], vxy=speed, vz=-wire_z))
+                decoded = []
             elif op == 0x0dd:
                 motion = monster_move(data)
                 motion.update(source_sequence=seq, received_monotonic_ms=packet["monotonic_ms"])
@@ -851,10 +860,12 @@ def replay(trace, _resume=None):
                     r_tp = Reader(data)
                     ev['guid'] = r_tp.guid()
                     r_tp.u32()
-                    r_tp.u32()
+                    ev['movement_flags'] = r_tp.u32()
                     r_tp.u16()
                     r_tp.u32()
                     ev['position_xyzo'] = r_tp.floats(4)
+                    if ev['guid']==trace['self_guid'] and not ev['movement_flags'] & 0x200:
+                        extra.pop('passenger',None)
                 except (DecodeError, ValueError, struct.error):
                     pass
                 events.append(ev);decoded=[]
@@ -895,16 +906,27 @@ def replay(trace, _resume=None):
                 events.append({'sequence':seq,'kind':'environmental_damage','opcode':op,'environmental_damage':dict(dmg)});decoded=[]
             elif op == 0x03f:
                 tp = transfer_pending_packet(data)
+                extra['pending_transfer'] = tp
                 extra["transfer_pending"] = True
                 events.append({'sequence':seq,'kind':'transfer_pending','opcode':op,**tp});decoded=[]
             elif op == 0x040:
                 ab = transfer_aborted_packet(data)
+                extra.pop('pending_transfer', None)
                 extra["transfer_pending"] = False
                 events.append({'sequence':seq,'kind':'transfer_aborted','opcode':op,**ab});decoded=[]
             elif op == 0x03e:
                 nw = new_world_packet(data)
-                login = {"map": nw["map"], "position_xyzo": list(nw["position_xyzo"])}
-                extra["transfer_pending"] = False
+                pending = extra.pop('pending_transfer', {})
+                if 'transport_entry' in pending:
+                    if pending['map'] != nw['map']:
+                        raise DecodeError('transport destination changed')
+                    nw.update(pending, local_xyzo=nw.pop('position_xyzo'))
+                    extra['passenger'] = dict(nw)
+                    login = None
+                else:
+                    extra.pop('passenger', None)
+                    login = {"map": nw["map"], "position_xyzo": list(nw["position_xyzo"])}
+                extra["transfer_pending"] = login is None
                 extra["mirror_timers"].clear()
                 self_g = str(trace.get("self_guid") or "")
                 kept_self = objects.get(self_g)
@@ -915,7 +937,11 @@ def replay(trace, _resume=None):
                     kept_self["client_control_disabled"] = False
                     kept_self["active_cast"] = None
                     mv = dict(kept_self.get("movement") or {})
-                    mv["position_xyzo"] = list(nw["position_xyzo"])
+                    if login is None:
+                        mv.pop('position_xyzo', None)
+                    else:
+                        mv['position_xyzo'] = list(nw['position_xyzo'])
+                    mv.pop('transport', None)
                     kept_self["movement"] = mv
                     objects[self_g] = kept_self
                 motions.clear()
@@ -943,6 +969,19 @@ def replay(trace, _resume=None):
                         obj.pop('force_rooted', None)
                     obj["last_seq"] = seq
                 events.append({"sequence": seq, **e})
+            passenger = extra.get('passenger')
+            if passenger and login is None and 'pending_transfer' not in extra:
+                # Restore world coordinates only from a matching server create,
+                # never by treating the passenger offset as a world position.
+                mv = objects.get(trace['self_guid'], {}).get('movement', {})
+                ride = mv.get('transport') or {}
+                ship = objects.get(ride.get('guid'), {})
+                if (ship.get('fields', {}).get('3') == passenger['transport_entry'] and
+                        ship.get('type_id') == 5 and ride.get('guid') != '0' and
+                        math.dist(ride['local_xyzo'],passenger['local_xyzo']) < .005):
+                    login = dict(map=passenger['map'],position_xyzo=list(mv['position_xyzo']))
+                    extra['transfer_pending'] = False
+                    events.append(dict(sequence=seq,kind='transport_arrival',transport_guid=ride['guid'],**login))
         except (ValueError, struct.error) as exc:
             objects = before
             extra = before_extra
@@ -955,6 +994,9 @@ def replay(trace, _resume=None):
             "scope": "object lifecycle, last update position and server-directed motion paths; no position interpolation", "packets": last_seq, "events": len(events),
             "login": login, "self": summarize(objects[trace["self_guid"]]) if trace["self_guid"] in objects else None,
             "visible_objects": [summarize(o) for o in objects.values()], "creature_templates": templates, "motions": motions, "mirror_timers": {k: dict(v) for k, v in extra["mirror_timers"].items()}, "environmental_damage": list(extra["environmental_damage"]), "current_map": (login.get("map") if isinstance(login, dict) else None), "transfer_pending": bool(extra.get("transfer_pending", False)), "errors": errors, "event_log": events}
+    if extra.get('passenger'):
+        result['transport_passenger'] = dict(extra['passenger'])
+        result['current_map'] = extra['passenger']['map']
     if _resume is not None:
         _resume[:]=[objects,events,errors,last_seq,login,templates,motions,extra]
     return result

@@ -17,15 +17,92 @@ type probeClock struct {
     times []uint32
 }
 
+func TestZeppelinReference(t *testing.T) {
+    records:=asqRecords(t,"ASQ_ZEP_PKT","5e1758f83bf28261eb7242404a53d316ab5ffde257b6be98da74146e4ae9cf10")
+    u32:=binary.LittleEndian.Uint32
+    for _,id:=range []int{1251,1258,1259,3583,3589,3590,4334,4336,4337,6083,6089,6091} {
+        raw:=records[id-1][44:]
+        guid,n,ok:=readPackedGUID(raw[28:]);if !ok {t.Fatal(id)}
+        p,_,_,_,_,_,_:=decodeFallFull(raw)
+        base:=[4]float32{1318.1068,-4658.0469,71.86043,4.8073}
+        if id>=3583 && id<6083 {base=[4]float32{2062.376,292.99805,114.97295,2.87231}}
+        off:=28+n
+        got:=liftMovement(p,base,guid,u32(raw[8:]),u32(raw[off+16:]),u32(raw[off+21:]),u32(raw[2:]))
+        if !bytes.Equal(got[:off],raw[:off]) || !bytes.Equal(got[off+16:],raw[off+16:]) {t.Fatal(id)}
+        if guid==0 {
+            if (id!=3590 && id!=6091) || !bytes.Equal(got,raw) {t.Fatal("detach")}
+            continue
+        }
+        var expected [4]float32
+        for k:=range expected {expected[k]=math.Float32frombits(u32(raw[off+k*4:]))}
+        if !shipNear(shipOffset(p,base),expected,.005) {t.Fatalf("zeppelin transform #%d",id)}
+    }
+}
+
+func TestShipReturnReference(t *testing.T) {
+    records:=asqRecords(t,"ASQ_SHIP_RETURN_PKT","0277be70fd19c9b002db3911a2456d7e8ad53e31d30cab8d9527a0981a76d772")
+    u32:=binary.LittleEndian.Uint32
+    for _,id:=range []int{695,699,700,961,963,983,985} {
+        raw:=records[id-1][44:]
+        guid,n,ok:=readPackedGUID(raw[28:]);if !ok {t.Fatal(id)}
+        p,_,_,_,_,_,_:=decodeFallFull(raw)
+        base:=[4]float32{-14277.7451,582.86615,0,2.8190644}
+        if id>=961 {base=[4]float32{-1005.6134,-3841.6477,0,2.6234884}}
+        off:=28+n
+        got:=liftMovement(p,base,guid,u32(raw[8:]),u32(raw[off+16:]),u32(raw[off+21:]),u32(raw[2:]))
+        if !bytes.Equal(got[:off],raw[:off]) || !bytes.Equal(got[off+16:],raw[off+16:]) {t.Fatal(id)}
+        if guid==0 {
+            if id!=985 || !bytes.Equal(got,raw) {t.Fatal("return detach")}
+            continue
+        }
+        local:=shipOffset(p,base)
+        for k,v:=range local {
+            ref:=math.Float32frombits(u32(raw[off+k*4:]))
+            // B's visual ship motion differs from the server's yaw-only frame.
+            if math.Abs(float64(v-ref)) > []float64{.05,.06,.14,.001}[k] {t.Fatalf("return #%d field %d",id,k)}
+        }
+    }
+}
+
+func TestShipWalkReference(t *testing.T) {
+    records:=asqRecords(t,"ASQ_SHIP_PKT","302a32a736d4a71cdd792245ca3d01a88967b7c68c3134711a1da16ad2e11ad3")
+    u32:=binary.LittleEndian.Uint32
+    for _,id:=range []int{543,548,551,868,889} {
+        raw:=records[id-1][44:]
+        guid,n,ok:=readPackedGUID(raw[28:]);if !ok {t.Fatal(id)}
+        p,_,_,_,_,_,_:=decodeFallFull(raw)
+        off:=28+n
+        base:=[4]float32{-1005.6134,-3841.6477,0,2.6234884}
+        if id>=868 {base=[4]float32{-14277.7451,582.86615,0,2.8190644}}
+        got:=liftMovement(p,base,guid,u32(raw[8:]),u32(raw[off+16:]),u32(raw[off+21:]),u32(raw[2:]))
+        if !bytes.Equal(got[:off],raw[:off]) || !bytes.Equal(got[off+16:],raw[off+16:]) {t.Fatal(id)}
+        if guid==0 && !bytes.Equal(got,raw) {t.Fatal("detach")}
+        // The reference client animates the ship visually. Server transform
+        // is yaw-only; bound observed offset differences, not bit equality.
+        for k:=off;k<off+16;k+=4 {
+            if math.Abs(float64(math.Float32frombits(u32(got[k:]))-math.Float32frombits(u32(raw[k:]))))>.1 {t.Fatalf("ship local %d",id)}
+        }
+    }
+}
+
 func TestWalkLiftRealPackets(t *testing.T) {
     records:=asqRecords(t,"ASQ_LIFT_WALK_PKT","7ed93d2a122620f6a957c2d115689f16a06e76748eee1c7beb39f5aa4e1844b2")
+    checkWalkProjection(t,records,[]int{135,140,143,324,330,333},324,false)
+}
+
+func TestWalkLiftUpRealPackets(t *testing.T) {
+    records:=asqRecords(t,"ASQ_LIFT_UP_PKT","44c78c52d95d817aad537d9ca37fcfb67f2a991b143e95caaecd89e023a436a0")
+    checkWalkProjection(t,records,[]int{640,649,655,849,851,857},849,true)
+}
+
+func checkWalkProjection(t *testing.T,records [][]byte,ids []int,exit int,up bool) {
     u32:=binary.LittleEndian.Uint32
-    for _,id:=range []int{135,140,143,324,330,333} {
+    for _,id:=range ids {
         raw:=records[id-1][44:]
         guid,n,ok:=readPackedGUID(raw[28:]);if !ok {t.Fatal(id)}
         p,_,_,_,_,_,_:=decodeFallFull(raw)
         base:=[4]float32{-1286.24,189.72,130.08,-1.07338}
-        if id>=324 {base[2]-=61.244316}
+        if (id<exit)==up {base[2]-=61.244316}
         off:=28+n
         got:=liftMovement(p,base,guid,u32(raw[8:]),u32(raw[off+16:]),u32(raw[off+21:]),u32(raw[2:]))
         if !bytes.Equal(got[:off],raw[:off]) || !bytes.Equal(got[off+16:],raw[off+16:]) {t.Fatal(id)}

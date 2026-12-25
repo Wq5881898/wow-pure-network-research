@@ -175,7 +175,7 @@ func (b *bridge) validContact(c *rootContact) bool {
 
 // MovementHandler.cpp:676-680,986-989. Reuse the same MovementInfo writer as FollowPath.
 func (b *bridge) enqueueMovementAck(op uint32, guid uint64, counter uint32, speed *float32) {
-	if b.session == nil || b.transferPending || b.clientControlDisabled { return }
+	if b.session == nil || b.transferPending || b.transportUnresolved || b.clientControlDisabled { return }
 	prev, done, epoch := b.ackTail, make(chan struct{}), b.motionEpoch
 	b.ackTail = done
 	// Preserve the ordered root state, including speed changes queued between root and unroot.
@@ -323,14 +323,14 @@ func (b *bridge) isClientControlDisabled() bool {
 
 func (b *bridge) isTransferPending() bool {
 	b.mu.Lock()
-	t := b.transferPending
+	t := b.transferPending || b.transportUnresolved
 	b.mu.Unlock()
 	return t
 }
 
 func (b *bridge) isMovementBlocked() bool {
 	b.mu.Lock()
-	blocked := b.rooted || b.clientControlDisabled || b.transferPending || b.moveFlags&0x200!=0 || (!b.chargingUntil.IsZero() && time.Now().Before(b.chargingUntil))
+	blocked := b.rooted || b.clientControlDisabled || b.transferPending || b.transportUnresolved || b.moveFlags&0x200!=0 || (!b.chargingUntil.IsZero() && time.Now().Before(b.chargingUntil))
 	b.mu.Unlock()
 	return blocked
 }
@@ -348,7 +348,7 @@ func parseClientControlUpdate(payload []byte) (uint64, bool, bool) {
 // SMSG_TRANSFER_PENDING (0x03F): Player.cpp:1561-1565
 // uint32 mapid (+ optional uint32 transportEntry + uint32 origMapId when on transport).
 func parseTransferPending(payload []byte) (uint32, bool) {
-	if len(payload) < 4 {
+	if len(payload) != 4 && len(payload) != 12 {
 		return 0, false
 	}
 	return binary.LittleEndian.Uint32(payload[0:4]), true
@@ -358,7 +358,7 @@ func parseTransferPending(payload []byte) (uint32, bool) {
 // uint32 mapid + float x, y, z, orientation (20 bytes total).
 func parseNewWorld(payload []byte) (uint32, [4]float32, bool) {
 	var pos [4]float32
-	if len(payload) < 20 {
+	if len(payload) != 20 {
 		return 0, pos, false
 	}
 	mapID := binary.LittleEndian.Uint32(payload[0:4])
@@ -583,6 +583,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 	if opcode == 0x0c7 {
 		if guid, counter, flags, pos, ok := parseTeleportPacket(payload); ok && guid == self {
 			b.motionEpoch++
+			b.transportUnresolved = false
 			b.ackFall = fallSnapshot{}
 			b.moveFlags = flags
 			if b.rooted { b.moveFlags = (flags &^ maskMoving) | moveRoot }
@@ -653,11 +654,13 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		if _, ok := parseTransferPending(payload); ok {
 			b.motionEpoch++
 			b.transferPending = true
+			b.pendingTransport = len(payload)==12
 		}
 		return
 	}
 	if opcode == 0x040 {
 		b.transferPending = false
+		b.pendingTransport = false
 		return
 	}
 	if opcode == 0x03e {
@@ -665,11 +668,20 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.motionEpoch++
 			b.ackFall = fallSnapshot{}
 			b.currentMapID = mapID
-			b.position = pos
-			b.positioned = true
-			b.serverPosition = pos
+			// Player.cpp:1583-1586. The worldport ACK is empty even when
+			// the four floats are local offsets. Never publish them as XYZ.
+			b.transportUnresolved = b.pendingTransport
+			b.pendingTransport = false
+			if b.transportUnresolved {
+				b.transportLocal = pos
+			} else {
+				b.position = pos
+				b.serverPosition = pos
+				b.transportLocal = [4]float32{}
+			}
+			b.positioned = !b.transportUnresolved
 			b.serverPositionSeq = b.sequence + 1
-			b.serverPositionValid = true
+			b.serverPositionValid = b.positioned
 			b.transferPending = false
 			b.clientControlDisabled = false
 			b.rooted = false

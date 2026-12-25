@@ -29,11 +29,14 @@ def main():
         shutil.copy2(harness/'probe.go', output/'probe.go')
         shutil.copy2(harness/'coast.go', output/'coast.go')
         shutil.copy2(harness/'lift.go', output/'lift.go')
+        shutil.copy2(harness/'ship.go', output/'ship.go')
+        shutil.copy2(harness/'knock.go', output/'knock.go')
+        shutil.copy2(harness/'knock_test.go', output/'knock_test.go')
         shutil.copy2(harness/'probe_test.go', output/'probe_test.go')
         for filename, marker, addition in (
             ('module.proto', 'service Bridge {', '  rpc AsqRootTest(AsqTestRequest) returns (StepResponse);'),
             ('module.yaml', '\nrpc:', '  asq_root_test: /research.bridge.v1.Bridge/AsqRootTest'),
-            ('module.yaml', '\npackets:', '  SMSG_MOVE_SET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket\n  SMSG_MOVE_UNSET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket'),
+            ('module.yaml', '\npackets:', '  SMSG_MOVE_SET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket\n  SMSG_MOVE_UNSET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket\n  SMSG_MOVE_KNOCK_BACK: /research.bridge.v1.Bridge/OnPacket'),
         ):
             path = output / filename
             text = path.read_text(encoding='utf-8')
@@ -41,7 +44,7 @@ def main():
                 raise RuntimeError('unexpected bridge service declaration')
             path.write_text(text.replace(marker, marker+'\n'+addition), encoding='utf-8')
         with (output/'module.proto').open('a', encoding='utf-8') as stream:
-            stream.write('\nmessage AsqTestRequest { string phase = 1; optional float floor_z = 2; repeated float support_xy = 3; uint64 lift_guid = 4; uint64 lift_seq = 5; uint32 progress_ms = 6; repeated float base = 7; }\n')
+            stream.write('\nmessage AsqTestRequest { string phase = 1; optional float floor_z = 2; repeated float support_xy = 3; uint64 lift_guid = 4; uint64 lift_seq = 5; uint32 progress_ms = 6; repeated float base = 7; repeated float heights = 8; repeated float passenger = 9; }\n')
     tools = output / 'tools'
     tools.mkdir()
     env = {**os.environ, 'GOPROXY': 'https://goproxy.cn,direct', 'CGO_ENABLED': '0',
