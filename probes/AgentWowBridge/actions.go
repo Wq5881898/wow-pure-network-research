@@ -142,25 +142,25 @@ func (m *motionCapture) record(op, flags uint32, p [4]float32, zspeed, xySpeed f
 const swimVerticalEpsilon = 0.001
 
 // swimSegmentMotion computes WoW 3.3.5a MovementFlags and pitch (radians) for a
-// swimming segment. Surface horizontal swimming (|dz| <= 0.001) returns exact
-// flags=0x00200001 and pitch=+0.0 (byte-exact with water_ref01 / Asq P2).
-// Vertical underwater motion sets pitch=clamp(atan2(dz, dxy), [-pi/2, +pi/2])
-// and mutually exclusive ASCENDING (0x00400000) or DESCENDING (0x00800000)
-// per UnitDefines.h:393-395 and WorldSession.cpp:1072-1073.
+// swimming segment matching verified client captures (water_ref01 / Asq P2 and
+// asq_20261226_swim_pitch_ref01.pkt):
+//   - Surface horizontal (|dz| <= 0.001): flags=0x00200001, pitch=+0.0.
+//   - Angled dive/ascend (dxy > 0.001 && |dz| > 0.001): flags=0x00200001
+//     (SWIMMING|FORWARD, no ASCENDING/DESCENDING; #433..#549),
+//     pitch=clamp(atan2(dz, dxy), [-1.553343, +1.553343]).
+//   - Pure vertical swim (dxy <= 0.001 && |dz| > 0.001): flags=0x00600000
+//     (ASCENDING) or 0x00A00000 (DESCENDING), pitch=+0.0 (#597..#674).
 func swimSegmentMotion(dxy, dz float64) (uint32, float32) {
- flags := uint32(moveSwimming)
  if math.Abs(dz) <= swimVerticalEpsilon {
-  return flags | moveForward, 0
+  return moveSwimming | moveForward, 0
  }
- if dxy >= swimVerticalEpsilon {
-  flags |= moveForward
+ if dxy > swimVerticalEpsilon {
+  return moveSwimming | moveForward, clampSwimPitch(float32(math.Atan2(dz, dxy)))
  }
  if dz > 0 {
-  flags |= moveAscending
- } else {
-  flags |= moveDescending
+  return moveSwimming | moveAscending, 0
  }
- return flags, clampSwimPitch(float32(math.Atan2(dz, dxy)))
+ return moveSwimming | moveDescending, 0
 }
 
 func(b *bridge) movePacketWithFallPitch(ctx context.Context,op,flags uint32,p [4]float32,pitch float32,fallTimeMs uint32,zspeed,dirX,dirY,xySpeed float32)error{

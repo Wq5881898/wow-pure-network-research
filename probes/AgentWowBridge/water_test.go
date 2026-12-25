@@ -269,7 +269,7 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
         }
     })
 
-    t.Run("diving_down_sets_negative_pitch_and_descending", func(t *testing.T) {
+    t.Run("angled_dive_uses_forward_flags_and_negative_pitch_without_descending_bit", func(t *testing.T) {
         fs := &recordingSessionClient{clockMs: 20000}
         b := &bridge{
             guid:         "10",
@@ -280,7 +280,7 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
             pathSwimming: true,
             moveFlags:    moveSwimming,
         }
-        // Diagonal 45-degree underwater dive: dxy=0.4, dz=-0.4 -> pitch = -pi/4.
+        // Diagonal 45-degree underwater dive: dxy=0.4, dz=-0.4 -> pitch = -pi/4, flags = 0x00200001.
         _, err := b.FollowPath(context.Background(), &api.PathRequest{
             Run:    true,
             Swim:   true,
@@ -293,8 +293,11 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
         if len(sent) < 3 {
             t.Fatalf("expected >=3 dive packets, got %d", len(sent))
         }
+        if sent[0].Opcode != 0x0b5 {
+            t.Fatalf("dive start op=%#x want 0x0b5", sent[0].Opcode)
+        }
         wantPitch := float32(-math.Pi / 4)
-        wantFlags := uint32(moveSwimming | moveForward | moveDescending)
+        wantFlags := uint32(moveSwimming | moveForward)
         for i, pkt := range sent[:len(sent)-1] {
             if len(pkt.Payload) != 36 {
                 t.Fatalf("dive pkt[%d] len=%d want 36", i, len(pkt.Payload))
@@ -303,7 +306,7 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
             if flags != wantFlags {
                 t.Fatalf("dive pkt[%d] flags=%#08x want %#08x", i, flags, wantFlags)
             }
-            if flags&moveAscending != 0 || flags&moveFalling != 0 {
+            if flags&(moveAscending|moveDescending|moveFalling) != 0 {
                 t.Fatalf("dive pkt[%d] illegal flags=%#08x", i, flags)
             }
             pitch := f32(pkt.Payload, 28)
@@ -318,7 +321,7 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
         }
     })
 
-    t.Run("ascending_sets_positive_pitch_and_ascending_with_transitions", func(t *testing.T) {
+    t.Run("angled_pitch_transitions_emit_0x0DB_without_vertical_flags", func(t *testing.T) {
         fs := &recordingSessionClient{clockMs: 30000}
         b := &bridge{
             guid:         "10",
@@ -329,7 +332,8 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
             pathSwimming: true,
             moveFlags:    moveSwimming,
         }
-        // Multi-segment 3D underwater path: ascend (+45 deg) -> level horizontal -> descend (-45 deg).
+        // Multi-segment 3D underwater path matching mouse-steered client (#433..#549):
+        // ascend (+45 deg) -> level horizontal (0 deg) -> descend (-45 deg) -> steep ascend (clamped +89 deg).
         _, err := b.FollowPath(context.Background(), &api.PathRequest{
             Run:  true,
             Swim: true,
@@ -337,48 +341,64 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
                 {X: 0.3, Y: 0, Z: 50.3},
                 {X: 0.6, Y: 0, Z: 50.3},
                 {X: 0.9, Y: 0, Z: 50.0},
+                {X: 0.905, Y: 0, Z: 50.5},
             },
         })
         if err != nil {
             t.Fatalf("FollowPath 3D swim transitions failed: %v", err)
         }
         sent := fs.snapshot()
-        sawAscend, sawStopAscend, sawDescend := false, false, false
+        sawStartAscend, sawPitchLevel, sawPitchDive, sawPitchClamped := false, false, false, false
         for i, pkt := range sent {
             if len(pkt.Payload) != 36 {
                 t.Fatalf("pkt[%d] op=%#x len=%d want 36", i, pkt.Opcode, len(pkt.Payload))
             }
             flags := u32(pkt.Payload[2:6])
-            if flags&moveAscending != 0 && flags&moveDescending != 0 {
-                t.Fatalf("pkt[%d] violated WorldSession.cpp:1072 ASCENDING|DESCENDING mutual exclusion: %#08x", i, flags)
+            if flags&(moveAscending|moveDescending|moveFalling) != 0 {
+                t.Fatalf("pkt[%d] op=%#x angled swim must not set ASCENDING/DESCENDING/FALLING: %#08x", i, pkt.Opcode, flags)
             }
-            if flags&moveFalling != 0 {
-                t.Fatalf("pkt[%d] unexpected FALLING flag on swim packet: %#08x", i, flags)
+            if pkt.Opcode == 0x359 || pkt.Opcode == 0x3a7 || pkt.Opcode == 0x35a {
+                t.Fatalf("pkt[%d] angled swim must not emit vertical opcode %#x", i, pkt.Opcode)
             }
             pitch := f32(pkt.Payload, 28)
-            if flags == moveSwimming|moveForward|moveAscending && pitch > 0.7 {
-                sawAscend = true
+            if math.Abs(float64(pitch)) > float64(swimMaxPitch)+1e-6 {
+                t.Fatalf("pkt[%d] op=%#x pitch=%v exceeds +/-%v", i, pkt.Opcode, pitch, swimMaxPitch)
             }
-            if pkt.Opcode == 0x35a && flags == moveSwimming|moveForward && u32(pkt.Payload[28:32]) == 0 {
-                sawStopAscend = true
+            if pkt.Opcode == 0x0b5 && flags == moveSwimming|moveForward && pitch > 0.7 {
+                sawStartAscend = true
             }
-            if pkt.Opcode == 0x3a7 && flags == moveSwimming|moveForward|moveDescending && pitch < -0.7 {
-                sawDescend = true
+            if pkt.Opcode == 0x0db && flags == moveSwimming|moveForward && u32(pkt.Payload[28:32]) == 0 {
+                sawPitchLevel = true
+            }
+            if pkt.Opcode == 0x0db && flags == moveSwimming|moveForward && pitch < -0.7 {
+                sawPitchDive = true
+            }
+            if pkt.Opcode == 0x0db && flags == moveSwimming|moveForward && u32(pkt.Payload[28:32]) == math.Float32bits(swimMaxPitch) {
+                sawPitchClamped = true
             }
         }
-        if !sawAscend || !sawStopAscend || !sawDescend {
-            t.Fatalf("missing expected 3D swim transitions: ascend=%v stopAscend=%v descend=%v",
-                sawAscend, sawStopAscend, sawDescend)
+        if !sawStartAscend || !sawPitchLevel || !sawPitchDive || !sawPitchClamped {
+            t.Fatalf("missing expected 3D angled swim packets: startAscend=%v pitchLevel=%v pitchDive=%v pitchClamped=%v",
+                sawStartAscend, sawPitchLevel, sawPitchDive, sawPitchClamped)
         }
     })
 
     t.Run("clamping_limits_pure_vertical_and_exact_wire_length", func(t *testing.T) {
-        // 1. Pitch clamping & sign normalization.
+        // 1. Pitch clamping to verified +/-89.00 deg (1.553343, 0x3fc6d3f2 / 0xbfc6d3f2) & sign normalization.
+        if swimMaxPitch != float32(1.553343) || math.Float32bits(swimMaxPitch) != 0x3fc6d3f2 {
+            t.Fatalf("swimMaxPitch=%v (%#08x) want 1.553343 (0x3fc6d3f2)", swimMaxPitch, math.Float32bits(swimMaxPitch))
+        }
         if got := clampSwimPitch(2.5); got != swimMaxPitch {
             t.Fatalf("clamp(+2.5)=%v want %v", got, swimMaxPitch)
         }
         if got := clampSwimPitch(-2.5); got != -swimMaxPitch {
             t.Fatalf("clamp(-2.5)=%v want %v", got, -swimMaxPitch)
+        }
+        if got := clampSwimPitch(float32(math.Pi / 2)); got != swimMaxPitch {
+            t.Fatalf("clamp(+pi/2)=%v want %v", got, swimMaxPitch)
+        }
+        if got := clampSwimPitch(float32(-math.Pi / 2)); got != -swimMaxPitch {
+            t.Fatalf("clamp(-pi/2)=%v want %v", got, -swimMaxPitch)
         }
         negZero := float32(math.Copysign(0, -1))
         for _, bad := range []float32{negZero, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
@@ -387,27 +407,43 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
             }
         }
 
+        // Exact swimSegmentMotion boundary matrix.
+        if fl, pt := swimSegmentMotion(0.5, 0.001); fl != moveSwimming|moveForward || math.Float32bits(pt) != 0 {
+            t.Fatalf("surface boundary got flags=%#08x pitch=%v", fl, pt)
+        }
+        if fl, pt := swimSegmentMotion(0.002, -0.5); fl != moveSwimming|moveForward || pt != -swimMaxPitch {
+            t.Fatalf("angled steep dive got flags=%#08x pitch=%v", fl, pt)
+        }
+        if fl, pt := swimSegmentMotion(0.001, -0.5); fl != moveSwimming|moveDescending || math.Float32bits(pt) != 0 {
+            t.Fatalf("pure vertical dive boundary got flags=%#08x pitch=%v", fl, pt)
+        }
+        if fl, pt := swimSegmentMotion(0.001, 0.5); fl != moveSwimming|moveAscending || math.Float32bits(pt) != 0 {
+            t.Fatalf("pure vertical ascend boundary got flags=%#08x pitch=%v", fl, pt)
+        }
+
         // 2. Exact wire length (no 16-byte jump tail on swim) for 1-byte and 4-byte packed GUIDs.
         p := [4]float32{1, 2, 3, 0.5}
-        w1 := movementPayloadWithPitch(10, moveSwimming|moveDescending, 1234, p, -3.0, 500, 9, 9, 9, 9)
+        w1 := movementPayloadWithPitch(10, moveSwimming|moveForward, 1234, p, -3.0, 500, 9, 9, 9, 9)
         if len(w1) != 36 {
             t.Fatalf("1-byte GUID swim payload len=%d want 36", len(w1))
         }
-        if got := f32(w1, 28); got != -swimMaxPitch {
-            t.Fatalf("clamped wire pitch=%v want %v", got, -swimMaxPitch)
+        if got := f32(w1, 28); got != -swimMaxPitch || u32(w1[28:32]) != 0xbfc6d3f2 {
+            t.Fatalf("clamped wire pitch=%v (%#08x) want %v (0xbfc6d3f2)", got, u32(w1[28:32]), -swimMaxPitch)
         }
         if gotFall := u32(w1[32:36]); gotFall != 500 {
             t.Fatalf("fallTime=%d want 500", gotFall)
         }
-        w4 := movementPayloadWithPitch(0x01020304, moveSwimming|moveAscending, 1234, p, 3.0, 750, 9, 9, 9, 9)
+        w4 := movementPayloadWithPitch(0x01020304, moveSwimming|moveForward, 1234, p, 3.0, 750, 9, 9, 9, 9)
         if len(w4) != 39 {
             t.Fatalf("4-byte GUID swim payload len=%d want 39", len(w4))
         }
-        if got := f32(w4, 31); got != swimMaxPitch {
-            t.Fatalf("clamped 4-byte GUID wire pitch=%v want %v", got, swimMaxPitch)
+        if got := f32(w4, 31); got != swimMaxPitch || u32(w4[31:35]) != 0x3fc6d3f2 {
+            t.Fatalf("clamped 4-byte GUID wire pitch=%v (%#08x) want %v (0x3fc6d3f2)", got, u32(w4[31:35]), swimMaxPitch)
         }
 
-        // 3. Pure vertical dive (0x3A7 -> 0x0EE -> 0x35A) and pure vertical ascent (0x359 -> 0x0EE -> 0x35A).
+        // 3. Pure vertical dive (0x3A7 0x00A00000 -> 0x0EE 0x00A00000 -> 0x35A 0x00200000) and
+        // pure vertical ascent (0x359 0x00600000 -> 0x0EE 0x00600000 -> 0x35A 0x00200000),
+        // all with pitch = +0.000000 matching real Space/X capture (#597..#674).
         fs := &recordingSessionClient{clockMs: 40000}
         b := &bridge{
             guid:         "10",
@@ -428,10 +464,15 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
             t.Fatalf("unexpected pure vertical dive opcodes: count=%d first=%#x last=%#x",
                 len(diveSent), diveSent[0].Opcode, diveSent[len(diveSent)-1].Opcode)
         }
-        if len(diveSent[0].Payload) != 36 || u32(diveSent[0].Payload[2:6]) != moveSwimming|moveDescending ||
-            f32(diveSent[0].Payload, 28) != -swimMaxPitch {
-            t.Fatalf("pure vertical dive start mismatch: len=%d flags=%#08x pitch=%v",
-                len(diveSent[0].Payload), u32(diveSent[0].Payload[2:6]), f32(diveSent[0].Payload, 28))
+        for i, pkt := range diveSent {
+            wantFl := uint32(moveSwimming | moveDescending)
+            if i == len(diveSent)-1 {
+                wantFl = moveSwimming
+            }
+            if len(pkt.Payload) != 36 || u32(pkt.Payload[2:6]) != wantFl || u32(pkt.Payload[28:32]) != 0 {
+                t.Fatalf("pure vertical dive pkt[%d] op=%#x mismatch: len=%d flags=%#08x want=%#08x pitch=%#08x",
+                    i, pkt.Opcode, len(pkt.Payload), u32(pkt.Payload[2:6]), wantFl, u32(pkt.Payload[28:32]))
+            }
         }
         if math.Abs(float64(b.position[2]-49.5)) > 1e-4 {
             t.Fatalf("post-dive Z=%v want 49.5", b.position[2])
@@ -448,14 +489,96 @@ func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
             t.Fatalf("unexpected pure vertical ascend opcodes: count=%d first=%#x last=%#x",
                 len(ascSent), ascSent[0].Opcode, ascSent[len(ascSent)-1].Opcode)
         }
-        if len(ascSent[0].Payload) != 36 || u32(ascSent[0].Payload[2:6]) != moveSwimming|moveAscending ||
-            f32(ascSent[0].Payload, 28) != swimMaxPitch {
-            t.Fatalf("pure vertical ascend start mismatch: len=%d flags=%#08x pitch=%v",
-                len(ascSent[0].Payload), u32(ascSent[0].Payload[2:6]), f32(ascSent[0].Payload, 28))
+        for i, pkt := range ascSent {
+            wantFl := uint32(moveSwimming | moveAscending)
+            if i == len(ascSent)-1 {
+                wantFl = moveSwimming
+            }
+            if len(pkt.Payload) != 36 || u32(pkt.Payload[2:6]) != wantFl || u32(pkt.Payload[28:32]) != 0 {
+                t.Fatalf("pure vertical ascend pkt[%d] op=%#x mismatch: len=%d flags=%#08x want=%#08x pitch=%#08x",
+                    i, pkt.Opcode, len(pkt.Payload), u32(pkt.Payload[2:6]), wantFl, u32(pkt.Payload[28:32]))
+            }
         }
         if math.Abs(float64(b.position[2]-50.0)) > 1e-4 {
             t.Fatalf("post-ascend Z=%v want 50.0", b.position[2])
         }
     })
+}
+
+func TestAsqSwimPitchCapture(t *testing.T) {
+    records := asqRecords(t, "ASQ_SWIM_PITCH_PKT", "77632d0d826abaf1157acbd8b4c342299bf7560f744694da61b1f417663c56a3")
+    u32 := binary.LittleEndian.Uint32
+    f32 := func(b []byte, off int) float32 { return math.Float32frombits(u32(b[off : off+4])) }
+
+    // 1. Verify exact +/-89.00 deg pitch clamp (#473 -1.553343, #542 +1.553343) and mouse-steered
+    // angled swim (#433..#549: never sets ASCENDING/DESCENDING, always within +/-swimMaxPitch).
+    angledCount := 0
+    for seq := 433; seq <= 549; seq++ {
+        h := records[seq-1]
+        if string(h[:4]) != "CMSG" {
+            continue
+        }
+        op := u32(h[40:])
+        switch op {
+        case 0x0b5, 0x0b7, 0x0db, 0x0ee:
+        default:
+            continue
+        }
+        body := h[44:]
+        if len(body) != 36 {
+            t.Fatalf("angled swim #%d op=%#x len=%d want 36", seq, op, len(body))
+        }
+        flags := u32(body[2:6])
+        if flags&(moveAscending|moveDescending) != 0 {
+            t.Fatalf("angled swim #%d op=%#x unexpected vertical flags=%#08x", seq, op, flags)
+        }
+        pitch := f32(body, 28)
+        if math.Abs(float64(pitch)) > float64(swimMaxPitch)+1e-6 {
+            t.Fatalf("angled swim #%d pitch=%v exceeds +/-%v", seq, pitch, swimMaxPitch)
+        }
+        angledCount++
+    }
+    if angledCount < 20 {
+        t.Fatalf("expected >=20 angled swim packets in #433..#549, got %d", angledCount)
+    }
+
+    // 2. Byte-exact wire parity against real client packets across both mouse-steered pitch
+    // clamp extremes (#473, #542) and pure vertical Space/X sequences (#597..#626).
+    for _, tc := range []struct {
+        seq       int
+        wantOp    uint32
+        wantFlags uint32
+        wantPitch float32
+    }{
+        {473, 0x0b5, moveSwimming | moveForward, -swimMaxPitch},
+        {542, 0x0db, moveSwimming, swimMaxPitch},
+        {597, 0x3a7, moveSwimming | moveDescending, 0},
+        {600, 0x0ee, moveSwimming | moveDescending, 0},
+        {605, 0x35a, moveSwimming, 0},
+        {620, 0x359, moveSwimming | moveAscending, 0},
+        {622, 0x0ee, moveSwimming | moveAscending, 0},
+        {626, 0x35a, moveSwimming, 0},
+    } {
+        h := records[tc.seq-1]
+        if string(h[:4]) != "CMSG" || u32(h[40:]) != tc.wantOp {
+            t.Fatalf("#%d got dir=%q op=%#x want CMSG %#x", tc.seq, string(h[:4]), u32(h[40:]), tc.wantOp)
+        }
+        body := h[44:]
+        if len(body) != 36 {
+            t.Fatalf("#%d len=%d want 36", tc.seq, len(body))
+        }
+        if gotFlags := u32(body[2:6]); gotFlags != tc.wantFlags {
+            t.Fatalf("#%d flags=%#08x want %#08x", tc.seq, gotFlags, tc.wantFlags)
+        }
+        if gotPitchBits := u32(body[28:32]); gotPitchBits != math.Float32bits(tc.wantPitch) {
+            t.Fatalf("#%d pitch=%v (%#08x) want %v (%#08x)",
+                tc.seq, f32(body, 28), gotPitchBits, tc.wantPitch, math.Float32bits(tc.wantPitch))
+        }
+        p := [4]float32{f32(body, 12), f32(body, 16), f32(body, 20), f32(body, 24)}
+        got := movementPayloadWithPitch(10, tc.wantFlags, u32(body[8:12]), p, tc.wantPitch, u32(body[32:36]), 0, 0, 0, 0)
+        if !bytes.Equal(got, body) {
+            t.Fatalf("#%d byte mismatch:\ngot =%x\nwant=%x", tc.seq, got, body)
+        }
+    }
 }
 

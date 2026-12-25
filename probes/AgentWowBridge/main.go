@@ -93,12 +93,13 @@ type bridge struct {
   fallZSpeed0, fallZSpeed, fallSin, fallCos, fallXY float32
 }
 
-// UnitDefines.h:393-395 & VehicleDefines.h:45 (default pitch bounds [-pi/2, +pi/2]).
+// UnitDefines.h:393-395 & verified WoW 3.3.5a client capture
+// asq_20261226_swim_pitch_ref01.pkt (#473 -1.553343, #542 +1.553343; ±89.00 deg).
 const (
  moveSwimming   = 0x00200000 // MOVEMENTFLAG_SWIMMING
  moveAscending  = 0x00400000 // MOVEMENTFLAG_ASCENDING
  moveDescending = 0x00800000 // MOVEMENTFLAG_DESCENDING
- swimMaxPitch   = float32(math.Pi / 2)
+ swimMaxPitch   = float32(1.553343)
 )
 
 func clampSwimPitch(pitch float32) float32 {
