@@ -4,11 +4,50 @@ import (
     "bytes"
     "context"
     "encoding/binary"
+    "encoding/hex"
+    "math"
     "testing"
     "time"
 
     api "wow-research/bridge/api"
 )
+
+func TestSwimStartPayload(t *testing.T) {
+    // Verified 36-byte WoW 3.3.5a client packet: asq_20261225_knock_water_ref01.pkt #834.
+    want, err := hex.DecodeString("010a0000200000004591a46ae95114c64a55b6c31c426042a60a063f0000000003050000")
+    if err != nil {
+        t.Fatal(err)
+    }
+    u32 := binary.LittleEndian.Uint32
+    f32 := func(off int) float32 { return math.Float32frombits(u32(want[off:])) }
+    p := [4]float32{f32(12), f32(16), f32(20), f32(24)}
+    got := swimStartPayload(10, 1789169989, 1283, p)
+    if len(got) != 36 {
+        t.Fatalf("len=%d want 36", len(got))
+    }
+    if !bytes.Equal(got, want) {
+        t.Fatalf("swimStartPayload mismatch:\ngot =%x\nwant=%x", got, want)
+    }
+    if u32(got[2:6]) != 0x00200000 || binary.LittleEndian.Uint16(got[6:8]) != 0 ||
+        u32(got[8:12]) != 1789169989 || u32(got[28:32]) != 0 || u32(got[32:36]) != 1283 {
+        t.Fatalf("unexpected swimStartPayload fields: %x", got)
+    }
+    // Verify exact parity with movementPayloadWithFall for multi-byte packed GUIDs and zero fallMs.
+    for _, tc := range []struct {
+        guid   uint64
+        fallMs uint32
+        wantN  int
+    }{
+        {10, 0, 36},
+        {0x01020304, 750, 39},
+    } {
+        a := swimStartPayload(tc.guid, 12345, tc.fallMs, p)
+        b := movementPayloadWithFall(tc.guid, 0x00200000, 12345, p, tc.fallMs, 0, 0, 0, 0)
+        if len(a) != tc.wantN || !bytes.Equal(a, b) {
+            t.Fatalf("guid=%#x fallMs=%d mismatch: len=%d got=%x want=%x", tc.guid, tc.fallMs, len(a), a, b)
+        }
+    }
+}
 
 // Replay only the final vertical step using the original client's measured
 // clock and contact coordinates. Terrain and the full trajectory are checked

@@ -17,22 +17,9 @@ import (
 
 const knockFlags = 1 | moveFalling | 0x4000 // FORWARD | FALLING | PENDING_STOP, even at zero XY speed.
 
-// swimStartPayload builds MSG_MOVE_START_SWIM (0x0CA) matching the verified
-// 36-byte WoW 3.3.5a client packet (asq_20261225_knock_water_ref01.pkt #834):
-// flags=0x00200000 (SWIMMING only), pitch=0.0, fallTime preserved.
-func swimStartPayload(guid uint64, clock, fallMs uint32, p [4]float32) []byte {
-    const swimFlag = uint32(0x00200000)
-    out := appendPackedGUID(nil, guid)
-    out = binary.LittleEndian.AppendUint32(out, swimFlag)
-    out = binary.LittleEndian.AppendUint16(out, 0)
-    out = binary.LittleEndian.AppendUint32(out, clock)
-    for _, v := range p {
-        out = binary.LittleEndian.AppendUint32(out, math.Float32bits(v))
-    }
-    out = binary.LittleEndian.AppendUint32(out, 0)      // pitch = 0.0
-    out = binary.LittleEndian.AppendUint32(out, fallMs) // preserved fallTime
-    return out
-}
+// swimStartPayload (36B MSG_MOVE_START_SWIM 0x0CA: flags=0x00200000, pitch=0.0,
+// preserved fallTime) is defined canonically in probes/AgentWowBridge/actions.go
+// (compiled into the same package main by scripts/build_bridge_offline.py --asq-root-test).
 
 // waterContact returns the first descending time (s) and XYZ where the knockback
 // arc drops to or below (liquidZ - swimDepth), matching Asq Crystal Lake #834.
@@ -73,29 +60,45 @@ type impulse struct {
     x,y,xy,wireZ float32
 }
 
-func readImpulse(data []byte,vertical bool) (impulse,bool) {
-    id,off,ok:=readPackedGUID(data)
-    if !ok || id!=10 || len(data)!=off+20 {return impulse{},false}
-    f:=func(k int)float32{return math.Float32frombits(binary.LittleEndian.Uint32(data[off+k:]))}
-    v:=impulse{binary.LittleEndian.Uint32(data[off:]),f(4),f(8),f(12),f(16)}
-    ok=v.x == -1 && v.y==0 && ((vertical && v.xy==0 && v.wireZ>=-8 && v.wireZ<=-7) ||
-        (!vertical && v.xy==10 && v.wireZ == -10))
-    return v,ok
+// parseKnockImpulseRaw decodes packedGUID + counter + (x, y, xy, wireZ) from
+// SMSG_MOVE_KNOCK_BACK (0x0EF) without imposing a direction gate.
+func parseKnockImpulseRaw(data []byte) (uint64, impulse, bool) {
+    id, off, ok := readPackedGUID(data)
+    if !ok || len(data) != off+20 {
+        return 0, impulse{}, false
+    }
+    f := func(k int) float32 {
+        return math.Float32frombits(binary.LittleEndian.Uint32(data[off+k:]))
+    }
+    v := impulse{binary.LittleEndian.Uint32(data[off:]), f(4), f(8), f(12), f(16)}
+    return id, v, true
+}
+
+func readImpulse(data []byte, vertical bool) (impulse, bool) {
+    id, v, ok := parseKnockImpulseRaw(data)
+    if !ok || id != 10 {
+        return impulse{}, false
+    }
+    ok = v.x == -1 && v.y == 0 && ((vertical && v.xy == 0 && v.wireZ >= -8 && v.wireZ <= -7) ||
+        (!vertical && v.xy == 10 && v.wireZ == -10))
+    return v, ok
 }
 
 // readGeneralImpulse parses SMSG_MOVE_KNOCK_BACK for any unit-length horizontal
 // direction (dx, dy). Callers MUST separately prove the corridor along (dx, dy)
 // is clear of terrain walls and static M2/WMO geometry before using it live.
-func readGeneralImpulse(data []byte,vertical bool) (impulse,bool) {
-    id,off,ok:=readPackedGUID(data)
-    if !ok || id!=10 || len(data)!=off+20 {return impulse{},false}
-    f:=func(k int)float32{return math.Float32frombits(binary.LittleEndian.Uint32(data[off+k:]))}
-    v:=impulse{binary.LittleEndian.Uint32(data[off:]),f(4),f(8),f(12),f(16)}
-    mag:=math.Hypot(float64(v.x),float64(v.y))
-    if math.IsNaN(mag) || math.Abs(mag-1.0)>.005 {return impulse{},false}
-    ok=(vertical && v.xy==0 && v.wireZ>=-8 && v.wireZ<=-7) ||
-        (!vertical && v.xy>0 && v.xy<=20 && v.wireZ>=-20 && v.wireZ<=-1)
-    return v,ok
+func readGeneralImpulse(data []byte, vertical bool) (impulse, bool) {
+    id, v, ok := parseKnockImpulseRaw(data)
+    if !ok || id != 10 {
+        return impulse{}, false
+    }
+    mag := math.Hypot(float64(v.x), float64(v.y))
+    if math.IsNaN(mag) || math.Abs(mag-1.0) > .005 {
+        return impulse{}, false
+    }
+    ok = (vertical && v.xy == 0 && v.wireZ >= -8 && v.wireZ <= -7) ||
+        (!vertical && v.xy > 0 && v.xy <= 20 && v.wireZ >= -20 && v.wireZ <= -1)
+    return v, ok
 }
 
 func (v impulse) body(clock,dt uint32,p [4]float32) []byte {

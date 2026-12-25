@@ -157,7 +157,13 @@ func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]floa
   }else if b.moveFlags&0x00200000!=0 {fallTimeMs=b.ackFall.ms}
   b.mu.Unlock()
  }
- _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:movementPayloadWithFall(guid,flags,clock.ClientTimeMs,p,fallTimeMs,zspeed,dirX,dirY,xySpeed)})
+ var payload []byte
+ if op==0xca && flags==0x00200000 {
+  payload=swimStartPayload(guid,clock.ClientTimeMs,fallTimeMs,p)
+ }else{
+  payload=movementPayloadWithFall(guid,flags,clock.ClientTimeMs,p,fallTimeMs,zspeed,dirX,dirY,xySpeed)
+ }
+ _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:payload})
  if err==nil && op==0xca {
   b.mu.Lock()
   if !b.transferPending && (!b.serverPositionValid || b.serverPositionSeq<=b.startSeq) && !b.rooted && !b.clientControlDisabled {
@@ -167,6 +173,14 @@ func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]floa
  }
  if err==nil && b.motion!=nil {b.motion.record(op,flags,p,zspeed,xySpeed)}
  return err
+}
+
+// swimStartPayload builds the canonical MSG_MOVE_START_SWIM (0x0CA) payload
+// (36 bytes for a 1-byte packed GUID) matching WoW 3.3.5a client captures
+// (Asq P2 #4104/#4477 and Crystal Lake knock-water #834):
+// flags=0x00200000 (MOVEMENTFLAG_SWIMMING only), pitch=0.0, fallTime preserved.
+func swimStartPayload(guid uint64, clock, fallMs uint32, p [4]float32) []byte {
+ return movementPayloadWithFall(guid,0x00200000,clock,p,fallMs,0,0,0,0)
 }
 
 func(b *bridge) movePacket(ctx context.Context,op,flags uint32,p [4]float32)error{
@@ -542,8 +556,12 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  // position. Every later plan then starts from a place the character is not
  // in, which is how a retreat walks the character into a building and keeps
  // it walking forward (2026-11-01).
- b.mu.Lock()
- confirmed:=b.serverPositionValid && b.serverPositionSeq>b.startSeq
+  b.mu.Lock()
+  if b.transportUnresolved {
+   b.mu.Unlock()
+   return nil,status.Error(codes.Aborted,"transport world position unresolved")
+  }
+  confirmed:=b.serverPositionValid && b.serverPositionSeq>b.startSeq
  if confirmed{
   b.position=b.serverPosition
   if b.pathFalling{
