@@ -65,6 +65,7 @@ type bridge struct {
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
   ackFall fallSnapshot // Same mu-protected sample as position and moveFlags, never read action-owned integrator fields from OnPacket.
   ackTail chan struct{} // FIFO for position-bearing ACKs; protected by mu.
+  flightRevoke *flightRevokeState // mu-protected; horizontal airborne 0x344->0x345 handoff to FollowPath.
   motionEpoch uint64 // Invalidate delayed replies across a relocation or transfer.
   motion *motionCapture // Per FollowPath call, serialized by action.
   pathSwimming bool // Protected by action; persists across bounded path calls.

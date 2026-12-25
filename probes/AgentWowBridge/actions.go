@@ -221,6 +221,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  if len(r.FallStepMs)!=0 && len(r.FallStepMs)!=len(r.Points){
   return nil,status.Error(codes.InvalidArgument,"fall_step_ms requires one value per waypoint")
  }
+ if err=b.adoptFlightRevokeFall(ctx);err!=nil{return nil,err}
  b.mu.Lock();p:=b.position;ready:=b.positioned;startSeq:=b.sequence;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
  landFlags:=uint32(0x101);landStop:=uint32(0x100)

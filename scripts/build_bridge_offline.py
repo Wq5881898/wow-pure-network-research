@@ -36,7 +36,7 @@ def main():
         for filename, marker, addition in (
             ('module.proto', 'service Bridge {', '  rpc AsqRootTest(AsqTestRequest) returns (StepResponse);'),
             ('module.yaml', '\nrpc:', '  asq_root_test: /research.bridge.v1.Bridge/AsqRootTest'),
-            ('module.yaml', '\npackets:', '  SMSG_MOVE_SET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket\n  SMSG_MOVE_UNSET_CAN_FLY: /research.bridge.v1.Bridge/OnPacket\n  SMSG_MOVE_KNOCK_BACK: /research.bridge.v1.Bridge/OnPacket'),
+            ('module.yaml', '\npackets:', '  SMSG_MOVE_KNOCK_BACK: /research.bridge.v1.Bridge/OnPacket'),
         ):
             path = output / filename
             text = path.read_text(encoding='utf-8')

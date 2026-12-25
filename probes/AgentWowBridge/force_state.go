@@ -687,6 +687,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.rooted = false
 			b.chargingUntil = time.Time{}
 			b.moveFlags = 0
+			b.flightRevoke = nil
 			b.pathSwimming = false
 			b.resetFallState()
 			if b.session != nil {
@@ -701,6 +702,12 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 				}()
 			}
 		}
+		return
+	}
+
+	// 8. SMSG_MOVE_UNSET_CAN_FLY (0x344) while flying horizontally forward -> 56B 0x345 ACK + real gravity fall.
+	if opcode == flightDisable {
+		b.handleHorizontalFlightRevoke(payload, self)
 		return
 	}
 }
