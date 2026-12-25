@@ -58,6 +58,83 @@
       "scanned_at": "2026-12-26",
       "status": "distilled",
       "note": "简化后必复检最终执行折线、严格导入拦截、通用入口接线与避免二维坐标跨楼层缓存"
+    },
+    "docs/客户端已验证操作复用索引.md": {
+      "size": 63474,
+      "mtime_ms": 1797577062056,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "三大实战安全红线、暮色森林防 Chain-Aggro 撤离与跨级 fight_budget_s>=32s、墓地围合出口拆短腿、邮箱 7 守卫与螺旋塔下塔约束"
+    },
+    "docs/用户硬规则与代码映射清册.md": {
+      "size": 49292,
+      "mtime_ms": 1798230361791,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "HR-001..HR-020 与 HR-101..HR-104 全量硬规则（留2格、满包摧毁灰装、动态阻挡怪禁区 HR-014、四大不变量 HR-019、撤退续跑 C3-9、防逆向撤退 C3-5、上线首帧自卫）"
+    },
+    "docs/客户端30到33级全链路复盘与1到33级经验复用审计_2026-12-14.md": {
+      "size": 12778,
+      "mtime_ms": 1797188876199,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "30-33 级 3 次死亡根因（POST /stop 战中掐输入、ClearedTrail 断层与零位移闪现）、单向无折返热力图裁剪、海拔 Z 筛选、decoupled 双门禁、80/80 满包自救"
+    },
+    "docs/客户端北荆棘谷坐标偏移与窄坡大绕道复盘_2026-12-13.md": {
+      "size": 6405,
+      "mtime_ms": 1797143252484,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "WorldMapArea.dbc 真值换算防 +8.33yd 偏移、跨幅面半径必须按码数换算、禁手填过渡点、Layer 3 150° 大绕道、开鸟点 4 大坑（<=2-3yd、无相邻鸟点不弹 TaxiFrame）"
+    },
+    "scripts/wowclient/nav3d.py": {
+      "size": 53550,
+      "mtime_ms": 1798069967359,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "核对 compute_max_uphill_slope(bidirectional=True)、path_exclusion_hits 2D 线段到圆距离、validate_execution_path 与简化后复检回退逻辑"
+    },
+    "scripts/wowclient/narrow_route.py": {
+      "size": 14701,
+      "mtime_ms": 1798151311593,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "核对 PortalEdge、ZGate、IndoorRouteSpec、resolve_step_constraints 与单向传送门 portal_one_way_blocked 阻断语义"
+    },
+    "scripts/wowclient/route_library.py": {
+      "size": 43234,
+      "mtime_ms": 1797920046436,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "核对 patrol-draft/v1 有向/无向 _traverse_edges 线性化算法与 library_data_to_waypoints_world"
+    },
+    "scripts/wowclient/constants.py": {
+      "size": 24531,
+      "mtime_ms": 1798232889318,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "核对 DBC 校验后的 ZONE_WORLD_MAP_BOUNDS、ZONE_MAP_ID、world_to_zone_norm 与 yards_to_norm_radius"
+    },
+    "scripts/wowclient/consumable_sync.py": {
+      "size": 9092,
+      "mtime_ms": 1798163633097,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "核对 WotLK 3.3.5a CONJURED_WATER_RANKS（9阶）与 CONJURED_FOOD_RANKS（8阶，修正 597 取代重复 587）精确 spell/item ID"
+    },
+    "scripts/wowclient/mana_gem.py": {
+      "size": 8478,
+      "mtime_ms": 1798168439214,
+      "scanned_at": "2026-12-26",
+      "status": "distilled",
+      "note": "核对 WotLK 3.3.5a 6 阶法力宝石升序/降序 (spell_id, item_id) 真值表"
+    },
+    "scripts/wowclient/routes/*.json": {
+      "size": 1666727,
+      "mtime_ms": 1798232889318,
+      "scanned_at": "2026-12-26",
+      "status": "cataloged",
+      "note": "全量盘点 37 个 JSON 路线/配置/排除表资产（含室内 4、城际/公路 7、练级巡逻 21、汇总配置与 .vmap 排除表 5），已落盘清册至 client_lessons.md"
     }
   }
 }
