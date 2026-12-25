@@ -39,6 +39,61 @@ from agent_wow_surface import (
 def expected_landing_endpoint(chunk, solved_info=None):
     """Return expected landing XYZ: solver predicted landing for fall/surface-snapped segments, else chunk[-1]."""
     return expected_solved_endpoint(xyz(chunk[-1]), solved_info)
+
+
+def submitted_path_points(chunk, solved_info=None):
+    """Return the actual polyline submitted to bridge.follow_path for escape binding.
+
+    Uses `solved_info['points']` when `send_solved_follow_path` solved the chunk:
+    - Fall/projectile segments (`had_fall=True`): accept non-empty finite solved
+      points consistent with `solved_info['endpoint']`.
+    - Ground/vmap/swim surface-snapped segments (`had_fall=False`): require 1-to-1
+      length with `chunk`, every point XY-locked (<= 0.15 yd), and vertical snap
+      within single-floor tolerance (<= 1.5 yd).
+    Otherwise falls back strictly to `chunk` so stale or bogus solver output never
+    weakens `accepted_prefix` or `bind_reverse` invariants.
+    """
+    if not chunk or not isinstance(solved_info, dict) or not solved_info.get('solved'):
+        return chunk
+    solved_pts = solved_info.get('points')
+    if not isinstance(solved_pts, (list, tuple)) or not solved_pts:
+        return chunk
+    normalized = []
+    for pt in solved_pts:
+        try:
+            p3 = xyz(pt)
+            x, y, z = float(p3[0]), float(p3[1]), float(p3[2])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return chunk
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return chunk
+        normalized.append({'x': x, 'y': y, 'z': z})
+    if solved_info.get('had_fall'):
+        ep = solved_info.get('endpoint')
+        if isinstance(ep, (list, tuple)) and len(ep) >= 3:
+            try:
+                ep3 = [float(ep[0]), float(ep[1]), float(ep[2])]
+            except (TypeError, ValueError):
+                return chunk
+            if not all(map(math.isfinite, ep3)) or math.dist(xyz(normalized[-1]), ep3) > 0.15:
+                return chunk
+        return normalized
+    if len(normalized) != len(chunk):
+        return chunk
+    for sp, rp in zip(normalized, chunk):
+        r3 = xyz(rp)
+        if math.hypot(sp['x'] - float(r3[0]), sp['y'] - float(r3[1])) > 0.15:
+            return chunk
+        if abs(sp['z'] - float(r3[2])) > 1.5:
+            return chunk
+    return normalized
+
+
+def commit_accepted_move(escape, chunk, reply, actual, solved_info=None):
+    """Validate an accepted move against its actual submitted polyline and rebind escape."""
+    committed = submitted_path_points(chunk, solved_info)
+    rebound = bind_reverse(escape, accepted_prefix(committed, escape['origin'], [reply]), actual)
+    return rebound, committed
 from agent_wow_target_loop import (
     FAILURE_BLACKLIST_SECONDS, POSTKILL_DWELL_SECONDS, active_objective_counts, choose_from_scan,
     note_failure, occupied, patrol_objective_scores)
@@ -3166,6 +3221,7 @@ def execute_anchor_retreat_and_resume(
     rebind_escape_to_back_fn,
     inside_fn,
     active_attackers_fn,
+    get_last_solved_info_fn=None,
     corridor_wait_seconds=20.0,
     min_post_readiness_seconds=120.0,
     clock=time.monotonic,
@@ -3238,7 +3294,10 @@ def execute_anchor_retreat_and_resume(
     if not moved:
         return finish('aborted_reentry_move')
     here=list(get_pos()[:3])
-    if not (inside_fn(here) and math.dist(here,goal[:3])<=0.15):
+    expected_goal=expected_solved_endpoint(
+        goal[:3], get_last_solved_info_fn() if get_last_solved_info_fn is not None else None
+    )
+    if not (inside_fn(here) and math.dist(here,expected_goal)<=0.15):
         return finish('aborted_reentry_endpoint',actual=here)
     rebind_escape_to_back_fn(here)
     return finish('resumed',actual=here)
@@ -4217,6 +4276,7 @@ def main():
             if ((b.state or {}).get('self') or {}).get('mounted'):
                 return ensure_dismounted('enter_swim_leg')
             return {'status':'not_mounted'}
+        movement_rpc.last_solved_info=None
         reply,solved_info=send_solved_follow_path(
             b,
             params.get('points') or [],
@@ -4296,8 +4356,9 @@ def main():
         return True
     def commit(chunk,reply,actual):
         nonlocal escape
-        escape=bind_reverse(escape,accepted_prefix(chunk,escape['origin'],[reply]),actual)
+        escape,committed=commit_accepted_move(escape,chunk,reply,actual,getattr(movement_rpc,'last_solved_info',None))
         b._escape_route=b.travel_return_route=escape
+        return committed
     pending_three=None
     triple=None
     def triple_tick(st):
@@ -4534,7 +4595,7 @@ def main():
             reply=movement_rpc('bridge.follow_path',params);land=reply.get('result',{}).get('submittedPosition')
             if not land:return stopped('missing_accepted_landing',reply=reply)
             actual=list(land[:3]);b.submitted_position=actual;b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
-            commit(chunk,reply,actual);d['moves'].append({'phase':phase,'origin':here,'points':chunk,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
+            committed=commit(chunk,reply,actual);d['moves'].append({'phase':phase,'origin':here,'points':committed,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
             matched=min(prepared,key=lambda e:math.dist(e['origin'],actual),default=None)
             if matched and math.dist(matched['origin'],actual)<=.05:
                 escape=dict(matched,origin=actual,points=points([actual])+matched['points'][1:]);b._escape_route=b.travel_return_route=escape
@@ -5066,8 +5127,8 @@ def main():
             actual=list(land[:3])
             b.submitted_position=actual
             b.position_context.submitted(land,b.cursor,RUN+'_bow_step',time.monotonic())
-            commit(step,moved,actual)
-            d['moves'].append({'phase':'bow_step_in','origin':here,'points':step,'actual':actual,'cursor':b.cursor,'epoch':time.time()})
+            committed=commit(step,moved,actual)
+            d['moves'].append({'phase':'bow_step_in','origin':here,'points':committed,'actual':actual,'cursor':b.cursor,'epoch':time.time()})
             return 'stepped',actual
         try:
             reply = b.rpc('bridge.cast_warrior_spell', {'spell': SHOOT, 'targetGuid': guid, 'castCount': bow_cast_count})
@@ -5409,7 +5470,7 @@ def main():
         finally:
             ensure_dismounted('post_outbound_migration')
         if not moved_out:raise RuntimeError('migration stopped by live safety gate')
-        here=list(b.submitted_position[:3]);assert inside(here) and math.dist(here,route['goal'])<=.15
+        here=list(b.submitted_position[:3]);assert inside(here) and math.dist(here,expected_solved_endpoint(route['goal'],getattr(movement_rpc,'last_solved_info',None)))<=.15
         escape={'origin':here,'points':points([here]+route['back'][1:]),'safe_anchor':anchor}
         b._escape_route=b.travel_return_route=escape
         if use_resident_nav:
@@ -5962,8 +6023,8 @@ def main():
                                     if not land:break
                                     actual=list(land[:3]);b.submitted_position=actual
                                     b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
-                                    commit(ch,reply,actual)
-                                    d['moves'].append({'phase':'incoming_step_in','origin':cur_h,'points':ch,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
+                                    committed=commit(ch,reply,actual)
+                                    d['moves'].append({'phase':'incoming_step_in','origin':cur_h,'points':committed,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
                                     moved_chunks+=1
                                     state=b.drain();here=actual
                                     dec_chk,_=evaluate_recovery_incoming(state,here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=not inside(here))
@@ -6100,6 +6161,7 @@ def main():
                     rebind_escape_to_back_fn=_rebind_back_escape,
                     inside_fn=inside,
                     active_attackers_fn=lambda st:active_attackers(st,self_guid),
+                    get_last_solved_info_fn=lambda:getattr(movement_rpc,'last_solved_info',None),
                 )
             cursor_before=b.cursor
             leash_trigger_guids=set(jadefire_pack or ())
@@ -6272,8 +6334,8 @@ def main():
                         if not land:return 'movement_unconfirmed'
                         actual=list(land[:3]);b.submitted_position=actual
                         b.position_context.submitted(land,b.cursor,RUN+'_three_caster',time.monotonic())
-                        commit(ch,reply,actual)
-                        d['moves'].append({'phase':'three_trial_caster_step','origin':current,'points':ch,'actual':actual,'cursor':b.cursor,'epoch':time.time()})
+                        committed=commit(ch,reply,actual)
+                        d['moves'].append({'phase':'three_trial_caster_step','origin':current,'points':committed,'actual':actual,'cursor':b.cursor,'epoch':time.time()})
                     return 'step_complete'
                 def trial_potion(st, reason):
                     if potion_ratio is None or consumables_ctrl is None:

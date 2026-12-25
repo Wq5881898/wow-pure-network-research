@@ -520,6 +520,212 @@ class ProductionGravityLoopTests(unittest.TestCase):
         self.assertEqual(moves_g[0]['err'], 0.0)
         self.assertAlmostEqual(landed_g[2], 38.65, places=3)
 
+    def test_worker_commit_uses_solved_ground_snapped_polyline_and_rejects_off_path(self):
+        import agent_wow_rectangle_worker as worker
+        from agent_wow_accepted_escape import accepted_prefix
+        from agent_wow_rectangle_return import saved_return_suffix
+
+        # Reproduce Ora (GUID 14) Valley of Trials base.out[0..48]:
+        # raw Detour voxel Z=39.12517 vs .map ground Z=38.9558 (delta 0.1694 yd > 0.10 yd).
+        anchor = [-618.518, -4251.67, 38.718]
+        mid_raw = {'x': -606.685, 'y': -4250.81, 'z': 39.010}
+        end_raw = {'x': -594.85272, 'y': -4249.95557, 'z': 39.12517}
+        chunk = [
+            {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]},
+            mid_raw,
+            end_raw,
+        ]
+        # Piecewise terrain height: 38.718 at anchor, 38.840 at mid, 38.9558 at end_raw.
+        def _vot_ground(x, _y):
+            if x < -612.0:
+                return 38.718
+            if x < -600.0:
+                return 38.840
+            return 38.9558
+
+        solver = MotionSolver(_CliffSurfaceProvider(_vot_ground))
+        backend, _sent = _make_stub_session(solver, anchor)
+        reply, solved_info = send_solved_follow_path(
+            backend, chunk, run=True, origin=anchor, target_length=50.0,
+        )
+        actual = list(reply['result']['submittedPosition'][:3])
+        self.assertAlmostEqual(actual[2], 38.9558, places=4)
+        self.assertGreater(abs(end_raw['z'] - actual[2]), 0.16)
+
+        base_escape = {
+            'origin': list(anchor),
+            'points': [{'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}],
+            'safe_anchor': list(anchor),
+        }
+
+        # 1. Without solved_info, raw un-snapped chunk MUST still fail strictly (> 0.1 yd).
+        with self.assertRaisesRegex(RuntimeError, 'landing is not on submitted path'):
+            worker.commit_accepted_move(base_escape, chunk, reply, actual, solved_info=None)
+
+        # 2. With real solved_info, commit binds against the actual snapped submitted polyline.
+        rebound, committed = worker.commit_accepted_move(
+            base_escape, chunk, reply, actual, solved_info=solved_info,
+        )
+        self.assertEqual(len(committed), len(chunk))
+        self.assertAlmostEqual(committed[-1]['z'], 38.9558, places=4)
+        self.assertEqual(rebound['origin'], actual)
+        self.assertEqual(rebound['safe_anchor'], anchor)
+        self.assertLessEqual(math.dist([rebound['points'][0]['x'], rebound['points'][0]['y'], rebound['points'][0]['z']], actual), 1e-6)
+        self.assertLessEqual(math.dist([rebound['points'][-1]['x'], rebound['points'][-1]['y'], rebound['points'][-1]['z']], anchor), 1e-6)
+
+        # 3. Early stop at mid-chunk snapped point binds ONLY the accepted prefix (no unsent tail).
+        mid_actual = [mid_raw['x'], mid_raw['y'], 38.840]
+        mid_reply = {'result': {'submittedPosition': [*mid_actual, 0.0]}}
+        rebound_mid, _ = worker.commit_accepted_move(
+            base_escape, chunk, mid_reply, mid_actual, solved_info=solved_info,
+        )
+        self.assertEqual(rebound_mid['origin'], mid_actual)
+        self.assertFalse(any(math.hypot(p['x'] - end_raw['x'], p['y'] - end_raw['y']) < 0.5 for p in rebound_mid['points']))
+
+        # 4. Truly off-path landings (XY drift or Z mismatch vs solved polyline) MUST still be rejected.
+        for bad_actual in (
+            [actual[0] + 0.25, actual[1], actual[2]],
+            [actual[0], actual[1], actual[2] + 0.15],
+        ):
+            bad_reply = {'result': {'submittedPosition': [*bad_actual, 0.0]}}
+            with self.assertRaisesRegex(RuntimeError, 'landing is not on submitted path'):
+                worker.commit_accepted_move(
+                    base_escape, chunk, bad_reply, bad_actual, solved_info=solved_info,
+                )
+
+        # 5. Un-synced actual vs reply MUST still fail bind_reverse strictly.
+        with self.assertRaisesRegex(RuntimeError, 'actual landing differs from accepted prefix'):
+            worker.commit_accepted_move(
+                base_escape, chunk, reply, [actual[0] + 0.5, actual[1], actual[2]], solved_info=solved_info,
+            )
+
+        # 6. Bogus/stale solved_info (XY drift > 0.15 yd, floor jump > 1.5 yd, or wrong point count)
+        #    MUST fall back to raw chunk and reject the non-matching landing.
+        bogus_xy = {
+            'solved': True,
+            'had_fall': False,
+            'points': [dict(p, x=p['x'] + 1.0) for p in solved_info['points']],
+            'endpoint': [actual[0] + 1.0, actual[1], actual[2]],
+        }
+        self.assertEqual(worker.submitted_path_points(chunk, bogus_xy), chunk)
+        bogus_floor = {
+            'solved': True,
+            'had_fall': False,
+            'points': [dict(p, z=p['z'] - 2.0) for p in solved_info['points']],
+            'endpoint': [actual[0], actual[1], actual[2] - 2.0],
+        }
+        self.assertEqual(worker.submitted_path_points(chunk, bogus_floor), chunk)
+        bogus_len = {
+            'solved': True,
+            'had_fall': False,
+            'points': solved_info['points'][:-1],
+            'endpoint': actual,
+        }
+        self.assertEqual(worker.submitted_path_points(chunk, bogus_len), chunk)
+
+        # 7. Recording committed points in report['moves'] keeps saved_return_suffix valid.
+        search_chunk = [
+            {'x': actual[0], 'y': actual[1], 'z': end_raw['z']},
+            {'x': actual[0] + 4.0, 'y': actual[1], 'z': end_raw['z']},
+        ]
+        s_reply, s_info = send_solved_follow_path(
+            backend, search_chunk, run=True, origin=actual, target_length=50.0,
+        )
+        s_actual = list(s_reply['result']['submittedPosition'][:3])
+        _reb2, s_committed = worker.commit_accepted_move(
+            rebound, search_chunk, s_reply, s_actual, solved_info=s_info,
+        )
+        fake_report = {
+            'moves': [
+                {'phase': 'migration', 'origin': anchor, 'points': committed, 'actual': actual},
+                {'phase': 'search', 'origin': actual, 'points': s_committed, 'actual': s_actual},
+            ],
+        }
+        fake_base = {'back': [actual, anchor]}
+        suffix = saved_return_suffix(fake_report, fake_base, s_actual, accepted_prefix)
+        self.assertGreaterEqual(len(suffix), 2)
+        self.assertLessEqual(math.dist([suffix[-1]['x'], suffix[-1]['y'], suffix[-1]['z']], anchor), 0.1)
+
+        # 8. Outbound migration / anchor resume goal gate accepts .map-snapped Z (-0.3902 yd)
+        #    via expected_solved_endpoint while rejecting bogus XY drift.
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure(
+            'test_vot_resume',
+            Path(__file__).resolve().parents[1] / 'data/stages/01_05_durotar_valley_of_trials.json',
+            char_guid='14',
+        )
+        raw_goal = [-511.7998, -4258.19971, 46.01551]
+        snapped_goal = [-511.7998, -4258.19971, 45.6253]
+        goal_solved = {'solved': True, 'had_fall': False, 'endpoint': snapped_goal}
+        pos_box = {'pos': list(anchor)}
+        resumed, rec = worker.execute_anchor_retreat_and_resume(
+            reason='test_snap_goal',
+            kills_so_far=0,
+            anchor=anchor,
+            goal=raw_goal,
+            out_points=[{'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}, {'x': raw_goal[0], 'y': raw_goal[1], 'z': raw_goal[2]}],
+            back_points=[{'x': raw_goal[0], 'y': raw_goal[1], 'z': raw_goal[2]}, {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}],
+            deadline=1000.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos_box['pos'],
+            drain_fn=lambda: {
+                'self': {'level': 1, 'health': 70, 'max_health': 70, 'ghost': False, 'in_combat': False},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+            },
+            retreat_fn=lambda: None,
+            readiness_fn=lambda _lim: True,
+            assess_path_fn=lambda *_a: True,
+            reset_escape_to_anchor_fn=lambda: None,
+            move_out_fn=lambda _pts: (pos_box.__setitem__('pos', list(snapped_goal)) or True),
+            rebind_escape_to_back_fn=lambda _h: None,
+            inside_fn=lambda _p: True,
+            active_attackers_fn=lambda _s: [],
+            get_last_solved_info_fn=lambda: goal_solved,
+            clock=lambda: 0.0,
+            wall_clock=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+        self.assertTrue(resumed, f'expected snapped goal resume to succeed, got {rec}')
+        self.assertEqual(rec['status'], 'resumed')
+
+        # Bogus XY drift on resume goal MUST still abort.
+        pos_box['pos'] = list(anchor)
+        drifted = [snapped_goal[0] + 1.0, snapped_goal[1], snapped_goal[2]]
+        resumed_bad, rec_bad = worker.execute_anchor_retreat_and_resume(
+            reason='test_bad_goal',
+            kills_so_far=0,
+            anchor=anchor,
+            goal=raw_goal,
+            out_points=[{'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}, {'x': raw_goal[0], 'y': raw_goal[1], 'z': raw_goal[2]}],
+            back_points=[{'x': raw_goal[0], 'y': raw_goal[1], 'z': raw_goal[2]}, {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}],
+            deadline=1000.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos_box['pos'],
+            drain_fn=lambda: {
+                'self': {'level': 1, 'health': 70, 'max_health': 70, 'ghost': False, 'in_combat': False},
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+            },
+            retreat_fn=lambda: None,
+            readiness_fn=lambda _lim: True,
+            assess_path_fn=lambda *_a: True,
+            reset_escape_to_anchor_fn=lambda: None,
+            move_out_fn=lambda _pts: (pos_box.__setitem__('pos', list(drifted)) or True),
+            rebind_escape_to_back_fn=lambda _h: None,
+            inside_fn=lambda _p: True,
+            active_attackers_fn=lambda _s: [],
+            get_last_solved_info_fn=lambda: {'solved': True, 'had_fall': False, 'endpoint': drifted},
+            clock=lambda: 0.0,
+            wall_clock=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+        self.assertFalse(resumed_bad)
+        self.assertEqual(rec_bad['status'], 'aborted_reentry_endpoint')
+
 
 if __name__ == '__main__':
     unittest.main()
