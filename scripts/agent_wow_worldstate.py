@@ -27,6 +27,48 @@ UNIT_FLAG_POSSESSED = 0x01000000
 UNIT_FLAG_CROWD_CONTROLLED_MASK = UNIT_FLAG_STUNNED | UNIT_FLAG_CONFUSED | UNIT_FLAG_FLEEING
 MOVEMENTFLAG_ROOT = 0x00000800
 
+# Verified against local AzerothCore 3.3.5a source:
+# - Entities/Object/Updates/UpdateFields.h:31,131,161 (OBJECT_END=6,
+#   UNIT_FIELD_BYTES_1 = 6+0x44 = 74, UNIT_FIELD_BYTES_2 = 6+0x74 = 122)
+# - Entities/Unit/UnitDefines.h:24-46 (UnitBytes1Offsets, UnitStandStateType)
+# - Entities/Unit/UnitDefines.h:127-134 (SheathState, MAX_SHEATH_STATE=3)
+# - Entities/Unit/Unit.h:1779-1780, Unit.cpp:13131-13144 (SMSG_STANDSTATE_UPDATE 0x29D)
+UNIT_FIELD_BYTES_1 = 0x0006 + 0x0044  # 74
+UNIT_FIELD_BYTES_2 = 0x0006 + 0x0074  # 122
+
+UNIT_STAND_STATE_STAND = 0
+UNIT_STAND_STATE_SIT = 1
+UNIT_STAND_STATE_SIT_CHAIR = 2
+UNIT_STAND_STATE_SLEEP = 3
+UNIT_STAND_STATE_SIT_LOW_CHAIR = 4
+UNIT_STAND_STATE_SIT_MEDIUM_CHAIR = 5
+UNIT_STAND_STATE_SIT_HIGH_CHAIR = 6
+UNIT_STAND_STATE_DEAD = 7
+UNIT_STAND_STATE_KNEEL = 8
+UNIT_STAND_STATE_SUBMERGED = 9
+UNIT_STAND_STATE_NAMES = {
+    UNIT_STAND_STATE_STAND: "stand",
+    UNIT_STAND_STATE_SIT: "sit",
+    UNIT_STAND_STATE_SIT_CHAIR: "sit_chair",
+    UNIT_STAND_STATE_SLEEP: "sleep",
+    UNIT_STAND_STATE_SIT_LOW_CHAIR: "sit_low_chair",
+    UNIT_STAND_STATE_SIT_MEDIUM_CHAIR: "sit_medium_chair",
+    UNIT_STAND_STATE_SIT_HIGH_CHAIR: "sit_high_chair",
+    UNIT_STAND_STATE_DEAD: "dead",
+    UNIT_STAND_STATE_KNEEL: "kneel",
+    UNIT_STAND_STATE_SUBMERGED: "submerged",
+}
+
+SHEATH_STATE_UNARMED = 0
+SHEATH_STATE_MELEE = 1
+SHEATH_STATE_RANGED = 2
+MAX_SHEATH_STATE = 3
+SHEATH_STATE_NAMES = {
+    SHEATH_STATE_UNARMED: "unarmed",
+    SHEATH_STATE_MELEE: "melee",
+    SHEATH_STATE_RANGED: "ranged",
+}
+
 # Verified against local AzerothCore Player.h:557-562 (enum MirrorTimerType)
 MIRROR_TIMER_NAMES = {
     0: "fatigue",
@@ -680,7 +722,14 @@ def summarize(obj):
         out["mana"] = out["powers"][0]
         out["max_mana"] = out["max_powers"][0]
         out["bytes1"] = f.get("74", 0)
-        out["stand_state"] = out["bytes1"] & 0xFF
+        out["bytes1_transmitted"] = str(UNIT_FIELD_BYTES_1) in f
+        stand_state = obj["stand_state_override"] if "stand_state_override" in obj else (out["bytes1"] & 0xFF)
+        out["stand_state"] = int(stand_state) & 0xFF
+        out["stand_state_name"] = UNIT_STAND_STATE_NAMES.get(out["stand_state"], f"unknown_{out['stand_state']}")
+        out["bytes2"] = f.get(str(UNIT_FIELD_BYTES_2), 0)
+        out["bytes2_transmitted"] = str(UNIT_FIELD_BYTES_2) in f
+        out["sheath_state"] = out["bytes2"] & 0xFF
+        out["sheath_state_name"] = SHEATH_STATE_NAMES.get(out["sheath_state"], f"unknown_{out['sheath_state']}")
         out["mount_display_id"] = f.get("69", 0)
         out["mounted"] = bool(out["mount_display_id"])
         out["unit_flags"] = f.get("59", 0)
@@ -1150,6 +1199,22 @@ def replay(trace, _resume=None):
                 if len(extra["environmental_damage"]) > 64:
                     del extra["environmental_damage"][:-64]
                 events.append({'sequence':seq,'kind':'environmental_damage','opcode':op,'environmental_damage':dict(dmg)});decoded=[]
+            elif op == 0x29d:
+                # SMSG_STANDSTATE_UPDATE (Unit.cpp:13139-13142): single uint8 stand state.
+                r = Reader(data)
+                stand_state = r.u8()
+                r.end()
+                self_g = str(trace.get("self_guid") or "")
+                if self_g in objects:
+                    objects[self_g]["stand_state_override"] = stand_state
+                events.append({
+                    "sequence": seq,
+                    "kind": "stand_state_update",
+                    "opcode": op,
+                    "stand_state": stand_state,
+                    "stand_state_name": UNIT_STAND_STATE_NAMES.get(stand_state, f"unknown_{stand_state}"),
+                })
+                decoded = []
             elif op == 0x03f:
                 tp = transfer_pending_packet(data)
                 extra['pending_transfer'] = tp
@@ -1182,6 +1247,7 @@ def replay(trace, _resume=None):
                     kept_self["force_rooted"] = False
                     kept_self["client_control_disabled"] = False
                     kept_self["active_cast"] = None
+                    kept_self.pop("stand_state_override", None)
                     mv = dict(kept_self.get("movement") or {})
                     if login is None:
                         mv.pop('position_xyzo', None)
@@ -1206,6 +1272,8 @@ def replay(trace, _resume=None):
                     if guid not in objects: raise DecodeError(f"delta without create: {guid}")
                     obj = objects[guid]
                     obj["fields"].update(e.get("fields", {}))
+                    if str(UNIT_FIELD_BYTES_1) in e.get("fields", {}):
+                        obj.pop("stand_state_override", None)
                     if "59" in e.get("fields", {}):
                         obj['combat_flag_sequence'] = seq
                         obj['combat_flag_packet_ms'] = packet.get('monotonic_ms')

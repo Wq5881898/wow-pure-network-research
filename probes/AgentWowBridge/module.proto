@@ -18,6 +18,10 @@ message Waypoint { float x = 1; float y = 2; float z = 3; }
 message PathRequest { repeated Waypoint points = 1; bool run = 2; bool swim = 3; repeated bool swim_segments = 4; repeated bool fall_segments = 5; bool jump_start = 6; repeated float fall_zspeeds = 7; repeated uint32 fall_step_ms = 8; bool record_motion = 9; }
 message AttackRequest { uint64 guid = 1; }
 message FaceRequest { float angle = 1; }
+message StrafeRequest { bool left = 1; float distance = 2; bool run = 3; }
+message BackpedalRequest { float distance = 1; bool run = 2; }
+message SheathRequest { uint32 state = 1; }
+message StandStateRequest { uint32 state = 1; }
 message LootRequest { uint64 guid = 1; }
 message LootSlotRequest { uint32 slot = 1; }
 message QuestRequest { uint64 guid = 1; uint32 quest = 2; }
@@ -86,6 +90,11 @@ service Bridge {
  rpc TakeLoot(LootSlotRequest) returns (google.protobuf.Empty);
  rpc ReleaseLoot(LootRequest) returns (google.protobuf.Empty);
  rpc Face(FaceRequest) returns (google.protobuf.Empty);
+ rpc SmoothFace(FaceRequest) returns (google.protobuf.Empty);
+ rpc StrafeStep(StrafeRequest) returns (StepResponse);
+ rpc BackpedalStep(BackpedalRequest) returns (StepResponse);
+ rpc SetSheathed(SheathRequest) returns (google.protobuf.Empty);
+ rpc SetStandState(StandStateRequest) returns (google.protobuf.Empty);
  rpc StopAttack(google.protobuf.Empty) returns (google.protobuf.Empty);
  rpc FollowPath(PathRequest) returns (StepResponse);
  rpc AttackOnce(AttackRequest) returns (google.protobuf.Empty);

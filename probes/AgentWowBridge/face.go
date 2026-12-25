@@ -153,6 +153,33 @@ func (b *bridge) Face(ctx context.Context, r *api.FaceRequest) (*emptypb.Empty, 
 	return &emptypb.Empty{}, nil
 }
 
+// SmoothFace is an opt-in RPC exposing smoothFace (0x0BC/0x0BD -> 0x0BE) while keeping legacy Face untouched.
+func (b *bridge) SmoothFace(ctx context.Context, r *api.FaceRequest) (*emptypb.Empty, error) {
+	if r == nil {
+		return nil, status.Error(codes.InvalidArgument, "face request required")
+	}
+	if err := b.smoothFace(ctx, r.Angle); err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+// StrafeStep is an opt-in RPC exposing strafeStep (0x0B8/0x0B9 -> 0x0BA).
+func (b *bridge) StrafeStep(ctx context.Context, r *api.StrafeRequest) (*api.StepResponse, error) {
+	if r == nil {
+		return nil, status.Error(codes.InvalidArgument, "strafe request required")
+	}
+	return b.strafeStep(ctx, r.Left, r.Distance, r.Run)
+}
+
+// BackpedalStep is an opt-in RPC exposing backpedalStep (0x0B6 -> 0x0B7).
+func (b *bridge) BackpedalStep(ctx context.Context, r *api.BackpedalRequest) (*api.StepResponse, error) {
+	if r == nil {
+		return nil, status.Error(codes.InvalidArgument, "backpedal request required")
+	}
+	return b.backpedalStep(ctx, r.Distance, r.Run)
+}
+
 // smoothFace is an opt-in helper that turns smoothly using MSG_MOVE_START_TURN_LEFT/RIGHT
 // (0x0BC/0x0BD) paced by live MOVE_TURN_RATE and cleans up with MSG_MOVE_STOP_TURN (0x0BE).
 func (b *bridge) smoothFace(ctx context.Context, targetAngle float32) (err error) {

@@ -173,7 +173,7 @@ if [ -d "$R/canary/modules/bridge" ]; then
 else
   cp -a "{LIVE_MODULES_DIR}/bridge" "$REL/modules/bridge"
 fi
-for f in actions.go face.go face_test.go main.go force_state.go force_state_test.go fall_test.go flight.go flight_test.go knock.go knock_test.go vertical.go vertical_test.go water_test.go module.proto module.yaml; do
+for f in actions.go face.go face_test.go stance.go stance_test.go main.go force_state.go force_state_test.go fall_test.go flight.go flight_test.go knock.go knock_test.go vertical.go vertical_test.go water_test.go module.proto module.yaml; do
   if [ -f "{WSL_REPO}/probes/AgentWowBridge/$f" ]; then
     cp -f "{WSL_REPO}/probes/AgentWowBridge/$f" "$REL/modules/bridge/$f"
   fi

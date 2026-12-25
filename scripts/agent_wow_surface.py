@@ -28,6 +28,12 @@ import time
 from typing import Any, Callable
 
 from agent_wow_liquid import OutdoorLiquidMap, SWIM_DEPTH
+from agent_wow_worldstate import (
+    DOOR_GAMEOBJECT_TYPES,
+    GO_STATE_READY,
+    TYPEID_GAMEOBJECT,
+    door_blocks_segment,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VMAP_BIN = REPO_ROOT / '.cache' / 'vmap_query'
@@ -473,8 +479,86 @@ class SolvedTrajectory:
     fall_step_ms: list[int] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     steep_steps: list[dict[str, Any]] = field(default_factory=list)
+    door_blocks: list[dict[str, Any]] = field(default_factory=list)
     end_fall_state: FallState = field(default_factory=FallState)
     summary: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize_door_objects(closed_doors: Any) -> Any:
+    """Normalize worldstate dict, visible_objects list, or nearby_closed_doors summary list."""
+    if closed_doors is None:
+        return None
+    if isinstance(closed_doors, dict):
+        if 'visible_objects' in closed_doors:
+            return closed_doors
+        closed_doors = [closed_doors]
+    normalized: list[dict[str, Any]] = []
+    for item in closed_doors:
+        if not isinstance(item, dict):
+            continue
+        if 'type_id' in item and 'is_closed_door' in item:
+            normalized.append(item)
+            continue
+        # Support normalized dicts returned by nearby_closed_doors() without ever
+        # treating an open/destroyed/non-door GameObject as closed.
+        go_type = item.get('go_type')
+        go_state = item.get('go_state')
+        destroyed = bool(item.get('go_destroyed', False))
+        is_closed = bool(
+            go_type in DOOR_GAMEOBJECT_TYPES
+            and go_state == GO_STATE_READY
+            and not destroyed
+        )
+        normalized.append({
+            **item,
+            'type_id': TYPEID_GAMEOBJECT,
+            'is_door': bool(go_type in DOOR_GAMEOBJECT_TYPES),
+            'is_closed_door': is_closed,
+        })
+    return normalized
+
+
+def check_path_doors(
+    origin: list[float] | tuple[float, float, float],
+    points: list[dict[str, float]],
+    closed_doors: Any,
+    *,
+    clearance_xy: float = 2.5,
+    max_z_delta: float = 3.5,
+) -> list[dict[str, Any]]:
+    """Check each path segment against decoded worldstate closed doors (G-08).
+
+    Pure worldstate query via agent_wow_worldstate.door_blocks_segment; never
+    queries, alters, or fabricates VMap hits.
+    """
+    if closed_doors is None or not points:
+        return []
+    door_source = _normalize_door_objects(closed_doors)
+    if door_source is None:
+        return []
+    prev = [float(origin[0]), float(origin[1]), float(origin[2])]
+    blocked_segments: list[dict[str, Any]] = []
+    for idx, pt in enumerate(points):
+        nxt = [float(pt['x']), float(pt['y']), float(pt['z'])]
+        res = door_blocks_segment(
+            door_source,
+            prev,
+            nxt,
+            clearance_xy=clearance_xy,
+            max_z_delta=max_z_delta,
+        )
+        if res['blocked']:
+            blocked_segments.append({
+                'index': idx,
+                'start_xyz': list(prev),
+                'end_xyz': list(nxt),
+                'blockers': res['blockers'],
+                'clearance_xy': res['clearance_xy'],
+                'max_z_delta': res['max_z_delta'],
+                'source': 'worldstate_gameobject',
+            })
+        prev = nxt
+    return blocked_segments
 
 
 class MotionSolver:
@@ -932,12 +1016,32 @@ class MotionSolver:
                    fall_state: FallState | None = None,
                    on_transport: bool = False,
                    transport_state: TransportState | None = None,
-                   reject_steep_climb: bool = False) -> SolvedTrajectory:
+                   reject_steep_climb: bool = False,
+                   closed_doors: Any = None,
+                   reject_closed_doors: bool = False,
+                   door_clearance_xy: float = 2.5,
+                   door_max_z_delta: float = 3.5) -> SolvedTrajectory:
         if not points:
             return SolvedTrajectory(points=[], swim_segments=[], states=[], sources=[],
-                                    fall_segments=[], events=[], steep_steps=[],
+                                    fall_segments=[], events=[], steep_steps=[], door_blocks=[],
                                     end_fall_state=fall_state or FallState(),
-                                    summary={'total_points': 0, 'fall_events': 0, 'fall_points': 0})
+                                    summary={'total_points': 0, 'fall_events': 0, 'fall_points': 0,
+                                             'door_blocked': False, 'door_block_count': 0})
+
+        if closed_doors is not None and reject_closed_doors:
+            pre_door_blocks = check_path_doors(
+                origin,
+                points,
+                closed_doors,
+                clearance_xy=door_clearance_xy,
+                max_z_delta=door_max_z_delta,
+            )
+            if pre_door_blocks:
+                first_block = pre_door_blocks[0]
+                guids = ','.join(str(b.get('guid') or '') for b in first_block['blockers'])
+                raise ValueError(
+                    f"path blocked by closed door at idx={first_block['index']} (guids={guids})"
+                )
 
         # Dynamic transport guard (elevator / zeppelin / boat):
         # Never snap a character on a moving transport down to static .map/vmaps below!
@@ -1119,6 +1223,30 @@ class MotionSolver:
             prev_xyz = [s.x, s.y, target_z]
             prev_in_water = (state == 'swim')
 
+        door_blocks = (
+            check_path_doors(
+                origin,
+                out_points,
+                closed_doors,
+                clearance_xy=door_clearance_xy,
+                max_z_delta=door_max_z_delta,
+            )
+            if closed_doors is not None else []
+        )
+        for db in door_blocks:
+            events.append({
+                'index': db['index'],
+                'kind': 'closed_door_blocked',
+                'blockers': db['blockers'],
+                'source': 'worldstate_gameobject',
+            })
+        if door_blocks and reject_closed_doors:
+            first_block = door_blocks[0]
+            guids = ','.join(str(b.get('guid') or '') for b in first_block['blockers'])
+            raise ValueError(
+                f"path blocked by closed door at idx={first_block['index']} (guids={guids})"
+            )
+
         return SolvedTrajectory(
             points=out_points,
             swim_segments=swim_segs,
@@ -1129,6 +1257,7 @@ class MotionSolver:
             fall_step_ms=fall_step_ms,
             events=events,
             steep_steps=steep_steps,
+            door_blocks=door_blocks,
             end_fall_state=cur_fall,
             summary={
                 'total_points': len(out_points),
@@ -1141,6 +1270,8 @@ class MotionSolver:
                 'fall_events': counts['fall_events'],
                 'fall_points': counts['fall_points'],
                 'steep_count': len(steep_steps),
+                'door_blocked': bool(door_blocks),
+                'door_block_count': len(door_blocks),
                 'max_z_delta': round(max_z_delta, 4),
             },
         )
@@ -1729,6 +1860,10 @@ def send_solved_follow_path(
     on_subchunk_reply: Callable[[list[dict[str, float]], list[bool], list[bool], dict[str, Any]], None] | None = None,
     block_while_casting: bool = True,
     allow_hazard_swim_exit: bool = False,
+    closed_doors: Any = None,
+    reject_closed_doors: bool = False,
+    door_clearance_xy: float = 2.5,
+    door_max_z_delta: float = 3.5,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Unified surface/gravity/swim solver + safe re-chunking wrapper around bridge.follow_path.
 
@@ -1780,6 +1915,30 @@ def send_solved_follow_path(
             'summary': {'paused_by_control': ctrl_block},
             'subchunks': 0,
         }
+
+    # G-08: Dynamic closed-door worldstate guard (opt-in via closed_doors / reject_closed_doors; zero VMap touch).
+    eff_closed_doors = closed_doors if closed_doors is not None else (getattr(backend, 'state', None) if reject_closed_doors else None)
+    if eff_closed_doors is not None and reject_closed_doors:
+        pre_door_blocks = check_path_doors(
+            origin_xyz,
+            points,
+            eff_closed_doors,
+            clearance_xy=door_clearance_xy,
+            max_z_delta=door_max_z_delta,
+        )
+        if pre_door_blocks:
+            return {
+                'error': 'closed_door_blocked',
+                'door_blocks': pre_door_blocks,
+            }, {
+                'solved': False,
+                'had_fall': False,
+                'endpoint': list(origin_xyz),
+                'points': list(points),
+                'door_blocks': pre_door_blocks,
+                'summary': {'door_blocked': True, 'door_block_count': len(pre_door_blocks)},
+                'subchunks': 0,
+            }
 
     # P1-5: Ensure surface_solver map_id matches current_map_id after any cross-map transfer.
     cur_map = getattr(backend, 'current_map_id', None)
@@ -1845,6 +2004,10 @@ def send_solved_follow_path(
         run_speed=eff_speed,
         fall_state=getattr(backend, 'fall_state', None),
         on_transport=eff_on_transport,
+        closed_doors=eff_closed_doors,
+        reject_closed_doors=reject_closed_doors,
+        door_clearance_xy=door_clearance_xy,
+        door_max_z_delta=door_max_z_delta,
     )
     backend.fall_state = solved.end_fall_state
     had_fall = bool((solved.fall_segments and any(solved.fall_segments)) or int(solved.summary.get('fall_events', 0)) > 0)
@@ -1939,6 +2102,7 @@ def send_solved_follow_path(
         'points': solved_pts,
         'swim_segments': list(solved.swim_segments),
         'fall_segments': list(solved.fall_segments),
+        'door_blocks': list(solved.door_blocks),
         'summary': dict(solved.summary),
         'subchunks': dispatched,
     }

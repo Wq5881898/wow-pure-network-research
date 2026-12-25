@@ -8,6 +8,8 @@ import (
 	"time"
 
 	api "wow-research/bridge/api"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func decodeMoveHeader(t *testing.T, payload []byte) (flags uint32, pos [4]float32) {
@@ -338,6 +340,111 @@ func TestStrafeAndBackpedalOpcodesFlagsAndCleanup(t *testing.T) {
 		}
 		if b.currentBackwardSpeed(true, true) != defaultSwimBackSpeed {
 			t.Fatalf("default swim_back=%f want %f", b.currentBackwardSpeed(true, true), defaultSwimBackSpeed)
+		}
+	})
+}
+
+func TestSmoothFaceStrafeBackpedalRPCRoutingAndValidation(t *testing.T) {
+	oldTick, oldHB := smoothMoveTick, smoothHeartbeatInterval
+	smoothMoveTick = 5 * time.Millisecond
+	smoothHeartbeatInterval = 50 * time.Millisecond
+	defer func() {
+		smoothMoveTick = oldTick
+		smoothHeartbeatInterval = oldHB
+	}()
+
+	t.Run("nil_and_invalid_arguments_rejected_without_sending", func(t *testing.T) {
+		fs := &recordingSessionClient{clockMs: 8000}
+		b := &bridge{guid: "10", session: fs, position: [4]float32{0, 0, 0, 0}, positioned: true}
+
+		if _, err := b.SmoothFace(context.Background(), nil); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("nil SmoothFace expected InvalidArgument, got %v", err)
+		}
+		if _, err := b.SmoothFace(context.Background(), &api.FaceRequest{Angle: float32(math.NaN())}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("NaN SmoothFace expected InvalidArgument, got %v", err)
+		}
+		if _, err := b.StrafeStep(context.Background(), nil); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("nil StrafeStep expected InvalidArgument, got %v", err)
+		}
+		for _, dist := range []float32{0, -1, 15.1, float32(math.NaN()), float32(math.Inf(1))} {
+			if _, err := b.StrafeStep(context.Background(), &api.StrafeRequest{Left: true, Distance: dist, Run: true}); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("StrafeStep dist=%v expected InvalidArgument, got %v", dist, err)
+			}
+			if _, err := b.BackpedalStep(context.Background(), &api.BackpedalRequest{Distance: dist, Run: true}); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("BackpedalStep dist=%v expected InvalidArgument, got %v", dist, err)
+			}
+		}
+		if _, err := b.BackpedalStep(context.Background(), nil); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("nil BackpedalStep expected InvalidArgument, got %v", err)
+		}
+		if got := len(fs.snapshot()); got != 0 {
+			t.Fatalf("invalid RPCs emitted %d packets, want 0", got)
+		}
+	})
+
+	t.Run("blocked_or_unpositioned_rejected_with_failed_precondition", func(t *testing.T) {
+		fs := &recordingSessionClient{clockMs: 8100}
+		b := &bridge{guid: "10", session: fs, positioned: false}
+		if _, err := b.SmoothFace(context.Background(), &api.FaceRequest{Angle: 1.0}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("unpositioned SmoothFace expected FailedPrecondition, got %v", err)
+		}
+		if _, err := b.StrafeStep(context.Background(), &api.StrafeRequest{Left: true, Distance: 1.0, Run: true}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("unpositioned StrafeStep expected FailedPrecondition, got %v", err)
+		}
+		if _, err := b.BackpedalStep(context.Background(), &api.BackpedalRequest{Distance: 1.0, Run: true}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("unpositioned BackpedalStep expected FailedPrecondition, got %v", err)
+		}
+		b.positioned = true
+		b.rooted = true
+		if _, err := b.StrafeStep(context.Background(), &api.StrafeRequest{Left: false, Distance: 1.0, Run: true}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("rooted StrafeStep expected FailedPrecondition, got %v", err)
+		}
+		if _, err := b.BackpedalStep(context.Background(), &api.BackpedalRequest{Distance: 1.0, Run: true}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("rooted BackpedalStep expected FailedPrecondition, got %v", err)
+		}
+		if got := len(fs.snapshot()); got != 0 {
+			t.Fatalf("blocked RPCs emitted %d packets, want 0", got)
+		}
+	})
+
+	t.Run("rpc_handlers_route_smooth_face_strafe_and_backpedal", func(t *testing.T) {
+		fs := &recordingSessionClient{clockMs: 9000}
+		b := &bridge{
+			guid:         "10",
+			session:      fs,
+			position:     [4]float32{10, 20, 5, 0},
+			positioned:   true,
+			turnRate:     25.0,
+			runSpeed:     25.0,
+			walkSpeed:    15.0,
+			runBackSpeed: 20.0,
+		}
+		if _, err := b.SmoothFace(context.Background(), &api.FaceRequest{Angle: float32(math.Pi / 2)}); err != nil {
+			t.Fatalf("SmoothFace RPC failed: %v", err)
+		}
+		respS, err := b.StrafeStep(context.Background(), &api.StrafeRequest{Left: false, Distance: 1.0, Run: false})
+		if err != nil || respS == nil || len(respS.SubmittedPosition) != 4 {
+			t.Fatalf("StrafeStep RPC failed: resp=%+v err=%v", respS, err)
+		}
+		respB, err := b.BackpedalStep(context.Background(), &api.BackpedalRequest{Distance: 1.0, Run: true})
+		if err != nil || respB == nil || len(respB.SubmittedPosition) != 4 {
+			t.Fatalf("BackpedalStep RPC failed: resp=%+v err=%v", respB, err)
+		}
+		sent := fs.snapshot()
+		seen := map[uint32]bool{}
+		for _, pkt := range sent {
+			seen[pkt.Opcode] = true
+		}
+		for _, wantOp := range []uint32{opMoveStartTurnLeft, opMoveStopTurn, opMoveStartStrafeRight, opMoveStopStrafe, opMoveStartBackward, opMoveStop} {
+			if !seen[wantOp] {
+				t.Fatalf("expected opcode %#x in RPC trace, got %+v", wantOp, seen)
+			}
+		}
+		// Facing +Y after SmoothFace(pi/2): strafe right (+X by 1), backpedal (-Y by 1).
+		if math.Abs(float64(respB.SubmittedPosition[0])-11.0) > 1e-3 ||
+			math.Abs(float64(respB.SubmittedPosition[1])-19.0) > 1e-3 ||
+			math.Abs(float64(respB.SubmittedPosition[3])-math.Pi/2) > 1e-3 {
+			t.Fatalf("unexpected final RPC position=%v want [11,19,5,pi/2]", respB.SubmittedPosition)
 		}
 	})
 }

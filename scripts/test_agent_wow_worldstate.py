@@ -22,8 +22,18 @@ from agent_wow_worldstate import (
     GO_STATE_READY,
     IncrementalWorld,
     MAX_BYTES,
+    MAX_SHEATH_STATE,
     Reader,
+    SHEATH_STATE_MELEE,
+    SHEATH_STATE_RANGED,
+    SHEATH_STATE_UNARMED,
     TYPEID_GAMEOBJECT,
+    UNIT_FIELD_BYTES_1,
+    UNIT_FIELD_BYTES_2,
+    UNIT_STAND_STATE_KNEEL,
+    UNIT_STAND_STATE_SIT,
+    UNIT_STAND_STATE_SLEEP,
+    UNIT_STAND_STATE_STAND,
     attack_stop,
     attacker_state,
     creature_query,
@@ -593,6 +603,93 @@ class GameObjectDoorStateTests(unittest.TestCase):
         short_after_open = door_blocks_segment(world2, (0.0, 0.0, 10.0), (10.0, 0.0, 10.0), clearance_xy=2.0)
         self.assertFalse(short_after_open["blocked"])
         self.assertEqual(short_after_open["blockers"], [])
+
+    def test_unit_stand_and_sheath_state_decoding_and_standstate_update(self):
+        # Verify exact AzerothCore UpdateFields.h & UnitDefines.h indices.
+        self.assertEqual(UNIT_FIELD_BYTES_1, 74)
+        self.assertEqual(UNIT_FIELD_BYTES_2, 122)
+        self.assertEqual((SHEATH_STATE_UNARMED, SHEATH_STATE_MELEE, SHEATH_STATE_RANGED, MAX_SHEATH_STATE), (0, 1, 2, 3))
+
+        self_guid = 10
+        # Build player CREATE_OBJECT2 (type_id=4) with UNIT_FIELD_BYTES_1=SIT, UNIT_FIELD_BYTES_2=MELEE | (17<<24)
+        fields = {
+            UNIT_FIELD_BYTES_1: UNIT_STAND_STATE_SIT,
+            UNIT_FIELD_BYTES_2: SHEATH_STATE_MELEE | (17 << 24),
+        }
+        max_idx = max(fields)
+        block_count = (max_idx // 32) + 1
+        mask = [0] * block_count
+        vals = bytearray()
+        for idx in sorted(fields):
+            mask[idx // 32] |= 1 << (idx % 32)
+            vals.extend(struct.pack("<I", fields[idx]))
+        # Create player with living movement block (UPDATEFLAG_LIVING=0x20 | UPDATEFLAG_SELF=0x01)
+        guid_packed = bytes([0x01, self_guid])
+        living = struct.pack(
+            "<IH I 4f I 9f",
+            0, 0, 1000,
+            100.0, 200.0, 10.0, 0.0,
+            0,
+            2.5, 7.0, 4.5, 4.722222, 2.5, 7.0, 4.5, 3.141594, 3.141594,
+        )
+        create_block = (
+            b"\x03" + guid_packed + b"\x04" + struct.pack("<H", 0x21) + living
+            + bytes([block_count]) + struct.pack(f"<{block_count}I", *mask) + bytes(vals)
+        )
+        pkt1 = _wrap_update_packet(1, [create_block])
+
+        engine = IncrementalWorld("b02_stance", str(self_guid))
+        w1 = engine.apply([pkt1])
+        me1 = w1["self"]
+        self.assertTrue(me1["bytes1_transmitted"])
+        self.assertEqual(me1["stand_state"], UNIT_STAND_STATE_SIT)
+        self.assertEqual(me1["stand_state_name"], "sit")
+        self.assertTrue(me1["bytes2_transmitted"])
+        self.assertEqual(me1["sheath_state"], SHEATH_STATE_MELEE)
+        self.assertEqual(me1["sheath_state_name"], "melee")
+
+        # SMSG_STANDSTATE_UPDATE (0x29D) 1-byte direct update transitions stand_state to KNEEL.
+        pkt2 = {
+            "sequence": 2,
+            "monotonic_ms": 200,
+            "opcode": 0x29D,
+            "payload_base64": base64.b64encode(bytes([UNIT_STAND_STATE_KNEEL])).decode("ascii"),
+        }
+        w2 = engine.apply([pkt2])
+        self.assertEqual(w2["self"]["stand_state"], UNIT_STAND_STATE_KNEEL)
+        self.assertEqual(w2["self"]["stand_state_name"], "kneel")
+        self.assertEqual(w2["event_log"][-1]["kind"], "stand_state_update")
+        self.assertEqual(w2["event_log"][-1]["stand_state"], UNIT_STAND_STATE_KNEEL)
+
+        # Subsequent UPDATE_OBJECT with UNIT_FIELD_BYTES_1=STAND and UNIT_FIELD_BYTES_2=RANGED supersedes override.
+        pkt3 = _wrap_update_packet(
+            3,
+            [
+                _make_values_block(
+                    self_guid,
+                    {
+                        UNIT_FIELD_BYTES_1: UNIT_STAND_STATE_STAND,
+                        UNIT_FIELD_BYTES_2: SHEATH_STATE_RANGED,
+                    },
+                )
+            ],
+        )
+        w3 = engine.apply([pkt3])
+        self.assertEqual(w3["self"]["stand_state"], UNIT_STAND_STATE_STAND)
+        self.assertEqual(w3["self"]["stand_state_name"], "stand")
+        self.assertEqual(w3["self"]["sheath_state"], SHEATH_STATE_RANGED)
+        self.assertEqual(w3["self"]["sheath_state_name"], "ranged")
+
+        # Truncated/oversized 0x29D is rejected cleanly without corrupting state.
+        pkt4_bad = {
+            "sequence": 4,
+            "monotonic_ms": 300,
+            "opcode": 0x29D,
+            "payload_base64": base64.b64encode(b"\x01\x02").decode("ascii"),
+        }
+        w4 = engine.apply([pkt4_bad])
+        self.assertTrue(w4["errors"])
+        self.assertEqual(w4["self"]["stand_state"], UNIT_STAND_STATE_STAND)
 
 
 if __name__ == "__main__":

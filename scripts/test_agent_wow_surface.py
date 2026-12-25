@@ -13,7 +13,15 @@ from agent_wow_surface import (
     SurfaceProvider,
     SurfaceSample,
     VMapClient,
+    check_path_doors,
     create_default_motion_solver,
+    send_solved_follow_path,
+)
+from agent_wow_worldstate import (
+    GAMEOBJECT_TYPE_DOOR,
+    GO_STATE_ACTIVE,
+    GO_STATE_READY,
+    TYPEID_GAMEOBJECT,
 )
 
 import os
@@ -559,6 +567,124 @@ class RealAzerothCoreSurfaceTests(unittest.TestCase):
         los_clear = self.solver.surface.vmap.line_of_sight(
             1, (1629.36, -4373.39, 32.5), (1631.36, -4373.39, 32.5))
         self.assertTrue(los_clear)
+
+
+class DynamicDoorGuardPathTests(unittest.TestCase):
+    def _make_door_obj(self, guid: str, xyz: tuple[float, float, float], *, closed: bool) -> dict:
+        return {
+            'guid': guid,
+            'type_id': TYPEID_GAMEOBJECT,
+            'entry': 176594,
+            'display_id': 1189,
+            'go_type': GAMEOBJECT_TYPE_DOOR,
+            'go_state': GO_STATE_READY if closed else GO_STATE_ACTIVE,
+            'go_state_name': 'ready' if closed else 'active',
+            'go_flags': 0,
+            'go_locked': False,
+            'go_destroyed': False,
+            'scale_x': 1.0,
+            'is_door': True,
+            'is_closed_door': closed,
+            'movement': {'position_xyzo': [xyz[0], xyz[1], xyz[2], 0.0]},
+        }
+
+    def test_closed_door_blocks_and_open_door_allows_without_touching_vmap(self):
+        provider = SurfaceProvider(map_id=0)
+        provider.terrain = _FakeTerrain({
+            (5.0, 0.0): {'ground_z': 40.0, 'normal_z': 1.0, 'slope_deg': 0.0,
+                         'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+            (10.0, 0.0): {'ground_z': 40.0, 'normal_z': 1.0, 'slope_deg': 0.0,
+                          'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+        })
+        fake_vmap = _FakeVMap({})
+        provider.vmap = fake_vmap
+        solver = MotionSolver(provider)
+
+        origin = [0.0, 0.0, 40.0]
+        pts = [{'x': 10.0, 'y': 0.0, 'z': 40.0}]
+        closed_world = {'visible_objects': [self._make_door_obj('44816', (5.0, 0.2, 40.0), closed=True)]}
+        open_world = {'visible_objects': [self._make_door_obj('44816', (5.0, 0.2, 40.0), closed=False)]}
+
+        # Pure path-door helper never touches VMap.
+        blocked_segs = check_path_doors(origin, pts, closed_world)
+        self.assertEqual(len(blocked_segs), 1)
+        self.assertEqual(blocked_segs[0]['blockers'][0]['guid'], '44816')
+        self.assertEqual(blocked_segs[0]['source'], 'worldstate_gameobject')
+        self.assertEqual(check_path_doors(origin, pts, open_world), [])
+        self.assertEqual(fake_vmap.calls, 0)
+
+        # solve_path with reject_closed_doors=True refuses before touching VMap!
+        with self.assertRaises(ValueError) as ctx:
+            solver.solve_path(origin, pts, closed_doors=closed_world, reject_closed_doors=True)
+        self.assertIn('44816', str(ctx.exception))
+        self.assertEqual(fake_vmap.calls, 0)
+
+        # solve_path with reject_closed_doors=False flags door_blocks and events cleanly.
+        flagged = solver.solve_path(origin, pts, closed_doors=closed_world)
+        self.assertEqual(len(flagged.door_blocks), 1)
+        self.assertTrue(flagged.summary['door_blocked'])
+        self.assertEqual(flagged.summary['door_block_count'], 1)
+        self.assertTrue(any(ev.get('kind') == 'closed_door_blocked' for ev in flagged.events))
+        self.assertEqual(fake_vmap.calls, 1)
+
+        # Open door allows solve_path cleanly even with reject_closed_doors=True.
+        allowed = solver.solve_path(origin, pts, closed_doors=open_world, reject_closed_doors=True)
+        self.assertEqual(allowed.door_blocks, [])
+        self.assertFalse(allowed.summary['door_blocked'])
+        self.assertEqual(allowed.summary['door_block_count'], 0)
+        self.assertAlmostEqual(allowed.points[0]['z'], 40.0, places=4)
+
+        # Legacy callers (closed_doors=None) stay 100% unchanged.
+        legacy = solver.solve_path(origin, pts)
+        self.assertEqual(legacy.door_blocks, [])
+        self.assertFalse(legacy.summary['door_blocked'])
+
+    def test_send_solved_follow_path_refuses_closed_door_before_rpc_or_vmap(self):
+        provider = SurfaceProvider(map_id=0)
+        provider.terrain = _FakeTerrain({
+            (5.0, 0.0): {'ground_z': 40.0, 'normal_z': 1.0, 'slope_deg': 0.0,
+                         'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+            (10.0, 0.0): {'ground_z': 40.0, 'normal_z': 1.0, 'slope_deg': 0.0,
+                          'liquid_z': None, 'liquid_kind': None, 'water_depth': 0.0},
+        })
+        fake_vmap = _FakeVMap({})
+        provider.vmap = fake_vmap
+        solver = MotionSolver(provider)
+
+        class _FakeBackend:
+            def __init__(self, state):
+                self.surface_solver = solver
+                self.state = state
+                self.submitted_position = [0.0, 0.0, 40.0, 0.0]
+                self.fall_state = None
+                self.rpc_calls = []
+
+            def rpc(self, method, params):
+                self.rpc_calls.append((method, params))
+                return {'result': {'submittedPosition': [10.0, 0.0, 40.0, 0.0]}}
+
+        closed_backend = _FakeBackend({'visible_objects': [self._make_door_obj('44816', (5.0, 0.0, 40.0), closed=True)]})
+        reply, meta = send_solved_follow_path(
+            closed_backend,
+            [{'x': 10.0, 'y': 0.0, 'z': 40.0}],
+            reject_closed_doors=True,
+        )
+        self.assertEqual(reply.get('error'), 'closed_door_blocked')
+        self.assertEqual(meta['subchunks'], 0)
+        self.assertEqual(len(meta['door_blocks']), 1)
+        self.assertEqual(closed_backend.rpc_calls, [])
+        self.assertEqual(fake_vmap.calls, 0)
+
+        open_backend = _FakeBackend({'visible_objects': [self._make_door_obj('44816', (5.0, 0.0, 40.0), closed=False)]})
+        reply_open, meta_open = send_solved_follow_path(
+            open_backend,
+            [{'x': 10.0, 'y': 0.0, 'z': 40.0}],
+            reject_closed_doors=True,
+        )
+        self.assertNotIn('error', reply_open)
+        self.assertEqual(meta_open['subchunks'], 1)
+        self.assertEqual(meta_open['door_blocks'], [])
+        self.assertEqual(len(open_backend.rpc_calls), 1)
 
 
 if __name__ == '__main__':
