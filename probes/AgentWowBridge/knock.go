@@ -11,10 +11,12 @@ import (
 )
 
 // AzerothCore Opcodes.h:269-270, Unit.cpp:15381-15415, MovementHandler.cpp:811-849,
-// UnitDefines.h:372-386, and Asq captures:
+// UnitDefines.h:372-392, and Asq captures:
 // - asq_20261224_knock_ref01.pkt (#6382/#6384, #7276/#7277, #8779/#8783, #9741/#9743)
 // - asq_20261225_knock_abc_ref01.pkt (#331/#334, #837/#841, #1227/#1228)
 // - asq_20261225_knock_water_ref01.pkt (#803/#804/#818/#828/#834)
+// - asq_20261225_knock_combo_ref01.pkt (#384/#386/#389/#391/#397/#401/#412/#415/#416,
+//   #695/#701/#710/#711/#712/#718/#720/#723/#725/#728)
 const (
 	knockBackOpcode    = 0x0ef
 	knockBackAckOpcode = 0x0f0
@@ -71,12 +73,19 @@ func validateKnockImpulse(v impulse) bool {
 }
 
 func knockBackAckFlags(flags uint32) (uint32, bool) {
-	// Reject transport, spline, or rooted states (no transport/spline writer in
-	// movementPayloadWithFall, and rooted movement cannot start a knockback arc).
-	if flags&(moveRoot|0x00000200|0x04000000) != 0 {
+	// Reject transport or spline states (no transport/spline writer in
+	// movementPayloadWithFall). Rooted/stunned states (Asq knock_combo_ref01
+	// #710/#711) clear MOVEMENTFLAG_ROOT (0x800) and set MOVEMENTFLAG_PENDING_ROOT
+	// (0x100000) alongside knockFlags (0x5001 -> 0x105001), completing the arc and
+	// re-applying ROOT on landing (#720 0x0C9 flags=0x800).
+	if flags&(0x00000200|0x04000000) != 0 {
 		return 0, false
 	}
-	return (flags &^ (maskMoving | 0x00200000 | moveFlying)) | knockFlags, true
+	out := (flags &^ (maskMoving | 0x00200000 | moveFlying | moveRoot)) | knockFlags
+	if flags&(moveRoot|pendingRoot) != 0 {
+		out |= pendingRoot
+	}
+	return out, true
 }
 
 // knockBackAck validates SMSG_MOVE_KNOCK_BACK (0x0EF) for self and builds the
@@ -118,7 +127,7 @@ func (b *bridge) handleKnockBack(payload []byte, self uint64) {
 	}
 	guid, v, ok := parseKnockImpulseRaw(payload)
 	if !ok || guid != self || self == 0 || !validateKnockImpulse(v) ||
-		(!b.positioned && !b.pathActive) || b.rooted || b.transferPending ||
+		(!b.positioned && !b.pathActive) || b.transferPending ||
 		b.transportUnresolved || b.clientControlDisabled ||
 		time.Now().Before(b.chargingUntil) {
 		return
@@ -128,12 +137,19 @@ func (b *bridge) handleKnockBack(payload []byte, self uint64) {
 			return
 		}
 	}
-	ackFlags, ok := knockBackAckFlags(b.moveFlags)
+	inFlags := b.moveFlags
+	if b.rooted {
+		inFlags |= moveRoot
+	}
+	ackFlags, ok := knockBackAckFlags(inFlags)
 	if !ok {
 		return
 	}
+	b.rooted = false
+	b.rootSupport = nil
 	b.moveFlags = ackFlags
 	b.ackFall = fallSnapshot{ms: 0, z: v.wireZ, x: v.x, y: v.y, xy: v.xy, valid: true}
+	b.ackFallHasStartClock = false
 	b.flightRevoke = nil
 	if b.session == nil {
 		return
@@ -167,7 +183,7 @@ func (b *bridge) handleKnockBack(payload []byte, self uint64) {
 		p := b.position
 		stale := epoch != b.motionEpoch || (!b.positioned && !b.pathActive) || b.rooted ||
 			b.transferPending || b.transportUnresolved || b.clientControlDisabled ||
-			time.Now().Before(b.chargingUntil) || b.moveFlags != ackFlags
+			time.Now().Before(b.chargingUntil) || (b.moveFlags&^pendingRoot) != (ackFlags&^pendingRoot)
 		b.mu.Unlock()
 		if stale {
 			return
@@ -184,6 +200,10 @@ func (b *bridge) handleKnockBack(payload []byte, self uint64) {
 			kb.sent = true
 			kb.startClock = clock.ClientTimeMs
 			kb.started = time.Now()
+			if b.ackFall.valid {
+				b.ackFallStartClock = clock.ClientTimeMs
+				b.ackFallHasStartClock = true
+			}
 		}
 		b.mu.Unlock()
 	}()
@@ -220,7 +240,7 @@ func (b *bridge) adoptKnockFall(ctx context.Context) error {
 	b.pathSwimming = false
 	b.pathFalling = true
 	b.pathKnock = true
-	b.knockFlags = kb.flags
+	b.knockFlags = (kb.flags &^ pendingRoot) | (b.moveFlags & pendingRoot)
 	b.fallStart = kb.started
 	b.fallLastStep = kb.started
 	b.fallDeadline = kb.started

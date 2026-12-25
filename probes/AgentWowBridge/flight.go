@@ -136,7 +136,7 @@ func (b *bridge) handleHorizontalFlightRevoke(payload []byte, self uint64) {
 		p := b.position
 		stale := epoch != b.motionEpoch || !b.positioned || b.rooted ||
 			b.transferPending || b.transportUnresolved || b.clientControlDisabled ||
-			time.Now().Before(b.chargingUntil) || b.moveFlags != moveForward|moveFalling
+			time.Now().Before(b.chargingUntil) || (b.moveFlags&^pendingRoot) != moveForward|moveFalling
 		b.mu.Unlock()
 		if stale {
 			return
@@ -153,6 +153,10 @@ func (b *bridge) handleHorizontalFlightRevoke(payload []byte, self uint64) {
 			rev.sent = true
 			rev.startClock = clock.ClientTimeMs
 			rev.started = time.Now()
+			if b.ackFall.valid {
+				b.ackFallStartClock = clock.ClientTimeMs
+				b.ackFallHasStartClock = true
+			}
 		}
 		b.mu.Unlock()
 	}()
@@ -183,7 +187,7 @@ func (b *bridge) adoptFlightRevokeFall(ctx context.Context) error {
 	b.flightRevoke = nil
 	if !rev.sent || rev.epoch != b.motionEpoch || b.rooted ||
 		b.transferPending || b.transportUnresolved || b.clientControlDisabled ||
-		b.moveFlags != moveForward|moveFalling || b.pathFalling {
+		(b.moveFlags&^pendingRoot) != moveForward|moveFalling || b.pathFalling {
 		return nil
 	}
 	b.pathFalling = true

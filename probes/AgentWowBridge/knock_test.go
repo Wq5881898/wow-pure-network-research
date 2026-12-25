@@ -123,7 +123,8 @@ func TestKnockBackAckStructure(t *testing.T) {
 		t.Fatalf("multi-byte GUID ACK: ok=%v len=%d want 55", ok, len(multiAck))
 	}
 
-	// 4. Flag transition rules (preserve walk/flightPermit, clear swim/flying/backward).
+	// 4. Flag transition rules (preserve walk/flightPermit, clear swim/flying/backward,
+	// convert moveRoot/pendingRoot -> knockFlags|pendingRoot per knock_combo_ref01 #710/#711).
 	for _, tc := range []struct {
 		in   uint32
 		want uint32
@@ -134,6 +135,11 @@ func TestKnockBackAckStructure(t *testing.T) {
 		{0x00200001, knockFlags},
 		{flightPermit, flightPermit | knockFlags},
 		{flightPermit | moveFlying | moveForward, flightPermit | knockFlags},
+		{moveRoot, knockFlags | pendingRoot},
+		{moveRoot | moveForward, knockFlags | pendingRoot},
+		{moveRoot | 0x00200000, knockFlags | pendingRoot},
+		{moveRoot | flightPermit, flightPermit | knockFlags | pendingRoot},
+		{knockFlags | pendingRoot, knockFlags | pendingRoot},
 	} {
 		got, _, gotFlags, ok := knockBackAck(req, 10, tc.in, 1000, pos)
 		if !ok || gotFlags != tc.want || len(got) != 52 || u32(got[6:10]) != tc.want {
@@ -154,7 +160,7 @@ func TestKnockBackAckStructure(t *testing.T) {
 	if _, _, _, ok := knockBackAck(append(append([]byte(nil), req...), 0), 10, 0, 1000, pos); ok {
 		t.Fatal("accepted overlong 0x0EF")
 	}
-	for _, badFlags := range []uint32{moveRoot, 0x00000200, 0x04000000, moveRoot | moveForward} {
+	for _, badFlags := range []uint32{0x00000200, 0x04000000, 0x00000200 | moveRoot} {
 		if _, _, _, ok := knockBackAck(req, 10, badFlags, 1000, pos); ok {
 			t.Fatalf("accepted forbidden flags %#x", badFlags)
 		}
@@ -789,4 +795,546 @@ func TestAsqKnockWaterParity(t *testing.T) {
 				want.id, sent[i].Opcode, want.op, sent[i].Payload, want.body)
 		}
 	}
+}
+
+func buildForceRootOrder(guid uint64, counter uint32) []byte {
+	out := appendPackedGUID(nil, guid)
+	return binary.LittleEndian.AppendUint32(out, counter)
+}
+
+func TestKnockComboStructural(t *testing.T) {
+	u32 := binary.LittleEndian.Uint32
+
+	t.Run("mid_flight_root_sets_pending_root_lands_rooted_and_unroots_cleanly", func(t *testing.T) {
+		origCadence := fallHeartbeatCadence
+		fallHeartbeatCadence = 10 * time.Millisecond
+		defer func() { fallHeartbeatCadence = origCadence }()
+
+		origin := [4]float32{-9083.849609, -182.028, 74.340909, 0}
+		midRoot := [4]float32{-9086.1895, -182.028, 76.1528, 0}
+		hbPos := [4]float32{-9091.1895, -182.028, 76.4843, 0}
+		landPos := [4]float32{-9095.7354, -182.028, 72.5994, 0}
+
+		var b *bridge
+		fs := &scriptedSessionClient{
+			clocks: []uint32{1810019072, 1810019306, 1810019806, 1810020261, 1810021555},
+		}
+		b = &bridge{guid: "10", session: fs, position: origin, positioned: true, runSpeed: 7.0, started: time.Now()}
+
+		// 1. 0x0EF -> 52B 0x0F0 (0x00005001)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  knockBackOpcode,
+			Payload: buildKnockBackOrder(10, 1, -1, 0, 10.0, -10.0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		// 2. Chunk 1 reaches mid-air point; then mid-flight 0x0E8 arrives!
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run:          true,
+			Points:       []*api.Waypoint{{X: midRoot[0], Y: midRoot[1], Z: midRoot[2]}},
+			FallSegments: []bool{true},
+			FallStepMs:   []uint32{5},
+		}); err != nil {
+			t.Fatalf("chunk 1 failed: %v", err)
+		}
+		// Reset scripted clock index so 0x0E9 gets 1810019306 (dt=234ms), 0x0EE gets 1810019806, 0x0C9 gets 1810020261.
+		fs.mu.Lock()
+		fs.clocks = []uint32{1810019306, 1810019806, 1810020261, 1810021555}
+		fs.idx = 0
+		fs.sent = fs.sent[:1] // keep only 0x0F0 for clean index assertions below
+		fs.mu.Unlock()
+
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  0x0e8,
+			Payload: buildForceRootOrder(10, 2),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		// Must NOT be rooted/frozen mid-air; must hold pendingRoot (0x105001).
+		b.mu.Lock()
+		rootedMid := b.rooted
+		flagsMid := b.moveFlags
+		b.mu.Unlock()
+		if rootedMid || flagsMid != knockFlags|pendingRoot {
+			t.Fatalf("mid-air 0x0E8 state wrong: rooted=%v flags=%#x want false/%#x", rootedMid, flagsMid, knockFlags|pendingRoot)
+		}
+
+		// 3. Chunk 2 continues knockback arc to ground (0x0EE fl=0x105001 -> 0x0C9 fl=0x800, ZERO 0x0B7).
+		// Intermediate descending point keeps every segment |dz| <= 3.0 yd.
+		midDesc := [3]float32{0.5 * (hbPos[0] + landPos[0]), 0.5 * (hbPos[1] + landPos[1]), 0.5 * (hbPos[2] + landPos[2])}
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: hbPos[0], Y: hbPos[1], Z: hbPos[2]},
+				{X: midDesc[0], Y: midDesc[1], Z: midDesc[2]},
+				{X: landPos[0], Y: landPos[1], Z: landPos[2]},
+			},
+			FallSegments: []bool{true, true, false},
+			FallStepMs:   []uint32{15, 5, 5},
+		}); err != nil {
+			t.Fatalf("chunk 2 failed: %v", err)
+		}
+
+		b.mu.Lock()
+		rootedLand := b.rooted
+		flagsLand := b.moveFlags
+		b.mu.Unlock()
+		if !rootedLand || flagsLand != moveRoot {
+			t.Fatalf("post-landing root state wrong: rooted=%v flags=%#x want true/%#x", rootedLand, flagsLand, moveRoot)
+		}
+
+		// 4. Poll exposes RootedAt at landPos -> confirm ground contact -> 0x0EA emits 52B 0x0EB (0x1000) + 32B 0x0C9 (0x0).
+		page, err := b.Poll(context.Background(), &api.PollRequest{After: 0})
+		if err != nil || page.RootedAt == nil {
+			t.Fatalf("expected RootedAt after pendingRoot landing, got page=%+v err=%v", page, err)
+		}
+		floorZ := landPos[2]
+		page.RootedAt.FloorZ = &floorZ
+		if _, err := b.Poll(context.Background(), &api.PollRequest{After: page.LastSequence, Support: page.RootedAt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  0x0ea,
+			Payload: buildForceRootOrder(10, 3),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		sent := fs.snapshot()
+		if countOpcode(sent, 0xb7) != 0 {
+			t.Fatalf("expected zero 0x0B7 stop packets during knock+root, got %d", countOpcode(sent, 0xb7))
+		}
+		if len(sent) != 6 {
+			t.Fatalf("expected 6 packets (0x0F0, 0x0E9, 0x0EE, 0x0C9, 0x0EB, 0x0C9), got %d", len(sent))
+		}
+		if sent[0].Opcode != 0x0f0 || u32(sent[0].Payload[6:10]) != knockFlags {
+			t.Fatalf("sent[0] want 0x0F0 fl=%#x, got op=%#x fl=%#x", knockFlags, sent[0].Opcode, u32(sent[0].Payload[6:10]))
+		}
+		if sent[1].Opcode != 0x0e9 || len(sent[1].Payload) != 52 || u32(sent[1].Payload[6:10]) != knockFlags|pendingRoot || u32(sent[1].Payload[32:36]) != 234 {
+			t.Fatalf("sent[1] want 52B 0x0E9 fl=%#x fall=234, got op=%#x len=%d fl=%#x fall=%d",
+				knockFlags|pendingRoot, sent[1].Opcode, len(sent[1].Payload), u32(sent[1].Payload[6:10]), u32(sent[1].Payload[32:36]))
+		}
+		if sent[2].Opcode != 0x0ee || len(sent[2].Payload) != 48 || u32(sent[2].Payload[2:6]) != knockFlags|pendingRoot || u32(sent[2].Payload[28:32]) != 734 {
+			t.Fatalf("sent[2] want 48B 0x0EE fl=%#x fall=734, got op=%#x len=%d fl=%#x fall=%d",
+				knockFlags|pendingRoot, sent[2].Opcode, len(sent[2].Payload), u32(sent[2].Payload[2:6]), u32(sent[2].Payload[28:32]))
+		}
+		if sent[3].Opcode != 0x0c9 || len(sent[3].Payload) != 32 || u32(sent[3].Payload[2:6]) != moveRoot || u32(sent[3].Payload[28:32]) != 1189 {
+			t.Fatalf("sent[3] want 32B 0x0C9 fl=%#x fall=1189, got op=%#x len=%d fl=%#x fall=%d",
+				moveRoot, sent[3].Opcode, len(sent[3].Payload), u32(sent[3].Payload[2:6]), u32(sent[3].Payload[28:32]))
+		}
+		if sent[4].Opcode != 0x0eb || len(sent[4].Payload) != 52 || u32(sent[4].Payload[6:10]) != moveFalling {
+			t.Fatalf("sent[4] want 52B 0x0EB fl=%#x, got op=%#x len=%d fl=%#x",
+				moveFalling, sent[4].Opcode, len(sent[4].Payload), u32(sent[4].Payload[6:10]))
+		}
+		if sent[5].Opcode != 0x0c9 || len(sent[5].Payload) != 32 || u32(sent[5].Payload[2:6]) != 0 || u32(sent[5].Payload[8:12]) != u32(sent[4].Payload[12:16]) {
+			t.Fatalf("sent[5] want 32B 0x0C9 fl=0 same clock as 0x0EB, got op=%#x len=%d fl=%#x",
+				sent[5].Opcode, len(sent[5].Payload), u32(sent[5].Payload[2:6]))
+		}
+	})
+
+	t.Run("stunned_knockback_converts_root_to_pending_root_and_lands_rooted", func(t *testing.T) {
+		origCadence := fallHeartbeatCadence
+		fallHeartbeatCadence = 10 * time.Millisecond
+		defer func() { fallHeartbeatCadence = origCadence }()
+
+		origin := [4]float32{-9083.849609, -182.028, 74.340909, 0}
+		hb1 := [4]float32{-9088.8496, -182.028, 76.9295, 0}
+		hb2 := [4]float32{-9093.8496, -182.028, 74.6954, 0}
+		land := [4]float32{-9095.7363, -182.028, 72.5988, 0}
+
+		fs := &scriptedSessionClient{
+			clocks: []uint32{1810089706, 1810090988, 1810091488, 1810091988, 1810092177, 1810092555},
+		}
+		b := &bridge{guid: "10", session: fs, position: origin, positioned: true, runSpeed: 7.0, started: time.Now()}
+
+		// 1. Stun (.aura 853) sends 0x0E8 -> 36B 0x0E9 fl=0x800
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  0x0e8,
+			Payload: buildForceRootOrder(10, 5),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		// 2. 0x0EF arrives while rooted -> 52B 0x0F0 fl=0x105001 (NOT dropped!)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  knockBackOpcode,
+			Payload: buildKnockBackOrder(10, 6, -1, 0, 10.0, -10.0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		// 3. FollowPath executes full parabolic arc and lands rooted (0x0C9 fl=0x800).
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: hb1[0], Y: hb1[1], Z: hb1[2]},
+				{X: hb2[0], Y: hb2[1], Z: hb2[2]},
+				{X: land[0], Y: land[1], Z: land[2]},
+			},
+			FallSegments: []bool{true, true, false},
+			FallStepMs:   []uint32{15, 15, 5},
+		}); err != nil {
+			t.Fatalf("stunned knock FollowPath failed: %v", err)
+		}
+
+		// 4. Confirm ground support -> 0x0EA unroots cleanly (0x0EB fl=0x1000 + 0x0C9 fl=0x0).
+		page, err := b.Poll(context.Background(), &api.PollRequest{After: 0})
+		if err != nil || page.RootedAt == nil {
+			t.Fatalf("expected RootedAt after stunned knock landing, got page=%+v err=%v", page, err)
+		}
+		floorZ := land[2]
+		page.RootedAt.FloorZ = &floorZ
+		if _, err := b.Poll(context.Background(), &api.PollRequest{After: page.LastSequence, Support: page.RootedAt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  0x0ea,
+			Payload: buildForceRootOrder(10, 7),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		sent := fs.snapshot()
+		if countOpcode(sent, 0xb7) != 0 {
+			t.Fatalf("expected zero 0x0B7 stop packets during stun+knock, got %d", countOpcode(sent, 0xb7))
+		}
+		if len(sent) != 7 {
+			t.Fatalf("expected 7 packets (0x0E9, 0x0F0, 0x0EE, 0x0EE, 0x0C9, 0x0EB, 0x0C9), got %d", len(sent))
+		}
+		if sent[0].Opcode != 0x0e9 || u32(sent[0].Payload[6:10]) != moveRoot {
+			t.Fatalf("sent[0] want 0x0E9 fl=0x800, got op=%#x fl=%#x", sent[0].Opcode, u32(sent[0].Payload[6:10]))
+		}
+		if sent[1].Opcode != 0x0f0 || len(sent[1].Payload) != 52 || u32(sent[1].Payload[6:10]) != knockFlags|pendingRoot {
+			t.Fatalf("sent[1] want 52B 0x0F0 fl=%#x, got op=%#x len=%d fl=%#x",
+				knockFlags|pendingRoot, sent[1].Opcode, len(sent[1].Payload), u32(sent[1].Payload[6:10]))
+		}
+		if sent[2].Opcode != 0x0ee || u32(sent[2].Payload[2:6]) != knockFlags|pendingRoot || u32(sent[2].Payload[28:32]) != 500 {
+			t.Fatalf("sent[2] want 0x0EE fl=%#x fall=500, got op=%#x fl=%#x fall=%d",
+				knockFlags|pendingRoot, sent[2].Opcode, u32(sent[2].Payload[2:6]), u32(sent[2].Payload[28:32]))
+		}
+		if sent[3].Opcode != 0x0ee || u32(sent[3].Payload[2:6]) != knockFlags|pendingRoot || u32(sent[3].Payload[28:32]) != 1000 {
+			t.Fatalf("sent[3] want 0x0EE fl=%#x fall=1000, got op=%#x fl=%#x fall=%d",
+				knockFlags|pendingRoot, sent[3].Opcode, u32(sent[3].Payload[2:6]), u32(sent[3].Payload[28:32]))
+		}
+		if sent[4].Opcode != 0x0c9 || u32(sent[4].Payload[2:6]) != moveRoot || u32(sent[4].Payload[28:32]) != 1189 {
+			t.Fatalf("sent[4] want 0x0C9 fl=0x800 fall=1189, got op=%#x fl=%#x fall=%d",
+				sent[4].Opcode, u32(sent[4].Payload[2:6]), u32(sent[4].Payload[28:32]))
+		}
+		if sent[5].Opcode != 0x0eb || u32(sent[5].Payload[6:10]) != moveFalling {
+			t.Fatalf("sent[5] want 0x0EB fl=0x1000, got op=%#x fl=%#x", sent[5].Opcode, u32(sent[5].Payload[6:10]))
+		}
+		if sent[6].Opcode != 0x0c9 || u32(sent[6].Payload[2:6]) != 0 {
+			t.Fatalf("sent[6] want 0x0C9 fl=0, got op=%#x fl=%#x", sent[6].Opcode, u32(sent[6].Payload[2:6]))
+		}
+	})
+
+	t.Run("mid_flight_unroot_clears_pending_root_and_lands_unrooted", func(t *testing.T) {
+		origCadence := fallHeartbeatCadence
+		fallHeartbeatCadence = 10 * time.Millisecond
+		defer func() { fallHeartbeatCadence = origCadence }()
+
+		origin := [4]float32{0, 0, 10, 0}
+		hb := [4]float32{-5, 0, 12, 0}
+		land := [4]float32{-10, 0, 10, 0}
+		fs := &scriptedSessionClient{clocks: []uint32{50000, 50100, 50250, 50500, 51000}}
+		b := &bridge{guid: "10", session: fs, position: origin, positioned: true, runSpeed: 7.0, started: time.Now()}
+
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  knockBackOpcode,
+			Payload: buildKnockBackOrder(10, 1, -1, 0, 10.0, -10.0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  0x0e8,
+			Payload: buildForceRootOrder(10, 2),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{
+			Opcode:  0x0ea,
+			Payload: buildForceRootOrder(10, 3),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: hb[0], Y: hb[1], Z: hb[2]},
+				{X: land[0], Y: land[1], Z: land[2]},
+			},
+			FallSegments: []bool{true, false},
+			FallStepMs:   []uint32{15, 5},
+		}); err != nil {
+			t.Fatalf("mid-air unroot FollowPath failed: %v", err)
+		}
+
+		sent := fs.snapshot()
+		if len(sent) != 5 {
+			t.Fatalf("expected 5 packets (0x0F0, 0x0E9, 0x0EB, 0x0EE, 0x0C9), got %d", len(sent))
+		}
+		if sent[1].Opcode != 0x0e9 || u32(sent[1].Payload[6:10]) != knockFlags|pendingRoot || u32(sent[1].Payload[32:36]) != 100 {
+			t.Fatalf("sent[1] want 0x0E9 fl=%#x fall=100, got op=%#x fl=%#x fall=%d",
+				knockFlags|pendingRoot, sent[1].Opcode, u32(sent[1].Payload[6:10]), u32(sent[1].Payload[32:36]))
+		}
+		if sent[2].Opcode != 0x0eb || u32(sent[2].Payload[6:10]) != knockFlags || u32(sent[2].Payload[32:36]) != 250 {
+			t.Fatalf("sent[2] want 0x0EB fl=%#x fall=250, got op=%#x fl=%#x fall=%d",
+				knockFlags, sent[2].Opcode, u32(sent[2].Payload[6:10]), u32(sent[2].Payload[32:36]))
+		}
+		if sent[3].Opcode != 0x0ee || u32(sent[3].Payload[2:6]) != knockFlags {
+			t.Fatalf("sent[3] want 0x0EE fl=%#x, got op=%#x fl=%#x", knockFlags, sent[3].Opcode, u32(sent[3].Payload[2:6]))
+		}
+		if sent[4].Opcode != 0x0c9 || u32(sent[4].Payload[2:6]) != 0 || b.isRooted() {
+			t.Fatalf("sent[4] want 0x0C9 fl=0 rooted=false, got op=%#x fl=%#x rooted=%v",
+				sent[4].Opcode, u32(sent[4].Payload[2:6]), b.isRooted())
+		}
+	})
+
+	t.Run("grounded_root_clears_stale_pending_stop", func(t *testing.T) {
+		fs := &scriptedSessionClient{clocks: []uint32{9000, 9100}}
+		b := &bridge{guid: "10", session: fs, position: [4]float32{1, 2, 3, 0}, positioned: true, moveFlags: movePendingStop, started: time.Now()}
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: 0x0e8, Payload: buildForceRootOrder(10, 1)}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: 0x0ea, Payload: buildForceRootOrder(10, 2)}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+		sent := fs.snapshot()
+		if len(sent) != 2 || u32(sent[0].Payload[6:10]) != moveRoot || u32(sent[1].Payload[6:10]) != 0 {
+			t.Fatalf("stale 0x4000 leaked into root/unroot ACKs: len=%d fl0=%#x fl1=%#x",
+				len(sent), u32(sent[0].Payload[6:10]), u32(sent[1].Payload[6:10]))
+		}
+	})
+}
+
+// TestAsqKnockComboParity verifies exact byte-for-byte wire parity against
+// B-machine original WoW 3.3.5a (12340) capture asq_20261225_knock_combo_ref01.pkt:
+// - Scenario A (Mid-flight Root during Knockback): #384->#386, #389->#391, #397, #401, #412->#415+#416
+// - Scenario B (Stun + Knockback): #695->#701, #710->#711, #712, #718, #720, #723->#725+#728
+func TestAsqKnockComboParity(t *testing.T) {
+	records := asqRecords(t, "ASQ_KNOCK_COMBO_PKT", "81af491c6dc6072395d7a0454800467d02a40f64a3f1926f790c420589d2e7d0")
+	u32 := binary.LittleEndian.Uint32
+
+	origCadence := fallHeartbeatCadence
+	fallHeartbeatCadence = 10 * time.Millisecond
+	defer func() { fallHeartbeatCadence = origCadence }()
+
+	t.Run("scenario_a_mid_flight_root", func(t *testing.T) {
+		kbReq := records[384-1][44:]
+		kbAck := records[386-1][44:]
+		rootReq := records[389-1][44:]
+		rootAck := records[391-1][44:]
+		hbBody := records[397-1][44:]
+		landBody := records[401-1][44:]
+		unrootReq := records[412-1][44:]
+		unrootAck := records[415-1][44:]
+		unrootLand := records[416-1][44:]
+
+		stripCounter := func(ack []byte) []byte { return append(append([]byte{}, ack[:2]...), ack[6:]...) }
+		origin, _, _, _, _, _, _ := decodeFallFull(stripCounter(kbAck))
+		rootPos, _, _, _, _, _, _ := decodeFallFull(stripCounter(rootAck))
+		hbPos, _, _, _, _, _, _ := decodeFallFull(hbBody)
+		landPos, _, _, _, _, _, _ := decodeFallFull(landBody)
+
+		fs := &scriptedSessionClient{clocks: []uint32{u32(kbAck[12:]), u32(rootAck[12:])}}
+		b := &bridge{guid: "10", session: fs, position: origin, positioned: true, runSpeed: 7.0, started: time.Now()}
+
+		// 1. #384 SMSG 0x0EF -> #386 CMSG 0x0F0
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: knockBackOpcode, Payload: kbReq}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+		if got := fs.snapshot(); len(got) != 1 || got[0].Opcode != 0x0f0 || !bytes.Equal(got[0].Payload, kbAck) {
+			t.Fatalf("#386 0x0F0 mismatch:\ngot =%x\nwant=%x", got[0].Payload, kbAck)
+		}
+
+		// 2. Advance airborne position to #391 mid-air coordinates (t=234ms) without sending an extra HB,
+		// then inject #389 SMSG 0x0E8 -> verify exact 52B #391 CMSG 0x0E9!
+		b.action.Lock()
+		if err := b.adoptKnockFall(context.Background()); err != nil {
+			b.action.Unlock()
+			t.Fatal(err)
+		}
+		if _, ok := b.publishAirborneFlags(rootPos, knockFlags, 234, 0); !ok {
+			b.action.Unlock()
+			t.Fatal("publishAirborneFlags failed")
+		}
+		b.action.Unlock()
+
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: 0x0e8, Payload: rootReq}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+		if got := fs.snapshot(); len(got) != 2 || got[1].Opcode != 0x0e9 || !bytes.Equal(got[1].Payload, rootAck) {
+			t.Fatalf("#391 0x0E9 mismatch:\ngot =%x\nwant=%x", got[1].Payload, rootAck)
+		}
+
+		// 3. Continue knockback arc -> #397 0x0EE + #401 0x0C9 (fl=0x800, ZERO 0x0B7)
+		// Intermediate descending point keeps every segment |dz| <= 3.0 yd without an extra HB.
+		midDesc := [3]float32{0.5 * (hbPos[0] + landPos[0]), 0.5 * (hbPos[1] + landPos[1]), 0.5 * (hbPos[2] + landPos[2])}
+		fs.mu.Lock()
+		fs.clocks = []uint32{u32(hbBody[8:]), u32(landBody[8:]), u32(unrootAck[12:])}
+		fs.idx = 0
+		fs.mu.Unlock()
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: hbPos[0], Y: hbPos[1], Z: hbPos[2]},
+				{X: midDesc[0], Y: midDesc[1], Z: midDesc[2]},
+				{X: landPos[0], Y: landPos[1], Z: landPos[2]},
+			},
+			FallSegments: []bool{true, true, false},
+			FallStepMs:   []uint32{15, 4, 5},
+		}); err != nil {
+			t.Fatalf("Scenario A FollowPath failed: %v", err)
+		}
+
+		// 4. Confirm dry ground support at #401 -> #412 SMSG 0x0EA -> #415 0x0EB + #416 0x0C9
+		page, err := b.Poll(context.Background(), &api.PollRequest{After: 0})
+		if err != nil || page.RootedAt == nil {
+			t.Fatalf("Scenario A missing RootedAt: %+v %v", page, err)
+		}
+		floorZ := float32(72.59972) // #449 GroundZ/FloorZ
+		page.RootedAt.FloorZ = &floorZ
+		if _, err := b.Poll(context.Background(), &api.PollRequest{After: page.LastSequence, Support: page.RootedAt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: 0x0ea, Payload: unrootReq}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		sent := fs.snapshot()
+		wants := []struct {
+			seq  int
+			op   uint32
+			body []byte
+		}{
+			{386, 0x0f0, kbAck},
+			{391, 0x0e9, rootAck},
+			{397, 0x0ee, hbBody},
+			{401, 0x0c9, landBody},
+			{415, 0x0eb, unrootAck},
+			{416, 0x0c9, unrootLand},
+		}
+		if len(sent) != len(wants) {
+			t.Fatalf("Scenario A sent %d packets, want %d", len(sent), len(wants))
+		}
+		for i, w := range wants {
+			if sent[i].Opcode != w.op || !bytes.Equal(sent[i].Payload, w.body) {
+				t.Fatalf("Scenario A #%d mismatch: op=%#x want=%#x\ngot =%x\nwant=%x",
+					w.seq, sent[i].Opcode, w.op, sent[i].Payload, w.body)
+			}
+		}
+	})
+
+	t.Run("scenario_b_stun_plus_knockback", func(t *testing.T) {
+		rootReq := records[695-1][44:]
+		rootAck := records[701-1][44:]
+		kbReq := records[710-1][44:]
+		kbAck := records[711-1][44:]
+		hb1Body := records[712-1][44:]
+		hb2Body := records[718-1][44:]
+		landBody := records[720-1][44:]
+		unrootReq := records[723-1][44:]
+		unrootAck := records[725-1][44:]
+		unrootLand := records[728-1][44:]
+
+		stripCounter := func(ack []byte) []byte { return append(append([]byte{}, ack[:2]...), ack[6:]...) }
+		origin, _, _, _, _, _, _ := decodeFallFull(stripCounter(kbAck))
+		hb1Pos, _, _, _, _, _, _ := decodeFallFull(hb1Body)
+		hb2Pos, _, _, _, _, _, _ := decodeFallFull(hb2Body)
+		landPos, _, _, _, _, _, _ := decodeFallFull(landBody)
+
+		fs := &scriptedSessionClient{
+			clocks: []uint32{
+				u32(rootAck[12:]),
+				u32(kbAck[12:]),
+				u32(hb1Body[8:]),
+				u32(hb2Body[8:]),
+				u32(landBody[8:]),
+				u32(unrootAck[12:]),
+			},
+		}
+		b := &bridge{guid: "10", session: fs, position: origin, positioned: true, runSpeed: 7.0, started: time.Now()}
+
+		// 1. #695 SMSG 0x0E8 (from .aura 853 Stun) -> #701 CMSG 0x0E9 (36B fl=0x800)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: 0x0e8, Payload: rootReq}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		// 2. #710 SMSG 0x0EF while rooted -> #711 CMSG 0x0F0 (52B fl=0x105001)
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: knockBackOpcode, Payload: kbReq}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		// 3. FollowPath executes parabolic arc -> #712 0x0EE, #718 0x0EE, #720 0x0C9 (fl=0x800)
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true,
+			Points: []*api.Waypoint{
+				{X: hb1Pos[0], Y: hb1Pos[1], Z: hb1Pos[2]},
+				{X: hb2Pos[0], Y: hb2Pos[1], Z: hb2Pos[2]},
+				{X: landPos[0], Y: landPos[1], Z: landPos[2]},
+			},
+			FallSegments: []bool{true, true, false},
+			FallStepMs:   []uint32{15, 15, 5},
+		}); err != nil {
+			t.Fatalf("Scenario B FollowPath failed: %v", err)
+		}
+
+		// 4. Confirm dry ground support at #720 -> #723 SMSG 0x0EA -> #725 0x0EB + #728 0x0C9
+		page, err := b.Poll(context.Background(), &api.PollRequest{After: 0})
+		if err != nil || page.RootedAt == nil {
+			t.Fatalf("Scenario B missing RootedAt: %+v %v", page, err)
+		}
+		floorZ := float32(72.59972) // #764 GroundZ/FloorZ
+		page.RootedAt.FloorZ = &floorZ
+		if _, err := b.Poll(context.Background(), &api.PollRequest{After: page.LastSequence, Support: page.RootedAt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.OnPacket(context.Background(), &mod.WorldPacket{Opcode: 0x0ea, Payload: unrootReq}); err != nil {
+			t.Fatal(err)
+		}
+		waitAckTail(t, b)
+
+		sent := fs.snapshot()
+		wants := []struct {
+			seq  int
+			op   uint32
+			body []byte
+		}{
+			{701, 0x0e9, rootAck},
+			{711, 0x0f0, kbAck},
+			{712, 0x0ee, hb1Body},
+			{718, 0x0ee, hb2Body},
+			{720, 0x0c9, landBody},
+			{725, 0x0eb, unrootAck},
+			{728, 0x0c9, unrootLand},
+		}
+		if len(sent) != len(wants) {
+			t.Fatalf("Scenario B sent %d packets, want %d", len(sent), len(wants))
+		}
+		for i, w := range wants {
+			if sent[i].Opcode != w.op || !bytes.Equal(sent[i].Payload, w.body) {
+				t.Fatalf("Scenario B #%d mismatch: op=%#x want=%#x\ngot =%x\nwant=%x",
+					w.seq, sent[i].Opcode, w.op, sent[i].Payload, w.body)
+			}
+		}
+	})
 }

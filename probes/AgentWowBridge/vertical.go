@@ -53,7 +53,7 @@ func (b *bridge) startVerticalRelease(guid uint64,counter uint32,proof *rootCont
         p:=proof.pos
         b.rooted=false
         b.moveFlags=moveFalling
-        b.ackFall=fallSnapshot{0,0,float32(math.Cos(float64(p[3]))),float32(math.Sin(float64(p[3]))),0,true}
+        b.ackFall=fallSnapshot{x:float32(math.Cos(float64(p[3]))),y:float32(math.Sin(float64(p[3]))),valid:true}
         b.mu.Unlock()
         _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:0xeb,Payload:verticalRootAck(guid,counter,moveFalling,clock.ClientTimeMs,0,p)})
         if err==nil {_,err=b.settleVertical(ctx,guid,p,proof.floor,v.epoch,clock.ClientTimeMs,nil)}

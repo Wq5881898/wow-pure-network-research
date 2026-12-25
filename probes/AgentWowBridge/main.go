@@ -64,6 +64,8 @@ type bridge struct {
   chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
   ackFall fallSnapshot // Same mu-protected sample as position and moveFlags, never read action-owned integrator fields from OnPacket.
+  ackFallStartClock uint32 // Client clock of airborne fall/knockback start for exact mid-air ACK fallTime (mu-protected).
+  ackFallHasStartClock bool
   ackTail chan struct{} // FIFO for position-bearing ACKs; protected by mu.
   flightRevoke *flightRevokeState // mu-protected; horizontal airborne 0x344->0x345 handoff to FollowPath.
   knockBack *knockState // mu-protected; generic 0x0EF->0x0F0 handoff to FollowPath.

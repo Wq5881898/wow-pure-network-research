@@ -101,12 +101,17 @@ type rootOrder struct {
 	counter uint32
 }
 
-// Called under action. Publish coordinates and the corresponding velocity together.
-func (b *bridge) publishAirborne(p [4]float32, flags, elapsed uint32, startSeq uint64) bool {
+// Called under action. Publish coordinates and the corresponding velocity together,
+// synchronizing live MOVEMENTFLAG_PENDING_ROOT from b.moveFlags so mid-air 0x0E8/0x0EA
+// updates are never overwritten by FollowPath steps.
+func (b *bridge) publishAirborneFlags(p [4]float32, flags, elapsed uint32, startSeq uint64) (uint32, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.rooted || b.transferPending || b.clientControlDisabled || b.knockBack != nil || b.serverPositionSeq > startSeq || time.Now().Before(b.chargingUntil) {
-		return false
+		return 0, false
+	}
+	if flags&moveFalling != 0 {
+		flags = (flags &^ pendingRoot) | (b.moveFlags & pendingRoot)
 	}
 	b.position, b.moveFlags = p, flags
 	// Asq #3395 / #3397 / #3402: a vertical jump retains the launch
@@ -115,8 +120,17 @@ func (b *bridge) publishAirborne(p [4]float32, flags, elapsed uint32, startSeq u
 	if b.fallZSpeed0 < 0 && b.fallXY == 0 {
 		z = b.fallZSpeed0
 	}
+	if !b.ackFallHasStartClock && b.pathKnock && b.fallStepCount > 0 {
+		b.ackFallStartClock = b.fallClientStart
+		b.ackFallHasStartClock = true
+	}
 	b.ackFall = fallSnapshot{elapsed, z, b.fallCos, b.fallSin, b.fallXY, true}
-	return true
+	return flags, true
+}
+
+func (b *bridge) publishAirborne(p [4]float32, flags, elapsed uint32, startSeq uint64) bool {
+	_, ok := b.publishAirborneFlags(p, flags, elapsed, startSeq)
+	return ok
 }
 
 // SMSG_FORCE_MOVE_ROOT (0x0E8) / SMSG_FORCE_MOVE_UNROOT (0x0EA): Unit.cpp:14532
@@ -200,11 +214,14 @@ func (b *bridge) enqueueMovementAck(op uint32, guid uint64, counter uint32, spee
 		if err != nil { return }
 		b.mu.Lock()
 		p, flags, fall := b.position, b.moveFlags, b.ackFall
+		fallStartClk, fallHasStart := b.ackFallStartClock, b.ackFallHasStartClock
 		stale := epoch != b.motionEpoch || b.transferPending || b.clientControlDisabled || time.Now().Before(b.chargingUntil)
 		grounded := b.validContact(contact) && !b.rooted && flags == transition
 		b.mu.Unlock()
 		if stale { return }
-		if flags&moveRoot != transition&moveRoot || transition&moveRoot != 0 {
+		if transition&pendingRoot != 0 && flags&moveFalling == 0 && flags&moveRoot != 0 {
+			// Landed before 0x0E9 sent: pendingRoot already materialized into moveRoot.
+		} else if flags&(moveRoot|pendingRoot) != transition&(moveRoot|pendingRoot) || transition&(moveRoot|pendingRoot) != 0 {
 			flags = transition
 		}
 		if flags&(0x00000200|0x04000000) != 0 { return } // No transport/spline data in this writer.
@@ -212,7 +229,13 @@ func (b *bridge) enqueueMovementAck(op uint32, guid uint64, counter uint32, spee
 			// #3414: on the ground the preceding landing time survives,
 			// but no jump tail is present. Never inherit an unfinished fall.
 			if fall.valid { fall = fallSnapshot{} }
-		} else if !fall.valid { return }
+		} else if !fall.valid {
+			return
+		} else if fallHasStart {
+			if dt := clock.ClientTimeMs - fallStartClk; dt <= math.MaxInt32 {
+				fall.ms = dt
+			}
+		}
 		// Asq #1792 and #1795: release and immediate contact share a clock.
 		// Without positive contact evidence do not infer a landing.
 		if grounded {
@@ -585,10 +608,11 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.motionEpoch++
 			b.transportUnresolved = false
 			b.ackFall = fallSnapshot{}
+			b.ackFallHasStartClock = false
 			b.flightRevoke = nil
 			b.knockBack = nil
 			b.moveFlags = flags
-			if b.rooted { b.moveFlags = (flags &^ maskMoving) | moveRoot }
+			if b.rooted { b.moveFlags = (flags &^ (maskMoving | movePendingStop | pendingRoot)) | moveRoot }
 			b.position = pos
 			b.positioned = true
 			b.serverPosition = pos
@@ -618,6 +642,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		if guid, dest, faceAngle, hasFace, durationMs, ok := parseSelfMonsterMove(payload); ok && guid == self {
 			b.motionEpoch++
 			b.ackFall = fallSnapshot{}
+			b.ackFallHasStartClock = false
 			b.flightRevoke = nil
 			b.knockBack = nil
 			pos := b.position
@@ -671,6 +696,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		if mapID, pos, ok := parseNewWorld(payload); ok {
 			b.motionEpoch++
 			b.ackFall = fallSnapshot{}
+			b.ackFallHasStartClock = false
 			b.currentMapID = mapID
 			// Player.cpp:1583-1586. The worldport ACK is empty even when
 			// the four floats are local offsets. Never publish them as XYZ.
@@ -725,17 +751,38 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 
 // Caller holds mu. The vertical integrator also hands back orders arriving
 // during the landing send, so they cannot disappear at the RPC boundary.
+// Asq combo #321/#1353 and knock_combo_ref01 #389/#391/#401: rooting while
+// FALLING (0x1000) sets MOVEMENTFLAG_PENDING_ROOT (0x100000) instead of
+// freezing mid-air, lets the arc complete, and materializes ROOT (0x800) on
+// ground/water contact. Grounded root/unroot also clears stale 0x4000 PENDING_STOP.
 func (b *bridge) applyRootOrder(guid uint64, order rootOrder) {
-	b.rooted = order.apply
 	ackOp := uint32(0x0eb)
 	if order.apply {
 		ackOp = 0x0e9
-		b.moveFlags = (b.moveFlags &^ maskMoving) | moveRoot
-		b.ackFall = fallSnapshot{}
-		b.flightRevoke = nil
-		b.knockBack = nil
+		if b.moveFlags&moveFalling != 0 && b.ackFall.valid {
+			b.rooted = false
+			b.moveFlags |= pendingRoot
+			if b.knockBack != nil {
+				b.knockBack.flags |= pendingRoot
+			}
+		} else {
+			b.rooted = true
+			b.moveFlags = (b.moveFlags &^ (maskMoving | movePendingStop | pendingRoot)) | moveRoot
+			b.ackFall = fallSnapshot{}
+			b.ackFallHasStartClock = false
+			b.flightRevoke = nil
+			b.knockBack = nil
+		}
 	} else {
-		b.moveFlags &^= moveRoot
+		b.rooted = false
+		if b.moveFlags&moveFalling != 0 {
+			b.moveFlags &^= moveRoot | pendingRoot
+			if b.knockBack != nil {
+				b.knockBack.flags &^= pendingRoot
+			}
+		} else {
+			b.moveFlags &^= moveRoot | pendingRoot | movePendingStop
+		}
 	}
 	b.enqueueMovementAck(ackOp, guid, order.counter, nil)
 	b.rootSupport = nil

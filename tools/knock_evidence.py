@@ -32,6 +32,11 @@ HFLY_REVOKE_REF01 = (
     180, 182, 186, 191, 192,
 )
 
+KNOCK_COMBO_REF01 = (
+    'asq_20261225_knock_combo_ref01.pkt',
+    '81af491c6dc6072395d7a0454800467d02a40f64a3f1926f790c420589d2e7d0',
+)
+
 
 def _system_chat(rows, ops, seq):
     d,_,_,op,b=rows[seq]
@@ -153,6 +158,79 @@ def _audit_hfly_revoke_ref01(folder, ops, flags):
     return 'hfly_revoke_ref01_stump',document(samples,0,'western_plaguelands','Asq hfly_revoke_ref01_stump')
 
 
+def _audit_knock_combo_ref01(folder, ops, flags, mask):
+    pkt_name,digest=KNOCK_COMBO_REF01
+    rows=records(folder/pkt_name,digest)
+    root_flag=flags['MOVEMENTFLAG_ROOT']
+    pending_root_flag=flags['MOVEMENTFLAG_PENDING_ROOT']
+    fall_flag=flags['MOVEMENTFLAG_FALLING']
+    pending_mask=mask|pending_root_flag
+    out={}
+    # Scenario A: Mid-flight Root during Knockback (#384->#386, #389->#391, #397, #401, #412->#415+#416, GPS #446/#449)
+    # Scenario B: Stun + Knockback (#695->#701, #710->#711, #712, #718, #720, #723->#725+#728, GPS #761/#764)
+    specs=[
+        ('combo_ref01_mid_flight_root',384,386,[391,397],401,412,415,416,446,449,mask,pending_mask,389,None),
+        ('combo_ref01_stun_knockback',710,711,[712,718],720,723,725,728,761,764,pending_mask,pending_mask,None,(695,701)),
+    ]
+    for name,order_seq,ack_seq,air_seqs,land_seq,unroot_seq,unroot_ack_seq,unroot_land_seq,gps_pos,gps_floor,ack_flags,air_flags,mid_root_seq,pre_root in specs:
+        if pre_root is not None:
+            r_in,r_out=pre_root
+            d,_,_,op,b=rows[r_in];r=Reader(b);require(d==b'SMSG' and op==ops['SMSG_FORCE_MOVE_ROOT'] and r.guid()=='10',r_in);rcnt=r.u32();r.end()
+            d,_,_,op,b=rows[r_out];r=Reader(b);require(d==b'CMSG' and op==ops['CMSG_FORCE_MOVE_ROOT_ACK'] and r.guid()=='10' and r.u32()==rcnt,r_out)
+            m=movement(r,flags);r.end();require(int(m['flags'],16)==root_flag and m['jump'] is None,r_out)
+        d,t,_,_,b=rows[order_seq];r=Reader(b);require(d==b'SMSG' and op_ok(rows[order_seq][3],ops['SMSG_MOVE_KNOCK_BACK']) and r.guid()=='10',order_seq)
+        counter=r.u32();dx,dy,xy,wire=r.floats(4);r.end()
+        # 0x0F0 ACK
+        d,stamp,_,op,b=rows[ack_seq];r=Reader(b)
+        require(d==b'CMSG' and op==ops['CMSG_MOVE_KNOCK_BACK_ACK'] and len(b)==52 and r.guid()=='10' and r.u32()==counter,ack_seq)
+        m0=movement(r,flags);r.end()
+        require(int(m0['flags'],16)==ack_flags and m0['fall_ms']==0 and m0['jump']==[wire,dx,dy,xy],ack_seq)
+        start=m0['clock'];pos=m0['xyz'];delay=stamp-t
+        samples=[dict(seq=ack_seq,t=0,xyz=pos,o=m0['o'],origin='client_sent',state='knockback')]
+        max_error=0.0
+        if mid_root_seq is not None:
+            d,_,_,op,b=rows[mid_root_seq];r=Reader(b);require(d==b'SMSG' and op==ops['SMSG_FORCE_MOVE_ROOT'] and r.guid()=='10',mid_root_seq)
+            mid_rcnt=r.u32();r.end()
+        for seq in air_seqs:
+            d,_,_,op,b=rows[seq];r=Reader(b);require(d==b'CMSG' and r.guid()=='10',seq)
+            if mid_root_seq is not None and seq==air_seqs[0]:
+                require(op==ops['CMSG_FORCE_MOVE_ROOT_ACK'] and len(b)==52 and r.u32()==mid_rcnt,seq)
+            else:
+                require(op==ops['MSG_MOVE_HEARTBEAT'] and len(b)==48,seq)
+            m=movement(r,flags);r.end()
+            dt=m['clock']-start;sec=dt/1000
+            require(int(m['flags'],16)==air_flags and m['fall_ms']==dt and m['jump']==[wire,dx,dy,xy],seq)
+            pred=[pos[0]+dx*xy*sec,pos[1]+dy*xy*sec,pos[2]-wire*sec-.5*WOW_GRAVITY*sec**2]
+            max_error=max(max_error,math.dist(m['xyz'],pred))
+            samples.append(dict(seq=seq,t=dt,xyz=m['xyz'],o=m['o'],origin='client_sent',state='knockback'))
+        # 0x0C9 landing with ROOT (0x800)
+        d,_,_,op,b=rows[land_seq];r=Reader(b);require(d==b'CMSG' and op==ops['MSG_MOVE_FALL_LAND'] and len(b)==32 and r.guid()=='10',land_seq)
+        ml=movement(r,flags);r.end()
+        dt_land=ml['clock']-start
+        require(int(ml['flags'],16)==root_flag and ml['fall_ms']==dt_land and ml['jump'] is None,land_seq)
+        samples.append(dict(seq=land_seq,t=dt_land,xyz=ml['xyz'],o=ml['o'],origin='client_sent',state='ground'))
+        # Grounded unroot pair (0x0EA -> 52B 0x0EB fl=0x1000 + 32B 0x0C9 fl=0 same clock/xyz)
+        d,_,_,op,b=rows[unroot_seq];r=Reader(b);require(d==b'SMSG' and op==ops['SMSG_FORCE_MOVE_UNROOT'] and r.guid()=='10',unroot_seq);ucnt=r.u32();r.end()
+        d,_,_,op,b=rows[unroot_ack_seq];r=Reader(b);require(d==b'CMSG' and op==ops['CMSG_FORCE_MOVE_UNROOT_ACK'] and len(b)==52 and r.guid()=='10' and r.u32()==ucnt,unroot_ack_seq)
+        mu=movement(r,flags);r.end()
+        require(int(mu['flags'],16)==fall_flag and mu['fall_ms']==0 and mu['xyz']==ml['xyz'],unroot_ack_seq)
+        d,_,_,op,b=rows[unroot_land_seq];r=Reader(b);require(d==b'CMSG' and op==ops['MSG_MOVE_FALL_LAND'] and len(b)==32 and r.guid()=='10',unroot_land_seq)
+        mul=movement(r,flags);r.end()
+        require(int(mul['flags'],16)==0 and mul['fall_ms']==0 and mul['clock']==mu['clock'] and mul['xyz']==ml['xyz'],unroot_land_seq)
+        hit=re.fullmatch(r'X: (\S+) Y: (\S+) Z: (\S+) Orientation: (\S+)',_system_chat(rows,ops,gps_pos))
+        require(hit,gps_pos)
+        end=list(map(float,hit.groups()))[:3]
+        floor=float(_system_chat(rows,ops,gps_floor).split('FloorZ: ')[1].split()[0])
+        require(math.dist(end,ml['xyz'])<.001 and abs(end[2]-floor)<.003 and max_error<.002,name)
+        print(name,'ACK delay ms',delay,'flight ms',dt_land,'ack_fl',hex(ack_flags),'land_fl',hex(root_flag),'air error',round(max_error,5))
+        out[name]=document(samples,0,'elwynn','Asq '+name)
+    return out
+
+
+def op_ok(actual, expected):
+    return actual == expected
+
+
 def audit(folder,root):
     game=root/'src/server/game'
     ops=constants(game/'Server/Protocol/Opcodes.h')
@@ -200,6 +278,7 @@ def audit(folder,root):
     output[w_key]=w_doc
     h_key,h_doc=_audit_hfly_revoke_ref01(folder,ops,flags)
     output[h_key]=h_doc
+    output.update(_audit_knock_combo_ref01(folder,ops,flags,mask))
     return output
 
 

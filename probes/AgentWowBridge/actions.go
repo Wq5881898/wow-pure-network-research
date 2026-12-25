@@ -173,6 +173,11 @@ func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]floa
   b.mu.Lock()
   if !b.transferPending && (!b.serverPositionValid || b.serverPositionSeq<=b.startSeq) && !b.rooted && !b.clientControlDisabled {
    b.position=p;b.moveFlags=flags;b.ackFall=fallSnapshot{ms:fallTimeMs}
+   if flags&moveRoot!=0 {
+    b.rooted=true
+    if b.rootSeq==0 {b.rootSeq=b.sequence}
+    b.rootSupport=nil
+   }
   }
   b.mu.Unlock()
  }
@@ -276,6 +281,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   }()
  }
  interrupted:=false
+ moving:=b.pathFalling
  // Persist airborne state across bounded RPC chunks on clean mid-air completion.
  // Never synthesize a ground stop over a forced position or failed send.
  defer func(){
@@ -293,6 +299,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    b.fallLastSeq=startSeq
    return
   }
+  if !moving{return}
   stop,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
   rootedNow:=b.isRooted()
   f:=landStop;if b.pathSwimming{f=0x00200000}
@@ -300,7 +307,6 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   b.mu.Lock();b.moveFlags=f;b.mu.Unlock()
   e:=b.movePacket(stop,0xb7,f,p);if err==nil&&e!=nil{err=e}
  }()
- moving:=b.pathFalling
  prevYaw:=p[3]
  lastMoveSend:=time.Time{}
  const groundHeartbeatInterval=250*time.Millisecond
@@ -346,9 +352,12 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     }
     p[0],p[1],p[2]=target.X,target.Y,target.Z
     // Airborne/falling/knockback -> deep water entry (Asq P2 #4104/#4477, Crystal Lake #834):
-    // clear FORWARD | FALLING | PENDING_STOP so 0x0CA emits canonical 36B flags=0x00200000
-    // via swimStartPayload with preserved fallTime, and never emits 0x0C9.
-    flags &^= 1 | moveFalling | 0x4000
+    // clear FORWARD | FALLING | PENDING_STOP | PENDING_ROOT so 0x0CA emits canonical 36B
+    // flags=0x00200000 via swimStartPayload with preserved fallTime (or 0x00200800 if
+    // PENDING_ROOT was active), and never emits 0x0C9.
+    b.mu.Lock();pendingSwimRoot:=b.moveFlags&pendingRoot!=0;b.mu.Unlock()
+    flags &^= 1 | moveFalling | movePendingStop | pendingRoot
+    if pendingSwimRoot {flags |= moveRoot}
     moving=false
     if err=b.movePacket(ctx,0xca,flags,p);err!=nil{return nil,err}
     b.resetFallState()
@@ -381,7 +390,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     b.fallZSpeed=b.fallZSpeed0
     jFlags:=flags|0x00001000
     if b.fallXY==0{jFlags=landStop|0x00001000}
-    if !b.publishAirborne(p,jFlags,0,startSeq){interrupted=true;break}
+    var ok bool
+    if jFlags,ok=b.publishAirborneFlags(p,jFlags,0,startSeq);!ok{interrupted=true;break}
     if err=b.movePacketWithFall(ctx,0xbb,jFlags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
     b.fallLastSend=b.fallStart
     moving=true
@@ -389,7 +399,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     // Ledge run-off t=0 sync packet so observer client immediately enters falling extrapolation.
     fFlags:=flags|0x00001000
     if b.fallXY==0{fFlags=landStop|0x00001000}
-    if !b.publishAirborne(p,fFlags,0,startSeq){interrupted=true;break}
+    var ok bool
+    if fFlags,ok=b.publishAirborneFlags(p,fFlags,0,startSeq);!ok{interrupted=true;break}
     if err=b.movePacketWithFall(ctx,0xee,fFlags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
     b.fallLastSend=b.fallStart
     moving=true
@@ -415,13 +426,38 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    if b.pathKnock{
     landOpFlags=landStop|(b.knockFlags&flightPermit)
    }
+   b.mu.Lock()
+   pendingLandRoot:=b.moveFlags&pendingRoot!=0
+   b.mu.Unlock()
+   if pendingLandRoot{
+    landOpFlags=(landOpFlags &^ (maskMoving | movePendingStop | pendingRoot)) | moveRoot
+   }
    if err=b.movePacketWithFall(ctx,0xc9,landOpFlags,p,ft,0,0,0,0);err!=nil{return nil,err}
    ackFt:=ft
    if b.pathKnock{
     ackFt=b.fallClientElapsed
     moving=false
    }
-   b.mu.Lock();if !b.serverPositionValid || b.serverPositionSeq<=startSeq{b.position=p;b.moveFlags=landOpFlags;b.ackFall=fallSnapshot{ms:ackFt}};b.mu.Unlock()
+   if pendingLandRoot{
+    moving=false
+   }
+   b.mu.Lock()
+   if !b.serverPositionValid || b.serverPositionSeq<=startSeq{
+    b.position=p
+    stillPending:=b.moveFlags&pendingRoot!=0
+    if stillPending{
+     landOpFlags=(landOpFlags &^ (maskMoving | movePendingStop | pendingRoot)) | moveRoot
+     b.rooted=true
+     if b.rootSeq==0{b.rootSeq=b.sequence}
+     b.rootSupport=nil
+    }else if pendingLandRoot{
+     landOpFlags &^= moveRoot
+    }
+    b.moveFlags=landOpFlags
+    b.ackFall=fallSnapshot{ms:ackFt}
+    b.ackFallHasStartClock=false
+   }
+   b.mu.Unlock()
    b.resetFallState()
    prevYaw=p[3]
    lastMoveSend=time.Now()
@@ -444,7 +480,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     if b.fallXY==0{flags=landStop|0x00001000}
    }
    if !moving{
-    if !b.publishAirborne(p,flags,0,startSeq){interrupted=true;break}
+    var ok bool
+    if flags,ok=b.publishAirborneFlags(p,flags,0,startSeq);!ok{interrupted=true;break}
     if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
     b.fallLastSend=time.Now()
     moving=true
@@ -490,7 +527,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    }else{
     b.updateFallZSpeed(ft,start[2],target.Z,stepMs)
    }
-   if !b.publishAirborne(p,flags,ft,startSeq){interrupted=true;break}
+   var ok bool
+   if flags,ok=b.publishAirborneFlags(p,flags,ft,startSeq);!ok{interrupted=true;break}
    isLastStep:=i==len(r.Points)-1
    if b.fallNextSend.IsZero(){b.fallNextSend=b.fallStart.Add(fallHeartbeatCadence)}
    cadenceDue:=fallHeartbeatCadence<=0 || !b.fallDeadline.Before(b.fallNextSend)
