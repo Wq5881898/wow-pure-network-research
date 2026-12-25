@@ -436,6 +436,12 @@ public:
 
     bool intersectRay(const Ray& ray, float& distance, Vec3& outNormal, bool stopAtFirstHit) const {
         if (groupModels.empty()) return false;
+        // Match AzerothCore WorldModel.cpp:554-559: single-group M2 .vmo files
+        // have an empty/zero GBIH bounding box ([0,0,0]..[0,0,0]), so skip
+        // groupTree and intersect groupModels[0] directly.
+        if (groupModels.size() == 1) {
+            return groupModels[0].intersectRay(ray, distance, outNormal, stopAtFirstHit);
+        }
         struct GroupCB {
             const std::vector<GroupModel>& groups;
             Vec3& normal;
@@ -540,8 +546,12 @@ struct ModelInstance {
         invScale = (s.scale != 0.0f) ? (1.0f / s.scale) : 1.0f;
     }
 
-    bool intersectRay(const Ray& r, float& maxDist, Vec3& outWorldNormal, bool stopAtFirstHit) const {
+    bool intersectRay(const Ray& r, float& maxDist, Vec3& outWorldNormal, bool stopAtFirstHit,
+                      bool ignoreM2 = false) const {
         if (!model) return false;
+        if (ignoreM2 && (spawn.flags & MOD_M2)) {
+            return false;
+        }
         if ((spawn.flags & MOD_HAS_BOUND) && !rayIntersectsBox(r, spawn.bound, maxDist)) {
             return false;
         }
@@ -651,7 +661,8 @@ public:
         return info;
     }
 
-    bool isInLineOfSight(float x1, float y1, float z1, float x2, float y2, float z2) {
+    bool isInLineOfSight(float x1, float y1, float z1, float x2, float y2, float z2,
+                         bool ignoreM2 = false) {
         if (!ensureTilesForWorldXY(x1, y1)) return true;
         ensureTilesForWorldXY(x2, y2);
         Vec3 p1{MAP_HALF - x1, MAP_HALF - y1, z1};
@@ -663,17 +674,18 @@ public:
 
         struct LosCB {
             const std::vector<ModelInstance>& prims;
+            bool ignoreM2;
             bool blocked = false;
             bool operator()(const Ray& r, uint32_t entry, float& d, bool stop) {
                 if (entry >= prims.size()) return false;
                 Vec3 n;
-                if (prims[entry].intersectRay(r, d, n, stop)) {
+                if (prims[entry].intersectRay(r, d, n, stop, ignoreM2)) {
                     blocked = true;
                     return true;
                 }
                 return false;
             }
-        } cb{values_, false};
+        } cb{values_, ignoreM2, false};
 
         tree_.intersectRay(ray, cb, maxDist, true);
         return !cb.blocked;
@@ -894,7 +906,9 @@ int main(int argc, char** argv) {
                 std::cout << "{\"ok\":false,\"error\":\"missing_from_to\"}\n" << std::flush;
                 continue;
             }
-            bool clear = tree->isInLineOfSight(a.x, a.y, a.z, b.x, b.y, b.z);
+            bool ignoreM2 = (line.find("\"ignore_m2\":true") != std::string::npos) ||
+                            (line.find("\"ignore_m2\": true") != std::string::npos);
+            bool clear = tree->isInLineOfSight(a.x, a.y, a.z, b.x, b.y, b.z, ignoreM2);
             std::cout << "{\"ok\":true,\"los\":" << (clear ? "true" : "false") << "}\n" << std::flush;
             continue;
         }

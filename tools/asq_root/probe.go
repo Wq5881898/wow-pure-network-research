@@ -21,9 +21,24 @@ func probePayload(phase string) []byte {
     var line string
     switch phase {
     case "start": line = ".packetlog Asq on"
+    case "knock-stage": line = ".go xyz -9083.849609 -182.028 74.340909 0 0"
+    case "knock-stage-se": line = ".go xyz -9076.3855 -184.028 74.732 0 2.618"
+    case "knock-stage-s": line = ".go xyz -9079.8496 -186.028 74.272 0 1.571"
+    case "knock-stage-n": line = ".go xyz -9079.8496 -178.028 74.526 0 4.712"
+    case "knock-show": line = ".gm visible on"
+    case "knock-off": line = ".gm off"
+    case "knock-push": line = ".cast back 10689"
+    case "knock-up": line = ".cast back 23699"
+    case "knock-on": line = ".gm on"
+    case "knock-hide": line = ".gm visible off"
+    case "ship-stage": line = ".go xyz -993.780195 -3828.825057 5.618671 1 4.194285"
+    case "zep-stage": line = ".go xyz 1322.600977 -4652.49601 53.82851 1 4.8073"
+    case "zep-return-stage": line = ".go xyz 2065.962006 286.821436 97.03141 0 2.87231"
+    case "return-stage": line = ".go xyz -14278.455259 568.342357 6.396984 0 1.248268"
     case "beach": line = ".go xyz -860 -5045 2.646288 1 4.712389"
     case "lift-stage": line = ".go xyz -1310 190 59.227744 1 0"
     case "walk-stage": line = ".go xyz -1282.24 182.791797 129.993912 1 2.094395"
+    case "up-stage": line = ".go xyz -1279.234 193.6852 68.55182 1 3.665191"
     case "lift-board": line = ".go xyz -1286.24 189.72 130.48 1 0"
     case "lift-gps": line = ".gps"
     case "home": line = ".go xyz 1125.436157 -1761.194702 62.1594 0 5.60086"
@@ -45,19 +60,30 @@ func (b *bridge) AsqRootTest(ctx context.Context, r *api.AsqTestRequest) (*api.S
     b.mu.Lock()
     p := b.position
     coast:=b.currentMapID==1 && math.Abs(float64(p[0]+860))<.02 && p[1]>=-5076 && p[1]<=-5044
-    walk:=b.currentMapID==1 && (probePhase=="walk-stage" || probePhase=="walk-in" || probePhase=="walk-out")
+    walk:=b.currentMapID==1 && (probePhase=="walk-stage" || probePhase=="up-stage" || probePhase=="walk-in" || probePhase=="walk-out")
     lift:=b.currentMapID==1 && (probePhase=="lift-stage" || probePhase=="lift-board" || walk)
     ready := b.guid=="10" && (b.currentMapID==0 || coast || lift || (r!=nil && r.Phase=="end")) && b.positioned && !b.transferPending && !b.clientControlDisabled
     stationary := b.moveFlags &^ flightPermit==0 && !b.rooted && !b.pathFalling && !b.pathSwimming
     seq, epoch, flags := b.sequence, b.motionEpoch, b.moveFlags
+    ship:=b.guid=="10" && r!=nil && !b.transferPending && (probePhase=="ship-stage" || probePhase=="return-stage" || probePhase=="zep-stage" || probePhase=="zep-return-stage" || probePhase=="ship-aboard" || probePhase=="ship-exited")
     b.mu.Unlock()
+    if ship {return b.shipTest(ctx,r,p,flags,epoch)}
     if !ready || r==nil { return nil,status.Error(codes.FailedPrecondition,"wrong test context") }
+    if probePhase=="knock-stage" || probePhase=="knock-stage-se" || probePhase=="knock-stage-s" || probePhase=="knock-stage-n" || probePhase=="knock-selected" || probePhase=="knock-done" {
+        return b.knockTest(ctx,r,p,flags,epoch)
+    }
+    if (r.Phase=="knock-stage" || r.Phase=="knock-stage-se" || r.Phase=="knock-stage-s" || r.Phase=="knock-stage-n") && probePhase=="start" && stationary && flags==0 && !b.isCharging() &&
+        shipNear(p,[4]float32{1125.436157,-1761.194702,62.1594,5.60086},.005) {
+        probePhase=r.Phase
+        _,err:=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:0x95,Payload:probePayload(r.Phase)})
+        return &api.StepResponse{},err
+    }
     if walk && r.Phase!="end" && r.Phase!="home" {return b.walkLift(ctx,r,p,flags,epoch)}
     if lift && r.Phase!="end" {return b.liftTest(ctx,r,p,flags,seq,epoch)}
     if coast && r.Phase!="end" {
         return b.coastTest(ctx,r,p,flags,seq,epoch)
     }
-    if (r.Phase=="beach" || r.Phase=="lift-stage" || r.Phase=="walk-stage") && probePhase=="start" && stationary && flags==0 && !b.isCharging() &&
+    if (r.Phase=="zep-stage" || r.Phase=="ship-stage" || r.Phase=="beach" || r.Phase=="lift-stage" || r.Phase=="walk-stage" || r.Phase=="up-stage") && probePhase=="start" && stationary && flags==0 && !b.isCharging() &&
         math.Abs(float64(p[0])-1125.436)<.05 && math.Abs(float64(p[1])+1761.195)<.05 && math.Abs(float64(p[2])-62.1594)<.005 {
         probePhase=r.Phase
         _,err:=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:0x95,Payload:probePayload(r.Phase)})

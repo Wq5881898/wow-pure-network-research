@@ -237,13 +237,17 @@ class VMapClient:
         return results
 
     def line_of_sight(self, map_id: int, start: tuple[float, float, float],
-                      end: tuple[float, float, float]) -> bool | None:
-        resp = self._request({
+                      end: tuple[float, float, float], *,
+                      ignore_m2: bool = False) -> bool | None:
+        req: dict[str, Any] = {
             'cmd': 'los',
             'map': int(map_id),
             'from': [float(v) for v in start[:3]],
             'to': [float(v) for v in end[:3]],
-        })
+        }
+        if ignore_m2:
+            req['ignore_m2'] = True
+        resp = self._request(req)
         if not resp or not resp.get('ok'):
             return None
         return bool(resp.get('los'))
@@ -292,7 +296,7 @@ class SurfaceProvider:
         self.map_window_down = float(map_window_down)
         self.map_window_up = float(map_window_up)
         self.foot_radius = float(foot_radius)
-        self._los_cache: dict[tuple[int, int, int, int, int, int], bool] = {}
+        self._los_cache: dict[tuple[int, int, int, int, int, int, bool], bool] = {}
         self._los_cache_max = 512
 
     def clear_los_cache(self) -> None:
@@ -306,23 +310,31 @@ class SurfaceProvider:
         eye_height: float = 2.0310,
         target_height: float = 1.5,
         use_cache: bool = True,
+        ignore_m2: bool = False,
     ) -> bool | None:
         """Query VMap 3D line-of-sight with quantized 0.25-yd caching.
 
         Returns None when VMap is unavailable so callers degrade safely.
         Offsets match AzerothCore WorldObject::IsWithinLOS (Object.cpp:1382-1427).
+        `ignore_m2=True` maps to VMAP::ModelIgnoreFlags::M2 for Blizzlike open-world
+        spell LoS (WorldConfig.cpp:536-537); default `False` checks all geometry.
         """
         if self.vmap is None:
             return None
         sx, sy, sz = float(start[0]), float(start[1]), float(start[2]) + float(eye_height)
         ex, ey, ez = float(end[0]), float(end[1]), float(end[2]) + float(target_height)
+        ign = bool(ignore_m2)
         key = (
             round(sx * 4.0), round(sy * 4.0), round(sz * 4.0),
             round(ex * 4.0), round(ey * 4.0), round(ez * 4.0),
+            ign,
         )
         if use_cache and key in self._los_cache:
             return self._los_cache[key]
-        res = self.vmap.line_of_sight(self.map_id, (sx, sy, sz), (ex, ey, ez))
+        try:
+            res = self.vmap.line_of_sight(self.map_id, (sx, sy, sz), (ex, ey, ez), ignore_m2=ign)
+        except TypeError:
+            res = self.vmap.line_of_sight(self.map_id, (sx, sy, sz), (ex, ey, ez))
         if res is None:
             return None
         if use_cache:
@@ -525,6 +537,7 @@ class MotionSolver:
         *,
         target_height: float = 1.5,
         use_cache: bool = True,
+        ignore_m2: bool = False,
     ) -> bool | None:
         return self.surface.line_of_sight(
             start,
@@ -532,6 +545,7 @@ class MotionSolver:
             eye_height=self.eye_height,
             target_height=target_height,
             use_cache=use_cache,
+            ignore_m2=ignore_m2,
         )
 
     def _is_bridge_above_water(self, sample: SurfaceSample) -> bool:
@@ -1236,6 +1250,7 @@ def check_line_of_sight(
     *,
     target_height: float = 1.5,
     use_cache: bool = True,
+    ignore_m2: bool = False,
 ) -> bool | None:
     """Safely query VMap LoS from a backend, MotionSolver, or SurfaceProvider.
 
@@ -1244,7 +1259,9 @@ def check_line_of_sight(
     if backend_or_solver is None:
         return None
     if isinstance(backend_or_solver, (MotionSolver, SurfaceProvider)):
-        return backend_or_solver.line_of_sight(start, end, target_height=target_height, use_cache=use_cache)
+        return backend_or_solver.line_of_sight(
+            start, end, target_height=target_height, use_cache=use_cache, ignore_m2=ignore_m2,
+        )
     solver = get_surface_solver(backend_or_solver)
     if solver is None:
         return None
@@ -1252,9 +1269,12 @@ def check_line_of_sight(
     if not callable(fn):
         return None
     try:
-        res = fn(start, end, target_height=target_height, use_cache=use_cache)
+        res = fn(start, end, target_height=target_height, use_cache=use_cache, ignore_m2=ignore_m2)
     except TypeError:
-        res = fn(start, end)
+        try:
+            res = fn(start, end, target_height=target_height, use_cache=use_cache)
+        except TypeError:
+            res = fn(start, end)
     if isinstance(res, bool):
         return res
     return None
@@ -1291,6 +1311,9 @@ def movement_control_block_reason(
     block_while_casting: bool = True,
 ) -> str | None:
     """Return the active reason why client-initiated movement must pause, or None if free to move."""
+    state = backend_or_state if isinstance(backend_or_state, dict) else getattr(backend_or_state,'state',None)
+    if isinstance(state,dict) and state.get('transport_passenger'):
+        return 'transport_passenger'
     ctrl = get_control_state(backend_or_state)
     if not ctrl:
         return None

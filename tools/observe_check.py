@@ -74,12 +74,13 @@ def physics_test(backend, test):
         result=backend.rpc('bridge.asq_root_test', {'phase':name, **extra})
         if 'error' in result:
             raise RuntimeError('test phase rejected: '+name+' '+str(result['error'].get('message',''))[:120])
-        if name in ('horizontal','descend','vertical','hover','revoke','fall-root','root-off','offshore','splash','walk-in','walk-out'):
+        if name in ('horizontal','descend','vertical','hover','revoke','fall-root','root-off','offshore','splash','walk-in','walk-out','ship-in','ship-out','knock-up','knock-push','knock-push-gen'):
             pos=result['result']['submittedPosition']
             if len(pos)!=4 or not all(map(math.isfinite,pos)):
                 raise RuntimeError('invalid submitted position')
             backend.submitted_position=list(pos[:3])
             print(name,pos,flush=True)
+        return result['result']
     safe()
     print('capture_offset',size,flush=True)
     try:
@@ -89,9 +90,18 @@ def physics_test(backend, test):
             raise RuntimeError('no server capture activity')
         safe()
         boundary=backend.cursor
-        if test in ('lift-test','lift-walk-test'):
+        if test in ('knock-up-test','knock-push-test','knock-se-test','knock-s-test','knock-n-test'):
+            from asq_knock import knock_test
+            knock_test(backend,phase,test)
+            safe()
+            return
+        if test in ('ship-test','ship-return-test','zep-test','zep-return-test'):
+            from asq_ship import ship_test
+            ship_test(backend,phase,capture,size,reverse='-return-' in test,zeppelin=test.startswith('zep-'))
+            return
+        if test in ('lift-test','lift-walk-test','lift-up-test'):
             from asq_lift import lift_test
-            lift_test(backend,phase,walk=test=='lift-walk-test')
+            lift_test(backend,phase,walk=test!='lift-test',up=test=='lift-up-test')
             safe()
             return
         if test=='water-test':
@@ -232,7 +242,7 @@ def verify(folder):
     session.folder = folder
     session.ensure_bridge_module = lambda: None
     session.MMAPS = '/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps'
-    if payload.get('test')=='lift-walk-test':
+    if payload.get('test') in ('lift-walk-test','lift-up-test','ship-test','ship-return-test','zep-test','zep-return-test','knock-up-test','knock-push-test','knock-se-test','knock-s-test','knock-n-test'):
         import agent_wow_surface
         agent_wow_surface.DEFAULT_VMAP_BIN=Path('.cache/vmap_lift_fix').resolve()
     run = 'observe_verify_' + str(time.time_ns())
