@@ -94,3 +94,125 @@ func TestAsqWaterContact(t *testing.T) {
         if len(pair)!=2 || !bytes.Equal(pair[0].Payload,out) || !bytes.Equal(pair[1].Payload,records[exit][44:]) {t.Fatalf("shore #%d",exit)}
     }
 }
+
+func TestFollowPathAirborneKnockbackToDeepWaterEntry(t *testing.T) {
+    u32 := binary.LittleEndian.Uint32
+    // Crystal Lake knock-water #834 contact point and clock (docs/277).
+    const (
+        swimClock uint32 = 1789169989
+        fallMs    uint32 = 1283
+    )
+    target := [3]float32{-9492.47754, -364.66632, 56.06456}
+    // 1.4 yd back along the #834 knockback trajectory at water surface Z=57.631035
+    // so both b.fallXY > 0 and horizontal distance > 0.001 hold at water entry.
+    startPos := [4]float32{
+        target[0] + float32(0.23641*1.4),
+        target[1] + float32(0.97165*1.4),
+        57.631035,
+        0.5236,
+    }
+    yaw := float32(math.Atan2(float64(target[1]-startPos[1]), float64(target[0]-startPos[0])))
+    if yaw < 0 {
+        yaw += 2 * math.Pi
+    }
+    wantPos := [4]float32{target[0], target[1], target[2], yaw}
+
+    t.Run("airborne_knockback_clears_flags_and_preserves_fallTime", func(t *testing.T) {
+        fs := &recordingSessionClient{clockMs: swimClock - 50}
+        now := time.Now()
+        b := &bridge{
+            guid:              "10",
+            session:           fs,
+            position:          startPos,
+            positioned:        true,
+            runSpeed:          7.0,
+            swimSpeed:         4.722222,
+            pathFalling:       true,
+            moveFlags:         1 | moveFalling | 0x4000, // FORWARD | FALLING | PENDING_STOP
+            fallXY:            10.0,
+            fallClientStart:   swimClock - fallMs,
+            fallClientElapsed: fallMs - 50,
+            fallStepCount:     2,
+            fallLastStep:      now,
+            fallDeadline:      now,
+            fallStart:         now.Add(-time.Duration(fallMs) * time.Millisecond),
+        }
+        nextSwim := &api.Waypoint{X: target[0] - 0.2, Y: target[1] - 0.2, Z: target[2]}
+        _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run: true,
+            Points: []*api.Waypoint{
+                {X: target[0], Y: target[1], Z: target[2]},
+                nextSwim,
+            },
+            FallSegments: []bool{false, false},
+            SwimSegments: []bool{true, true},
+            FallStepMs:   []uint32{1, 1},
+        })
+        if err != nil {
+            t.Fatalf("FollowPath failed: %v", err)
+        }
+        if b.pathFalling || !b.pathSwimming {
+            t.Fatalf("post-entry state: pathFalling=%v pathSwimming=%v want false/true", b.pathFalling, b.pathSwimming)
+        }
+        if b.ackFall.ms != fallMs {
+            t.Fatalf("ackFall.ms=%d want %d", b.ackFall.ms, fallMs)
+        }
+        sent := fs.snapshot()
+        if c9 := countOpcode(sent, 0xc9); c9 != 0 {
+            t.Fatalf("airborne water entry must never emit 0x0C9, got %d", c9)
+        }
+        if len(sent) < 2 {
+            t.Fatalf("expected >=2 packets (0x0CA then 0x0B5), got %d", len(sent))
+        }
+        entry := sent[0]
+        if entry.Opcode != 0xca {
+            t.Fatalf("sent[0].Opcode=%#x want 0xca", entry.Opcode)
+        }
+        wantPayload := swimStartPayload(10, swimClock, fallMs, wantPos)
+        if len(entry.Payload) != 36 || !bytes.Equal(entry.Payload, wantPayload) {
+            t.Fatalf("0x0CA payload mismatch (len=%d):\ngot =%x\nwant=%x", len(entry.Payload), entry.Payload, wantPayload)
+        }
+        if flags := u32(entry.Payload[2:6]); flags != 0x00200000 {
+            t.Fatalf("0x0CA flags=%#08x want 0x00200000", flags)
+        }
+        if gotFall := u32(entry.Payload[32:36]); gotFall != fallMs {
+            t.Fatalf("0x0CA fallTime=%d want %d", gotFall, fallMs)
+        }
+        // Subsequent swim segment must start forward with 0x0B5 (0x00200001) and frozen fallTime.
+        fwd := sent[1]
+        if fwd.Opcode != 0xb5 || u32(fwd.Payload[2:6]) != 0x00200001 || u32(fwd.Payload[32:36]) != fallMs {
+            t.Fatalf("post-entry forward swim packet mismatch: op=%#x flags=%#08x fallTime=%d",
+                fwd.Opcode, u32(fwd.Payload[2:6]), u32(fwd.Payload[32:36]))
+        }
+    })
+
+    t.Run("non_falling_forward_swim_entry_keeps_0x00200001", func(t *testing.T) {
+        fs := &recordingSessionClient{clockMs: 9000}
+        b := &bridge{
+            guid:       "10",
+            session:    fs,
+            position:   [4]float32{0, 0, 0, 0},
+            positioned: true,
+            runSpeed:   7.0,
+            swimSpeed:  4.722222,
+        }
+        _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run:          true,
+            Points:       []*api.Waypoint{{X: 0.5, Y: 0, Z: 0}},
+            SwimSegments: []bool{true},
+        })
+        if err != nil {
+            t.Fatalf("FollowPath failed: %v", err)
+        }
+        sent := fs.snapshot()
+        if c9 := countOpcode(sent, 0xc9); c9 != 0 {
+            t.Fatalf("non-falling swim entry must not emit 0x0C9, got %d", c9)
+        }
+        if len(sent) == 0 || sent[0].Opcode != 0xca {
+            t.Fatalf("expected 0x0CA first, got %d packets", len(sent))
+        }
+        if flags := u32(sent[0].Payload[2:6]); flags != 0x00200001 {
+            t.Fatalf("non-falling 0x0CA flags=%#08x want 0x00200001", flags)
+        }
+    })
+}

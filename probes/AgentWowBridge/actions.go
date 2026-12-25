@@ -337,7 +337,11 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
      break
     }
     p[0],p[1],p[2]=target.X,target.Y,target.Z
-    if b.fallXY==0 && distance<.001 {flags &^= 1;moving=false}
+    // Airborne/falling/knockback -> deep water entry (Asq P2 #4104/#4477, Crystal Lake #834):
+    // clear FORWARD | FALLING | PENDING_STOP so 0x0CA emits canonical 36B flags=0x00200000
+    // via swimStartPayload with preserved fallTime, and never emits 0x0C9.
+    flags &^= 1 | moveFalling | 0x4000
+    moving=false
     if err=b.movePacket(ctx,0xca,flags,p);err!=nil{return nil,err}
     b.resetFallState()
     b.pathSwimming=true
