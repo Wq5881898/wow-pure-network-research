@@ -326,6 +326,40 @@ func (b *bridge) currentMoveSpeed(run, swim bool) float64 {
 	return 2.5
 }
 
+// currentTurnRate returns the active MOVE_TURN_RATE (rad/s) matching AzerothCore
+// Unit::GetSpeed(MOVE_TURN_RATE) (Unit.cpp:99, default 3.141594f).
+func (b *bridge) currentTurnRate() float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.turnRate >= 0.1 && b.turnRate <= 30.0 {
+		return float64(b.turnRate)
+	}
+	return defaultTurnRate
+}
+
+// currentBackwardSpeed returns the active backward movement speed matching
+// AzerothCore MovementInfo::GetSpeedType (Object.cpp:998-1020) and Unit.cpp:92-103.
+func (b *bridge) currentBackwardSpeed(run, swim bool) float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if swim {
+		if b.swimBackSpeed >= 0.1 && b.swimBackSpeed <= 30.0 {
+			return float64(b.swimBackSpeed)
+		}
+		return defaultSwimBackSpeed
+	}
+	if !run {
+		if b.walkSpeed >= 0.1 && b.walkSpeed <= 30.0 {
+			return float64(b.walkSpeed)
+		}
+		return 2.5
+	}
+	if b.runBackSpeed >= 0.1 && b.runBackSpeed <= 30.0 {
+		return float64(b.runBackSpeed)
+	}
+	return defaultRunBackSpeed
+}
+
 func (b *bridge) isRooted() bool {
 	b.mu.Lock()
 	r := b.rooted
@@ -582,6 +616,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 					b.runBackSpeed = speed
 				case "swim_back":
 					b.swimBackSpeed = speed
+				case "turn_rate":
+					b.turnRate = speed
 				case "flight":
 					b.flightSpeed = speed
 				}

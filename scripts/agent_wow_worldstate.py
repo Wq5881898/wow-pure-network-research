@@ -46,6 +46,46 @@ ENVIRONMENTAL_DAMAGE_NAMES = {
 }
 
 
+# Verified against local AzerothCore:
+# - Entities/Object/ObjectGuid.h:31-40 (TYPEID_GAMEOBJECT = 5)
+# - Entities/Object/Updates/UpdateFields.h:24-30, 395-406 (OBJECT_END = 6,
+#   GAMEOBJECT_DISPLAYID = 8, GAMEOBJECT_FLAGS = 9, GAMEOBJECT_BYTES_1 = 17)
+# - Entities/GameObject/GameObject.h:203-210 (GAMEOBJECT_BYTES_1 bytes:
+#   0=GOState, 1=GameobjectTypes, 2=ArtKit, 3=AnimProgress)
+# - Entities/GameObject/GameObjectData.h:706-711 (enum GOState)
+# - SharedDefines.h:1562-1616 (enum GameobjectTypes, enum GameObjectFlags)
+# - Entities/GameObject/GameObject.cpp:174, 2509, 2966 (collision active iff
+#   GetGoState() == GO_STATE_READY or IsTransport())
+TYPEID_GAMEOBJECT = 5
+GAMEOBJECT_DISPLAYID = 0x0008
+GAMEOBJECT_FLAGS = 0x0009
+GAMEOBJECT_BYTES_1 = 0x0011
+
+GAMEOBJECT_TYPE_DOOR = 0
+GAMEOBJECT_TYPE_BUTTON = 1
+GAMEOBJECT_TYPE_TRAPDOOR = 35
+DOOR_GAMEOBJECT_TYPES = (GAMEOBJECT_TYPE_DOOR, GAMEOBJECT_TYPE_TRAPDOOR)
+
+GO_STATE_ACTIVE = 0
+GO_STATE_READY = 1
+GO_STATE_ACTIVE_ALTERNATIVE = 2
+GO_STATE_NAMES = {
+    GO_STATE_ACTIVE: "active",
+    GO_STATE_READY: "ready",
+    GO_STATE_ACTIVE_ALTERNATIVE: "active_alternative",
+}
+
+GO_FLAG_IN_USE = 0x00000001
+GO_FLAG_LOCKED = 0x00000002
+GO_FLAG_INTERACT_COND = 0x00000004
+GO_FLAG_TRANSPORT = 0x00000008
+GO_FLAG_NOT_SELECTABLE = 0x00000010
+GO_FLAG_NODESPAWN = 0x00000020
+GO_FLAG_TRIGGERED = 0x00000040
+GO_FLAG_DAMAGED = 0x00000200
+GO_FLAG_DESTROYED = 0x00000400
+
+
 class DecodeError(ValueError):
     pass
 
@@ -699,7 +739,213 @@ def summarize(obj):
         out['ghost']=bool(f.get('150',0)&0x10)
         # UNIT_END=0x94; 25 slots, five uint32 fields per slot.
         out['quest_log']=[{'slot':i,'quest':f.get(str(0x9e+5*i),0),'state':f.get(str(0x9f+5*i),0),'counters':[f.get(str(0xa0+5*i),0),f.get(str(0xa1+5*i),0)]} for i in range(25) if f.get(str(0x9e+5*i),0)]
+    if obj.get("type_id") == TYPEID_GAMEOBJECT:
+        out["display_id"] = f.get(str(GAMEOBJECT_DISPLAYID), 0)
+        out["go_flags"] = f.get(str(GAMEOBJECT_FLAGS), 0)
+        out["go_flags_transmitted"] = str(GAMEOBJECT_FLAGS) in f
+        out["go_bytes1_transmitted"] = str(GAMEOBJECT_BYTES_1) in f
+        if str(GAMEOBJECT_BYTES_1) in f:
+            out.update(decode_gameobject_bytes1(f[str(GAMEOBJECT_BYTES_1)]))
+        else:
+            out["go_bytes1"] = None
+            out["go_state"] = None
+            out["go_state_name"] = None
+            out["go_type"] = None
+            out["go_art_kit"] = None
+            out["go_anim_progress"] = None
+        if "4" in f:
+            try:
+                _sc = struct.unpack("<f", struct.pack("<I", int(f["4"]) & 0xFFFFFFFF))[0]
+                out["scale_x"] = float(_sc) if (math.isfinite(_sc) and 0.05 <= _sc <= 20.0) else 1.0
+            except (ValueError, struct.error):
+                out["scale_x"] = 1.0
+        else:
+            out["scale_x"] = 1.0
+        out["go_locked"] = bool(out["go_flags"] & GO_FLAG_LOCKED)
+        out["go_destroyed"] = bool(out["go_flags"] & GO_FLAG_DESTROYED)
+        out["is_door"] = bool(out["go_type"] in DOOR_GAMEOBJECT_TYPES)
+        # AzerothCore GameObject.cpp:174, 2509, 2966: collision enabled when
+        # GO_STATE_READY (1) and disabled when GO_STATE_ACTIVE (0) or
+        # GO_STATE_ACTIVE_ALTERNATIVE (2).
+        out["is_closed_door"] = bool(
+            out["is_door"]
+            and out["go_state"] == GO_STATE_READY
+            and not out["go_destroyed"]
+        )
     return out
+
+
+def decode_gameobject_bytes1(raw_value):
+    """Decode AzerothCore GAMEOBJECT_BYTES_1 (field 17 / 0x11) packed bytes."""
+    b1 = int(raw_value) & 0xFFFFFFFF
+    go_state = b1 & 0xFF
+    go_type = (b1 >> 8) & 0xFF
+    go_art_kit = (b1 >> 16) & 0xFF
+    go_anim_progress = (b1 >> 24) & 0xFF
+    return {
+        "go_bytes1": b1,
+        "go_state": go_state,
+        "go_state_name": GO_STATE_NAMES.get(go_state, f"unknown_{go_state}"),
+        "go_type": go_type,
+        "go_art_kit": go_art_kit,
+        "go_anim_progress": go_anim_progress,
+    }
+
+
+def _iter_visible_objects(world_or_objects):
+    if world_or_objects is None:
+        return ()
+    if isinstance(world_or_objects, dict):
+        return world_or_objects.get("visible_objects") or ()
+    return world_or_objects
+
+
+def _object_position_xyzo(obj):
+    if not isinstance(obj, dict):
+        return None
+    xyzo = (obj.get("movement") or {}).get("position_xyzo")
+    if xyzo is None:
+        xyzo = obj.get("position_xyzo")
+    if not isinstance(xyzo, (list, tuple)) or len(xyzo) < 3:
+        return None
+    try:
+        x, y, z = float(xyzo[0]), float(xyzo[1]), float(xyzo[2])
+        o = float(xyzo[3]) if len(xyzo) >= 4 else 0.0
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.isfinite(o)):
+        return None
+    return [x, y, z, o]
+
+
+def _validate_xyz(pt, label):
+    if not isinstance(pt, (list, tuple)) or len(pt) < 3:
+        raise ValueError(f"{label} must be a 3-element (x, y, z) sequence")
+    x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        raise ValueError(f"{label} contains non-finite coordinate")
+    return x, y, z
+
+
+def nearby_closed_doors(world_or_objects, pos_xyz, radius=10.0, *, max_z_delta=None):
+    """Return visible closed door GameObjects within radius of pos_xyz.
+
+    Advisory query built strictly from decoded UPDATE_OBJECT GameObject state
+    (GAMEOBJECT_BYTES_1); does not fabricate VMap mesh hits.
+    """
+    px, py, pz = _validate_xyz(pos_xyz, "pos_xyz")
+    radius_f = float(radius)
+    if not math.isfinite(radius_f) or radius_f < 0.0:
+        raise ValueError("radius must be finite and >= 0")
+    max_dz = None if max_z_delta is None else float(max_z_delta)
+    if max_dz is not None and (not math.isfinite(max_dz) or max_dz < 0.0):
+        raise ValueError("max_z_delta must be finite and >= 0")
+
+    matches = []
+    for obj in _iter_visible_objects(world_or_objects):
+        if not isinstance(obj, dict) or obj.get("type_id") != TYPEID_GAMEOBJECT:
+            continue
+        if not obj.get("is_closed_door"):
+            continue
+        xyzo = _object_position_xyzo(obj)
+        if xyzo is None:
+            continue
+        dx, dy, dz_signed = xyzo[0] - px, xyzo[1] - py, xyzo[2] - pz
+        dist_xy = math.hypot(dx, dy)
+        dz = abs(dz_signed)
+        dist_3d = math.sqrt(dx * dx + dy * dy + dz_signed * dz_signed)
+        if max_dz is not None:
+            if dist_xy > radius_f or dz > max_dz:
+                continue
+        elif dist_3d > radius_f:
+            continue
+        matches.append({
+            "guid": obj.get("guid"),
+            "entry": obj.get("entry", 0),
+            "display_id": obj.get("display_id", 0),
+            "go_type": obj.get("go_type"),
+            "go_state": obj.get("go_state"),
+            "go_state_name": obj.get("go_state_name"),
+            "go_flags": obj.get("go_flags", 0),
+            "go_locked": bool(obj.get("go_locked", False)),
+            "scale_x": float(obj.get("scale_x", 1.0)),
+            "position_xyzo": xyzo,
+            "dist_xy": dist_xy,
+            "dist_3d": dist_3d,
+            "dz": dz,
+            "source": "worldstate_gameobject",
+        })
+    matches.sort(key=lambda item: (item["dist_3d"], str(item.get("guid") or "")))
+    return matches
+
+
+def door_blocks_segment(world_or_objects, start_xyz, end_xyz, *, clearance_xy=2.5, max_z_delta=3.5):
+    """Check whether any closed door GameObject lies within clearance of a 3D segment.
+
+    Advisory proximity test over decoded UPDATE_OBJECT GameObject door states;
+    does not synthesize or spoof VMap ray hits.
+    """
+    sx, sy, sz = _validate_xyz(start_xyz, "start_xyz")
+    ex, ey, ez = _validate_xyz(end_xyz, "end_xyz")
+    clear_f = float(clearance_xy)
+    max_dz = float(max_z_delta)
+    if not math.isfinite(clear_f) or clear_f < 0.0:
+        raise ValueError("clearance_xy must be finite and >= 0")
+    if not math.isfinite(max_dz) or max_dz < 0.0:
+        raise ValueError("max_z_delta must be finite and >= 0")
+
+    vx, vy, vz = ex - sx, ey - sy, ez - sz
+    seg_xy_sq = vx * vx + vy * vy
+
+    blockers = []
+    for obj in _iter_visible_objects(world_or_objects):
+        if not isinstance(obj, dict) or obj.get("type_id") != TYPEID_GAMEOBJECT:
+            continue
+        if not obj.get("is_closed_door"):
+            continue
+        xyzo = _object_position_xyzo(obj)
+        if xyzo is None:
+            continue
+        gx, gy, gz = xyzo[0], xyzo[1], xyzo[2]
+        if seg_xy_sq <= 1e-12:
+            t = 0.0
+        else:
+            t = ((gx - sx) * vx + (gy - sy) * vy) / seg_xy_sq
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+        cx = sx + t * vx
+        cy = sy + t * vy
+        cz = sz + t * vz
+        dist_xy = math.hypot(gx - cx, gy - cy)
+        dz = abs(gz - cz)
+        if dist_xy <= clear_f and dz <= max_dz:
+            blockers.append({
+                "guid": obj.get("guid"),
+                "entry": obj.get("entry", 0),
+                "display_id": obj.get("display_id", 0),
+                "go_type": obj.get("go_type"),
+                "go_state": obj.get("go_state"),
+                "go_state_name": obj.get("go_state_name"),
+                "go_flags": obj.get("go_flags", 0),
+                "go_locked": bool(obj.get("go_locked", False)),
+                "scale_x": float(obj.get("scale_x", 1.0)),
+                "position_xyzo": xyzo,
+                "t": t,
+                "dist_xy": dist_xy,
+                "dz": dz,
+                "closest_xyz": [cx, cy, cz],
+                "source": "worldstate_gameobject",
+            })
+    blockers.sort(key=lambda item: (item["t"], item["dist_xy"], str(item.get("guid") or "")))
+    return {
+        "blocked": bool(blockers),
+        "blockers": blockers,
+        "clearance_xy": clear_f,
+        "max_z_delta": max_dz,
+        "source": "worldstate_gameobject",
+    }
 
 
 def replay(trace, _resume=None):

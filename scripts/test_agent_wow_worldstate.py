@@ -7,7 +7,36 @@ import unittest
 import zlib
 from pathlib import Path
 
-from agent_wow_worldstate import DecodeError, IncrementalWorld, MAX_BYTES, Reader, quest_packet, loot_packet, attacker_state, attack_stop, creature_query, monster_move, decompress, replay, updates
+from agent_wow_worldstate import (
+    DecodeError,
+    GAMEOBJECT_BYTES_1,
+    GAMEOBJECT_DISPLAYID,
+    GAMEOBJECT_FLAGS,
+    GAMEOBJECT_TYPE_BUTTON,
+    GAMEOBJECT_TYPE_DOOR,
+    GAMEOBJECT_TYPE_TRAPDOOR,
+    GO_FLAG_DESTROYED,
+    GO_FLAG_LOCKED,
+    GO_STATE_ACTIVE,
+    GO_STATE_ACTIVE_ALTERNATIVE,
+    GO_STATE_READY,
+    IncrementalWorld,
+    MAX_BYTES,
+    Reader,
+    TYPEID_GAMEOBJECT,
+    attack_stop,
+    attacker_state,
+    creature_query,
+    decode_gameobject_bytes1,
+    decompress,
+    door_blocks_segment,
+    loot_packet,
+    monster_move,
+    nearby_closed_doors,
+    quest_packet,
+    replay,
+    updates,
+)
 
 
 class DecoderTests(unittest.TestCase):
@@ -244,6 +273,326 @@ class DecoderTests(unittest.TestCase):
             self.assertEqual(sum(o['stack_count'] for o in state['visible_objects'] if o['entry']==4862 and o.get('owner_guid')=='9'),3)
             self.assertEqual(state['self']['health'],89)
             self.assertFalse(state['self']['ghost']);self.assertFalse(state['self']['in_combat'])
+
+
+def _pack_guid(guid_int):
+    mask = 0
+    payload = bytearray()
+    for i in range(8):
+        byte = (guid_int >> (8 * i)) & 0xFF
+        if byte:
+            mask |= 1 << i
+            payload.append(byte)
+    return bytes([mask]) + bytes(payload)
+
+
+def _pack_update_fields(field_map):
+    if not field_map:
+        return b"\x00"
+    max_idx = max(field_map.keys())
+    block_count = (max_idx // 32) + 1
+    masks = [0] * block_count
+    for idx in field_map:
+        masks[idx // 32] |= 1 << (idx % 32)
+    out = bytearray([block_count])
+    for m in masks:
+        out.extend(struct.pack("<I", m))
+    for idx in sorted(field_map):
+        out.extend(struct.pack("<I", field_map[idx] & 0xFFFFFFFF))
+    return bytes(out)
+
+
+def _pack_go_bytes1(go_state, go_type, art_kit=0, anim_progress=100):
+    return (
+        (go_state & 0xFF)
+        | ((go_type & 0xFF) << 8)
+        | ((art_kit & 0xFF) << 16)
+        | ((anim_progress & 0xFF) << 24)
+    )
+
+
+def _make_go_create_block(guid_int, xyzo, field_map):
+    # UPDATETYPE_CREATE_OBJECT (2), TYPEID_GAMEOBJECT (5), UPDATEFLAG_STATIONARY_POSITION (0x40)
+    return (
+        b"\x02"
+        + _pack_guid(guid_int)
+        + bytes([TYPEID_GAMEOBJECT])
+        + struct.pack("<H4f", 0x0040, *xyzo)
+        + _pack_update_fields(field_map)
+    )
+
+
+def _make_values_block(guid_int, field_map):
+    # UPDATETYPE_VALUES (0)
+    return b"\x00" + _pack_guid(guid_int) + _pack_update_fields(field_map)
+
+
+def _wrap_update_packet(seq, blocks):
+    raw = struct.pack("<I", len(blocks)) + b"".join(blocks)
+    return {
+        "sequence": seq,
+        "opcode": 0x0A9,
+        "payload_base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+class GameObjectDoorStateTests(unittest.TestCase):
+    """G-08: Dynamic GameObject door/gate decoding and blocking query helpers."""
+
+    def test_decode_gameobject_bytes1_layout(self):
+        # Verify byte order matches AzerothCore GameObject.h:203-210:
+        # byte0=GOState, byte1=GameobjectTypes, byte2=ArtKit, byte3=AnimProgress
+        raw = _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_DOOR, art_kit=3, anim_progress=255)
+        decoded = decode_gameobject_bytes1(raw)
+        self.assertEqual(decoded["go_state"], GO_STATE_READY)
+        self.assertEqual(decoded["go_state_name"], "ready")
+        self.assertEqual(decoded["go_type"], GAMEOBJECT_TYPE_DOOR)
+        self.assertEqual(decoded["go_art_kit"], 3)
+        self.assertEqual(decoded["go_anim_progress"], 255)
+
+    def test_open_closed_alt_non_door_and_delta_updates(self):
+        door_closed_guid = 0xF110000100000001
+        door_open_guid = 0xF110000100000002
+        door_alt_guid = 0xF110000100000003
+        trapdoor_guid = 0xF110000100000004
+        button_guid = 0xF110000100000005
+        chest_guid = 0xF110000100000006
+        destroyed_door_guid = 0xF110000100000007
+        missing_bytes1_guid = 0xF110000100000008
+
+        create_pkt = _wrap_update_packet(
+            1,
+            [
+                _make_go_create_block(
+                    door_closed_guid,
+                    (10.0, 0.0, 5.0, 0.0),
+                    {
+                        3: 1001,
+                        GAMEOBJECT_DISPLAYID: 432,
+                        GAMEOBJECT_FLAGS: GO_FLAG_LOCKED,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_DOOR, 0, 100),
+                    },
+                ),
+                _make_go_create_block(
+                    door_open_guid,
+                    (12.0, 0.0, 5.0, 0.0),
+                    {
+                        3: 1002,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_ACTIVE, GAMEOBJECT_TYPE_DOOR, 0, 100),
+                    },
+                ),
+                _make_go_create_block(
+                    door_alt_guid,
+                    (14.0, 0.0, 5.0, 0.0),
+                    {
+                        3: 1003,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_ACTIVE_ALTERNATIVE, GAMEOBJECT_TYPE_DOOR),
+                    },
+                ),
+                _make_go_create_block(
+                    trapdoor_guid,
+                    (16.0, 0.0, 5.0, 0.0),
+                    {
+                        3: 1004,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_TRAPDOOR),
+                    },
+                ),
+                _make_go_create_block(
+                    button_guid,
+                    (10.0, 1.0, 5.0, 0.0),
+                    {
+                        3: 2001,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_BUTTON),
+                    },
+                ),
+                _make_go_create_block(
+                    chest_guid,
+                    (10.0, -1.0, 5.0, 0.0),
+                    {
+                        3: 2002,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, 3),  # GAMEOBJECT_TYPE_CHEST
+                    },
+                ),
+                _make_go_create_block(
+                    destroyed_door_guid,
+                    (18.0, 0.0, 5.0, 0.0),
+                    {
+                        3: 1005,
+                        GAMEOBJECT_FLAGS: GO_FLAG_DESTROYED,
+                        GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_DOOR),
+                    },
+                ),
+                _make_go_create_block(
+                    missing_bytes1_guid,
+                    (20.0, 0.0, 5.0, 0.0),
+                    {3: 2003},
+                ),
+            ],
+        )
+
+        # Delta packet opens the first door (GO_STATE_READY -> GO_STATE_ACTIVE).
+        open_delta_pkt = _wrap_update_packet(
+            2,
+            [
+                _make_values_block(
+                    door_closed_guid,
+                    {GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_ACTIVE, GAMEOBJECT_TYPE_DOOR, 0, 100)},
+                )
+            ],
+        )
+
+        engine = IncrementalWorld("g08_test", "9")
+        s1 = engine.apply([create_pkt])
+        self.assertEqual(s1["status"], "PASS")
+        by_guid = {o["guid"]: o for o in s1["visible_objects"]}
+
+        closed_door = by_guid[str(door_closed_guid)]
+        self.assertEqual(closed_door["type_id"], TYPEID_GAMEOBJECT)
+        self.assertEqual(closed_door["go_type"], GAMEOBJECT_TYPE_DOOR)
+        self.assertEqual(closed_door["go_state"], GO_STATE_READY)
+        self.assertEqual(closed_door["go_state_name"], "ready")
+        self.assertTrue(closed_door["go_bytes1_transmitted"])
+        self.assertTrue(closed_door["go_locked"])
+        self.assertTrue(closed_door["is_door"])
+        self.assertTrue(closed_door["is_closed_door"])
+
+        open_door = by_guid[str(door_open_guid)]
+        self.assertEqual(open_door["go_type"], GAMEOBJECT_TYPE_DOOR)
+        self.assertEqual(open_door["go_state"], GO_STATE_ACTIVE)
+        self.assertTrue(open_door["is_door"])
+        self.assertFalse(open_door["is_closed_door"])
+
+        alt_door = by_guid[str(door_alt_guid)]
+        self.assertEqual(alt_door["go_state"], GO_STATE_ACTIVE_ALTERNATIVE)
+        self.assertEqual(alt_door["go_state_name"], "active_alternative")
+        self.assertTrue(alt_door["is_door"])
+        self.assertFalse(alt_door["is_closed_door"])
+
+        trapdoor = by_guid[str(trapdoor_guid)]
+        self.assertEqual(trapdoor["go_type"], GAMEOBJECT_TYPE_TRAPDOOR)
+        self.assertTrue(trapdoor["is_door"])
+        self.assertTrue(trapdoor["is_closed_door"])
+
+        button = by_guid[str(button_guid)]
+        self.assertEqual(button["go_type"], GAMEOBJECT_TYPE_BUTTON)
+        self.assertEqual(button["go_state"], GO_STATE_READY)
+        self.assertFalse(button["is_door"])
+        self.assertFalse(button["is_closed_door"])
+
+        chest = by_guid[str(chest_guid)]
+        self.assertEqual(chest["go_type"], 3)
+        self.assertFalse(chest["is_door"])
+        self.assertFalse(chest["is_closed_door"])
+
+        destroyed = by_guid[str(destroyed_door_guid)]
+        self.assertTrue(destroyed["is_door"])
+        self.assertTrue(destroyed["go_destroyed"])
+        self.assertFalse(destroyed["is_closed_door"])
+
+        missing = by_guid[str(missing_bytes1_guid)]
+        self.assertFalse(missing["go_bytes1_transmitted"])
+        self.assertIsNone(missing["go_type"])
+        self.assertIsNone(missing["go_state"])
+        self.assertFalse(missing["is_door"])
+        self.assertFalse(missing["is_closed_door"])
+
+        # Applying delta flips closed door to open in both IncrementalWorld and full replay.
+        s2 = engine.apply([open_delta_pkt])
+        s2_full = replay({
+            "session_id": "g08_test",
+            "self_guid": "9",
+            "capture_complete": True,
+            "packets": [create_pkt, open_delta_pkt],
+        })
+        self.assertEqual(s2, s2_full)
+        by_guid_2 = {o["guid"]: o for o in s2["visible_objects"]}
+        reopened = by_guid_2[str(door_closed_guid)]
+        self.assertEqual(reopened["go_state"], GO_STATE_ACTIVE)
+        self.assertFalse(reopened["is_closed_door"])
+
+    def test_nearby_closed_doors_and_door_blocks_segment(self):
+        door_near = 0xF110000200000001
+        door_far = 0xF110000200000002
+        door_upper_floor = 0xF110000200000003
+        door_open = 0xF110000200000004
+        button_on_segment = 0xF110000200000005
+
+        create_pkt = _wrap_update_packet(
+            1,
+            [
+                _make_go_create_block(
+                    door_near,
+                    (5.0, 0.5, 10.0, 0.0),
+                    {3: 3001, GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_DOOR)},
+                ),
+                _make_go_create_block(
+                    door_far,
+                    (15.0, -1.0, 10.0, 0.0),
+                    {3: 3002, GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_DOOR)},
+                ),
+                _make_go_create_block(
+                    door_upper_floor,
+                    (5.0, 0.0, 18.0, 0.0),
+                    {3: 3003, GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_DOOR)},
+                ),
+                _make_go_create_block(
+                    door_open,
+                    (2.0, 0.0, 10.0, 0.0),
+                    {3: 3004, GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_ACTIVE, GAMEOBJECT_TYPE_DOOR)},
+                ),
+                _make_go_create_block(
+                    button_on_segment,
+                    (3.0, 0.0, 10.0, 0.0),
+                    {3: 3005, GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_READY, GAMEOBJECT_TYPE_BUTTON)},
+                ),
+            ],
+        )
+
+        engine = IncrementalWorld("g08_query", "9")
+        world = engine.apply([create_pkt])
+
+        # Radius query excludes open doors, buttons, far doors, and upper-floor doors beyond radius/max_z_delta.
+        near = nearby_closed_doors(world, (0.0, 0.0, 10.0), radius=8.0)
+        self.assertEqual([d["guid"] for d in near], [str(door_near)])
+        self.assertEqual(near[0]["source"], "worldstate_gameobject")
+        self.assertAlmostEqual(near[0]["dist_xy"], (5.0**2 + 0.5**2) ** 0.5, places=5)
+
+        # Wide XY radius with max_z_delta excludes the door on the floor 8 yd above.
+        near_same_floor = nearby_closed_doors(world, (0.0, 0.0, 10.0), radius=20.0, max_z_delta=3.0)
+        self.assertEqual([d["guid"] for d in near_same_floor], [str(door_near), str(door_far)])
+
+        # Segment (0,0,10) -> (20,0,10) intersects both closed doors in order of t, ignores open door/button/upper floor.
+        seg = door_blocks_segment(world, (0.0, 0.0, 10.0), (20.0, 0.0, 10.0), clearance_xy=2.0, max_z_delta=3.0)
+        self.assertTrue(seg["blocked"])
+        self.assertEqual(seg["source"], "worldstate_gameobject")
+        self.assertEqual([b["guid"] for b in seg["blockers"]], [str(door_near), str(door_far)])
+        self.assertAlmostEqual(seg["blockers"][0]["t"], 0.25, places=5)
+        self.assertAlmostEqual(seg["blockers"][0]["dist_xy"], 0.5, places=5)
+        self.assertAlmostEqual(seg["blockers"][1]["t"], 0.75, places=5)
+        self.assertAlmostEqual(seg["blockers"][1]["dist_xy"], 1.0, places=5)
+
+        # Parallel segment 4 yd off to the side is clear.
+        clear_seg = door_blocks_segment(world, (0.0, 4.5, 10.0), (20.0, 4.5, 10.0), clearance_xy=2.0, max_z_delta=3.0)
+        self.assertFalse(clear_seg["blocked"])
+        self.assertEqual(clear_seg["blockers"], [])
+
+        # Zero-length segment checks point clearance cleanly.
+        pt_hit = door_blocks_segment(world, (5.0, 0.0, 10.0), (5.0, 0.0, 10.0), clearance_xy=1.0)
+        self.assertTrue(pt_hit["blocked"])
+        self.assertEqual(pt_hit["blockers"][0]["guid"], str(door_near))
+        pt_miss = door_blocks_segment(world, (0.0, 0.0, 10.0), (0.0, 0.0, 10.0), clearance_xy=1.0)
+        self.assertFalse(pt_miss["blocked"])
+
+        # Opening door_near clears the short segment (0,0,10) -> (10,0,10).
+        world2 = engine.apply([
+            _wrap_update_packet(
+                2,
+                [_make_values_block(door_near, {GAMEOBJECT_BYTES_1: _pack_go_bytes1(GO_STATE_ACTIVE, GAMEOBJECT_TYPE_DOOR)})],
+            )
+        ])
+        short_after_open = door_blocks_segment(world2, (0.0, 0.0, 10.0), (10.0, 0.0, 10.0), clearance_xy=2.0)
+        self.assertFalse(short_after_open["blocked"])
+        self.assertEqual(short_after_open["blockers"], [])
 
 
 if __name__ == "__main__":

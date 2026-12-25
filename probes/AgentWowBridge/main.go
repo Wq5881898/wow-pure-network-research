@@ -49,6 +49,7 @@ type bridge struct {
   swimSpeed float32
   runBackSpeed float32
   swimBackSpeed float32
+  turnRate float32
   flightSpeed float32
   rooted bool
   rootSeq uint64
