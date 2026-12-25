@@ -492,3 +492,276 @@ func TestTransferPendingNewWorldAndWorldportAck(t *testing.T) {
 		t.Fatalf("worldport ack payload len=%d want 0", len(req.Payload))
 	}
 }
+
+func TestC07FearConfuseControlHandoff(t *testing.T) {
+	u32 := binary.LittleEndian.Uint32
+	f32 := func(b []byte, off int) float32 { return math.Float32frombits(u32(b[off : off+4])) }
+	mustHex := func(s string) []byte {
+		t.Helper()
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("real_capture_fear_stop_restore_and_speed_ack", func(t *testing.T) {
+		// Exact B-machine WoW 3.3.5a (12340) capture from asq_20261219_flight01.pkt:
+		// #45589 SMSG_MONSTER_MOVE (Fear spline), #45590 SMSG_CLIENT_CONTROL_UPDATE (allow=0),
+		// #45596 SMSG_MONSTER_MOVE (MonsterMoveStop), #45597 SMSG_CLIENT_CONTROL_UPDATE (allow=1),
+		// #45598 SMSG_FORCE_RUN_SPEED_CHANGE (7.0) -> #45599 CMSG_FORCE_RUN_SPEED_CHANGE_ACK.
+		fearSpline := mustHex("010a00142eaa43527292c514ae8341e6aa760e0000000000e7060000040000008262a6431e2492c582a98341fb37000004d83f000e703f00")
+		ctrlOff := mustHex("010a00")
+		fearStop := mustHex("010a008ba1a943026792c508ac834165ab760e01")
+		ctrlOn := mustHex("010a01")
+		speedReq := mustHex("010a04000000000000e040")
+
+		fs := &recordingSessionClient{clockMs: 0x5d6b}
+		preFear := [4]float32{340.36, -4686.29, 16.46, 0.0}
+		b := &bridge{
+			guid:       "10",
+			session:    fs,
+			position:   preFear,
+			positioned: true,
+			runSpeed:   7.0,
+			moveFlags:  moveForward, // Simulate player running when Fear hits.
+			sequence:   100,
+		}
+
+		// 1. Fear spline + 0x159 allow=0 take server control and clear stale moving flags.
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x0dd, fearSpline, 10)
+		b.sequence++
+		b.handleForcedMovementPacket(0x159, ctrlOff, 10)
+		b.sequence++
+		b.mu.Unlock()
+
+		if !b.isClientControlDisabled() || !b.isMovementBlocked() {
+			t.Fatalf("expected control disabled during Fear")
+		}
+		if b.moveFlags&maskMoving != 0 {
+			t.Fatalf("stale moving flags survived Fear start: %#08x", b.moveFlags)
+		}
+
+		// FollowPath while feared must emit ZERO client movement packets.
+		resp, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run:    true,
+			Points: []*api.Waypoint{{X: 342.0, Y: -4686.29, Z: 16.46}},
+		})
+		if err != nil {
+			t.Fatalf("FollowPath during Fear returned error: %v", err)
+		}
+		if got := len(fs.snapshot()); got != 0 {
+			t.Fatalf("fabricated %d client packets while under Fear control", got)
+		}
+		if len(resp.SubmittedPosition) != 4 || math.Abs(float64(resp.SubmittedPosition[0]-preFear[0])) < 1.0 {
+			t.Fatalf("expected Fear spline position during control loss, got %v", resp.SubmittedPosition)
+		}
+
+		// 2. Fear ends mid-spline: #45596 MonsterMoveStop + #45597 0x159 allow=1.
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x0dd, fearStop, 10)
+		b.sequence++
+		b.handleForcedMovementPacket(0x159, ctrlOn, 10)
+		b.sequence++
+		b.mu.Unlock()
+
+		if b.isClientControlDisabled() || b.isCharging() || b.isMovementBlocked() {
+			t.Fatalf("expected full control restored after 0x159 allow=1")
+		}
+		wantStopXYZ := [3]float32{f32(fearStop, 3), f32(fearStop, 7), f32(fearStop, 11)}
+		if b.position[0] != wantStopXYZ[0] || b.position[1] != wantStopXYZ[1] || b.position[2] != wantStopXYZ[2] {
+			t.Fatalf("post-Fear pos=%v want exact MonsterMoveStop %v", b.position[:3], wantStopXYZ)
+		}
+
+		// 3. Server sends #45598 0x0E2 speed change right after restore -> must ACK with stationary flags=0 and exact stop XYZ.
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x0e2, speedReq, 10)
+		tail := b.ackTail
+		b.mu.Unlock()
+		select {
+		case <-tail:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for post-Fear 0x0E3 speed ACK")
+		}
+		sent := fs.snapshot()
+		if len(sent) != 1 || sent[0].Opcode != 0x0e3 {
+			t.Fatalf("expected single 0x0E3 speed ACK, got %d packets", len(sent))
+		}
+		ack := sent[0].Payload
+		if len(ack) != 40 || u32(ack[6:10]) != 0 {
+			t.Fatalf("0x0E3 len=%d flags=%#08x want len=40 flags=0", len(ack), u32(ack[6:10]))
+		}
+		for i := 0; i < 3; i++ {
+			if got := f32(ack, 16+i*4); got != wantStopXYZ[i] {
+				t.Fatalf("0x0E3 axis %d=%v want %v (must not pull back to pre-Fear)", i, got, wantStopXYZ[i])
+			}
+		}
+
+		// 4. Subsequent FollowPath resumes from exact MonsterMoveStop position, never pre-Fear.
+		nextTarget := &api.Waypoint{X: wantStopXYZ[0] + 0.5, Y: wantStopXYZ[1], Z: wantStopXYZ[2]}
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{Run: true, Points: []*api.Waypoint{nextTarget}}); err != nil {
+			t.Fatalf("post-Fear FollowPath failed: %v", err)
+		}
+		sentAfter := fs.snapshot()[1:]
+		if len(sentAfter) < 2 || sentAfter[0].Opcode != 0x0b5 {
+			t.Fatalf("expected post-Fear 0x0B5 start, got %d packets", len(sentAfter))
+		}
+		startPkt := sentAfter[0].Payload
+		for i := 0; i < 3; i++ {
+			if got := f32(startPkt, 12+i*4); got != wantStopXYZ[i] {
+				t.Fatalf("post-Fear 0x0B5 start axis %d=%v want %v", i, got, wantStopXYZ[i])
+			}
+		}
+	})
+
+	t.Run("real_capture_confuse_polymorph_stop_and_resume", func(t *testing.T) {
+		// Exact B-machine WoW 3.3.5a capture from asq_20261219_flight01.pkt:
+		// #45560 SMSG_MONSTER_MOVE (Confuse/.aura 118), #45561 0x159 allow=0,
+		// #45566 SMSG_MONSTER_MOVE (MonsterMoveStop), #45567 0x159 allow=1.
+		confuseSpline := mustHex("010a00142eaa43527292c514ae834197a5760e0000000000ec01000001000000a0eba9436a6992c582a98341")
+		ctrlOff := mustHex("010a00")
+		confuseStop := mustHex("010a009a1daa431d7092c5f2ac8341d1a5760e01")
+		ctrlOn := mustHex("010a01")
+
+		fs := &recordingSessionClient{clockMs: 0x56cb}
+		b := &bridge{
+			guid:       "10",
+			session:    fs,
+			position:   [4]float32{340.36, -4686.29, 16.46, 0.0},
+			positioned: true,
+			runSpeed:   7.0,
+			sequence:   50,
+		}
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x0dd, confuseSpline, 10)
+		b.sequence++
+		b.handleForcedMovementPacket(0x159, ctrlOff, 10)
+		b.sequence++
+		b.mu.Unlock()
+
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true, Points: []*api.Waypoint{{X: 341.0, Y: -4686.29, Z: 16.46}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(fs.snapshot()) != 0 {
+			t.Fatalf("must not emit movement packets while confused")
+		}
+
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x0dd, confuseStop, 10)
+		b.sequence++
+		b.handleForcedMovementPacket(0x159, ctrlOn, 10)
+		b.sequence++
+		b.mu.Unlock()
+
+		wantXYZ := [3]float32{f32(confuseStop, 3), f32(confuseStop, 7), f32(confuseStop, 11)}
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true, Points: []*api.Waypoint{{X: wantXYZ[0] + 0.5, Y: wantXYZ[1], Z: wantXYZ[2]}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sent := fs.snapshot()
+		if len(sent) < 2 || sent[0].Opcode != 0x0b5 {
+			t.Fatalf("expected post-Confuse 0x0B5 start, got %d packets", len(sent))
+		}
+		for i := 0; i < 3; i++ {
+			if got := f32(sent[0].Payload, 12+i*4); got != wantXYZ[i] {
+				t.Fatalf("post-Confuse 0x0B5 axis %d=%v want %v", i, got, wantXYZ[i])
+			}
+		}
+	})
+
+	t.Run("natural_expiry_without_stop_clears_spline_timer_and_keeps_synced_endpoint", func(t *testing.T) {
+		fs := &recordingSessionClient{clockMs: 50000}
+		prePos := [4]float32{100.0, 200.0, 30.0, 0.0}
+		b := &bridge{
+			guid:       "9",
+			session:    fs,
+			position:   prePos,
+			positioned: true,
+			runSpeed:   7.0,
+			moveFlags:  moveForward,
+			sequence:   200,
+		}
+		makeLinearSpline := func(start, dest [3]float32, splineID, durMs uint32) []byte {
+			p := appendPackedGUID(nil, 9)
+			p = append(p, 0)
+			for _, v := range start {
+				p = binary.LittleEndian.AppendUint32(p, math.Float32bits(v))
+			}
+			p = binary.LittleEndian.AppendUint32(p, splineID)
+			p = append(p, 0) // MonsterMoveNormal
+			p = binary.LittleEndian.AppendUint32(p, 0) // linear
+			p = binary.LittleEndian.AppendUint32(p, durMs)
+			p = binary.LittleEndian.AppendUint32(p, 1) // 1 point = dest
+			for _, v := range dest {
+				p = binary.LittleEndian.AppendUint32(p, math.Float32bits(v))
+			}
+			return p
+		}
+
+		pDisable := append(appendPackedGUID(nil, 9), 0)
+		pEnable := append(appendPackedGUID(nil, 9), 1)
+		midDest := [3]float32{108.0, 204.0, 30.0}
+		finalDest := [3]float32{115.0, 212.0, 31.0}
+
+		// Enter Fear -> two sequential server splines -> speed change while disabled (suppressed).
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x159, pDisable, 9)
+		b.sequence++
+		b.handleForcedMovementPacket(0x0dd, makeLinearSpline([3]float32{100, 200, 30}, midDest, 1, 2000), 9)
+		b.sequence++
+		b.handleForcedMovementPacket(0x0dd, makeLinearSpline(midDest, finalDest, 2, 5000), 9)
+		b.sequence++
+		speedWhileFeared := appendPackedGUID(nil, 9)
+		speedWhileFeared = binary.LittleEndian.AppendUint32(speedWhileFeared, 1)
+		speedWhileFeared = append(speedWhileFeared, 0)
+		speedWhileFeared = binary.LittleEndian.AppendUint32(speedWhileFeared, math.Float32bits(7.0))
+		b.handleForcedMovementPacket(0x0e2, speedWhileFeared, 9)
+		b.mu.Unlock()
+
+		// Calling FollowPath while feared must send ZERO packets.
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true, Points: []*api.Waypoint{{X: 116.0, Y: 212.0, Z: 31.0}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(fs.snapshot()) != 0 {
+			t.Fatalf("expected 0 packets while clientControlDisabled=true, got %d", len(fs.snapshot()))
+		}
+
+		// Control restored via 0x159 allow=1 BEFORE 5000ms chargingUntil expires (no MonsterMoveStop).
+		b.mu.Lock()
+		b.handleForcedMovementPacket(0x159, pEnable, 9)
+		b.sequence++
+		b.mu.Unlock()
+
+		if b.isClientControlDisabled() || b.isCharging() || b.isMovementBlocked() {
+			t.Fatalf("expected control immediately restored after 0x159 allow=1 (charging=%v blocked=%v)",
+				b.isCharging(), b.isMovementBlocked())
+		}
+		if b.position[0] != finalDest[0] || b.position[1] != finalDest[1] || b.position[2] != finalDest[2] {
+			t.Fatalf("post-restore pos=%v want %v", b.position[:3], finalDest)
+		}
+
+		// FollowPath immediately resumes from finalDest (115, 212, 31), never prePos (100, 200, 30)!
+		if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+			Run: true, Points: []*api.Waypoint{{X: 115.5, Y: 212.0, Z: 31.0}},
+		}); err != nil {
+			t.Fatalf("post-restore FollowPath failed: %v", err)
+		}
+		sent := fs.snapshot()
+		if len(sent) < 2 || sent[0].Opcode != 0x0b5 {
+			t.Fatalf("expected 0x0B5 resume packet, got %d packets", len(sent))
+		}
+		for i := 0; i < 3; i++ {
+			if got := f32(sent[0].Payload, 12+i*4); got != finalDest[i] {
+				t.Fatalf("resumed 0x0B5 start axis %d=%v want %v (must not pull back to %v)",
+					i, got, finalDest[i], prePos[i])
+			}
+		}
+	})
+}
+

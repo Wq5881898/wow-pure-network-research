@@ -239,6 +239,7 @@ func (b *bridge) adoptKnockFall(ctx context.Context) error {
 	}
 	b.pathSwimming = false
 	b.pathFalling = true
+	b.fallEpoch = b.motionEpoch
 	b.pathKnock = true
 	b.knockFlags = (kb.flags &^ pendingRoot) | (b.moveFlags & pendingRoot)
 	b.fallStart = kb.started

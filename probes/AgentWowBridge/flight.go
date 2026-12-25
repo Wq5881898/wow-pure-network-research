@@ -191,6 +191,7 @@ func (b *bridge) adoptFlightRevokeFall(ctx context.Context) error {
 		return nil
 	}
 	b.pathFalling = true
+	b.fallEpoch = b.motionEpoch
 	b.fallStart = rev.started
 	b.fallLastStep = rev.started
 	b.fallDeadline = rev.started

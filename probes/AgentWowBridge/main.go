@@ -63,6 +63,7 @@ type bridge struct {
   currentMapID uint32
   chargingUntil time.Time // Server-driven SMSG_MONSTER_MOVE (0x0DD) Charge/spline lock.
   moveFlags uint32 // Live active movement flags so speed/root ACKs never drop MOVEMENTFLAG_FORWARD (no sliding feet).
+  movePitch float32 // Live pitch (radians) while swimming/flying for movement ACKs (mu-protected).
   ackFall fallSnapshot // Same mu-protected sample as position and moveFlags, never read action-owned integrator fields from OnPacket.
   ackFallStartClock uint32 // Client clock of airborne fall/knockback start for exact mid-air ACK fallTime (mu-protected).
   ackFallHasStartClock bool
@@ -85,19 +86,41 @@ type bridge struct {
   fallDeadline time.Time
   fallNextSend time.Time
   fallLastSeq uint64
+  fallEpoch uint64 // motionEpoch when pathFalling started; detects 0x159/relocation between chunks.
   fallStepCount int
   fallLastSend time.Time
   fallZSpeed0, fallZSpeed, fallSin, fallCos, fallXY float32
 }
 
-func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fallTimeMs uint32, zspeed, dirX, dirY, xyspeed float32) []byte {
+// UnitDefines.h:393-395 & VehicleDefines.h:45 (default pitch bounds [-pi/2, +pi/2]).
+const (
+ moveSwimming   = 0x00200000 // MOVEMENTFLAG_SWIMMING
+ moveAscending  = 0x00400000 // MOVEMENTFLAG_ASCENDING
+ moveDescending = 0x00800000 // MOVEMENTFLAG_DESCENDING
+ swimMaxPitch   = float32(math.Pi / 2)
+)
+
+func clampSwimPitch(pitch float32) float32 {
+ if math.IsNaN(float64(pitch)) || math.IsInf(float64(pitch), 0) || pitch == 0 {
+  return 0
+ }
+ if pitch > swimMaxPitch {
+  return swimMaxPitch
+ }
+ if pitch < -swimMaxPitch {
+  return -swimMaxPitch
+ }
+ return pitch
+}
+
+func movementPayloadWithPitch(guid uint64, flags, clock uint32, p [4]float32, pitch float32, fallTimeMs uint32, zspeed, dirX, dirY, xyspeed float32) []byte {
  mask:=byte(0);raw:=[]byte{}
  for i:=0;i<8;i++{v:=byte(guid>>(8*i));if v!=0{mask|=1<<i;raw=append(raw,v)}}
  out:=append([]byte{mask},raw...)
  out=binary.LittleEndian.AppendUint32(out,flags);out=binary.LittleEndian.AppendUint16(out,0)
  out=binary.LittleEndian.AppendUint32(out,clock)
  for _,v:=range p{out=binary.LittleEndian.AppendUint32(out,math.Float32bits(v))}
- if flags&(0x00200000|0x02000000)!=0{out=binary.LittleEndian.AppendUint32(out,0)} // pitch required while swimming/flying
+ if flags&(moveSwimming|moveFlying)!=0{out=binary.LittleEndian.AppendUint32(out,math.Float32bits(clampSwimPitch(pitch)))} // pitch required while swimming/flying (WorldSession.cpp:1025-1028)
  out=binary.LittleEndian.AppendUint32(out,fallTimeMs)
  if flags&0x00001000!=0{ // MOVEMENTFLAG_FALLING (WorldSession.cpp:1030-1036, Unit.cpp:15406-15407)
   out=binary.LittleEndian.AppendUint32(out,math.Float32bits(zspeed))
@@ -106,6 +129,10 @@ func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fal
   out=binary.LittleEndian.AppendUint32(out,math.Float32bits(xyspeed))
  }
  return out
+}
+
+func movementPayloadWithFall(guid uint64, flags, clock uint32, p [4]float32, fallTimeMs uint32, zspeed, dirX, dirY, xyspeed float32) []byte {
+ return movementPayloadWithPitch(guid,flags,clock,p,0,fallTimeMs,zspeed,dirX,dirY,xyspeed)
 }
 
 func movementPayload(guid uint64, flags, clock uint32,p [4]float32)[]byte{

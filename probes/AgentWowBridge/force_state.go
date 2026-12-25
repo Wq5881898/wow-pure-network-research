@@ -213,7 +213,7 @@ func (b *bridge) enqueueMovementAck(op uint32, guid uint64, counter uint32, spee
 		clock, err := b.session.GetClock(ctx, &emptypb.Empty{})
 		if err != nil { return }
 		b.mu.Lock()
-		p, flags, fall := b.position, b.moveFlags, b.ackFall
+		p, flags, pitch, fall := b.position, b.moveFlags, b.movePitch, b.ackFall
 		fallStartClk, fallHasStart := b.ackFallStartClock, b.ackFallHasStartClock
 		stale := epoch != b.motionEpoch || b.transferPending || b.clientControlDisabled || time.Now().Before(b.chargingUntil)
 		grounded := b.validContact(contact) && !b.rooted && flags == transition
@@ -242,7 +242,10 @@ func (b *bridge) enqueueMovementAck(op uint32, guid uint64, counter uint32, spee
 			flags |= moveFalling
 			fall = fallSnapshot{x:float32(math.Cos(float64(p[3]))), y:float32(math.Sin(float64(p[3]))), valid:true}
 		}
-		move := movementPayloadWithFall(guid, flags, clock.ClientTimeMs, p, fall.ms, fall.z, fall.x, fall.y, fall.xy)
+		if flags&(moveSwimming|moveFlying) == 0 || flags&moveRoot != 0 {
+			pitch = 0
+		}
+		move := movementPayloadWithPitch(guid, flags, clock.ClientTimeMs, p, pitch, fall.ms, fall.z, fall.x, fall.y, fall.xy)
 		payload := insertMovementCounter(guid, counter, move)
 		if speed != nil { payload = binary.LittleEndian.AppendUint32(payload, math.Float32bits(*speed)) }
 		if _, err = b.session.SendPacket(ctx, &mod.SendPacketRequest{Opcode: op, Payload: payload}); err != nil || !grounded { return }
@@ -413,6 +416,11 @@ func parseSelfMonsterMove(payload []byte) (uint64, [3]float32, float32, bool, ui
 	moveType := payload[off]
 	off++
 	if moveType == 1 { // MonsterMoveStop: start itself is the stop position
+		for _, v := range start {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return 0, dest, 0, false, 0, false
+			}
+		}
 		return guid, start, 0, false, 0, true
 	}
 	var faceAngle float32
@@ -458,6 +466,7 @@ func parseSelfMonsterMove(payload []byte) (uint64, [3]float32, float32, bool, ui
 		splineFlagParabolic  = 0x00000800
 		splineFlagFlying     = 0x00002000
 		splineFlagCatmullrom = 0x00040000
+		splineFlagCyclic     = 0x00080000
 		splineFlagAnimation  = 0x00200000
 	)
 	if splineFlags&splineFlagAnimation != 0 {
@@ -487,11 +496,16 @@ func parseSelfMonsterMove(payload []byte) (uint64, [3]float32, float32, bool, ui
 	}
 	if splineFlags&(splineFlagFlying|splineFlagCatmullrom) != 0 {
 		// WriteCatmullRomPath: count full Vector3s, LAST point is destination.
+		// MovementPacketBuilder.cpp:118-131: non-flying cyclic appends a trailing Vector3::zero().
 		need := int(count) * 12
 		if off+need > len(payload) {
 			return 0, dest, 0, false, 0, false
 		}
-		lastOff := off + (int(count)-1)*12
+		lastIdx := int(count) - 1
+		if splineFlags&splineFlagCyclic != 0 && splineFlags&splineFlagFlying == 0 && count >= 2 {
+			lastIdx = int(count) - 2
+		}
+		lastOff := off + lastIdx*12
 		for i := 0; i < 3; i++ {
 			dest[i] = math.Float32frombits(binary.LittleEndian.Uint32(payload[lastOff+i*4 : lastOff+i*4+4]))
 		}
@@ -612,6 +626,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.flightRevoke = nil
 			b.knockBack = nil
 			b.moveFlags = flags
+			b.movePitch = 0
 			if b.rooted { b.moveFlags = (flags &^ (maskMoving | movePendingStop | pendingRoot)) | moveRoot }
 			b.position = pos
 			b.positioned = true
@@ -636,8 +651,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		return
 	}
 
-	// 5. SMSG_MONSTER_MOVE (0x0DD) targeting self: Warrior Charge / Intercept / server-driven spline.
-	// Sync b.position & b.serverPosition to spline destination and lock FollowPath for durationMs.
+	// 5. SMSG_MONSTER_MOVE (0x0DD) targeting self: Warrior Charge / Intercept / Fear / Confuse / Blind server-driven spline.
+	// Sync b.position & b.serverPosition to spline destination (or MonsterMoveStop exact pos) and lock FollowPath for durationMs.
 	if opcode == 0x0dd {
 		if guid, dest, faceAngle, hasFace, durationMs, ok := parseSelfMonsterMove(payload); ok && guid == self {
 			b.motionEpoch++
@@ -645,6 +660,9 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.ackFallHasStartClock = false
 			b.flightRevoke = nil
 			b.knockBack = nil
+			b.rootSupport = nil
+			b.moveFlags &^= maskMoving | movePendingStop | pendingRoot
+			b.movePitch = 0
 			pos := b.position
 			pos[0], pos[1], pos[2] = dest[0], dest[1], dest[2]
 			if hasFace {
@@ -667,12 +685,27 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		return
 	}
 
-	// 6. SMSG_CLIENT_CONTROL_UPDATE (0x159): Player.cpp:12943-12946, Unit.cpp:14577,14609
-	// Server disables/restores client movement authority during Fear/Confuse/Charm/BG lock.
+	// 6. SMSG_CLIENT_CONTROL_UPDATE (0x159): Player.cpp:12943-12946, Unit.cpp:14551-14612, MoveSplineInit.cpp:133-165
+	// Server disables/restores client movement authority during Fear/Confuse/Blind/Charm/BG lock.
 	if opcode == 0x159 {
 		if guid, allowMove, ok := parseClientControlUpdate(payload); ok && guid == self {
 			b.motionEpoch++
+			wasDisabled := b.clientControlDisabled
 			b.clientControlDisabled = !allowMove
+			// Server stops active spline/movement on control transitions (Unit::StopMoving ->
+			// MoveSplineInit::Stop clears FORWARD|BACKWARD|SPLINE_ENABLED). Never retain stale
+			// moving/falling/knock/flight flags or a pre-restore Fear/Confuse spline timer,
+			// and never overwrite b.position/b.serverPosition synced from 0x0DD.
+			b.moveFlags &^= maskMoving | movePendingStop | pendingRoot
+			b.movePitch = 0
+			b.ackFall = fallSnapshot{}
+			b.ackFallHasStartClock = false
+			b.flightRevoke = nil
+			b.knockBack = nil
+			b.rootSupport = nil
+			if allowMove && wasDisabled {
+				b.chargingUntil = time.Time{}
+			}
 		}
 		return
 	}
@@ -717,6 +750,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.rooted = false
 			b.chargingUntil = time.Time{}
 			b.moveFlags = 0
+			b.movePitch = 0
 			b.flightRevoke = nil
 			b.knockBack = nil
 			b.pathSwimming = false
@@ -768,6 +802,7 @@ func (b *bridge) applyRootOrder(guid uint64, order rootOrder) {
 		} else {
 			b.rooted = true
 			b.moveFlags = (b.moveFlags &^ (maskMoving | movePendingStop | pendingRoot)) | moveRoot
+			b.movePitch = 0
 			b.ackFall = fallSnapshot{}
 			b.ackFallHasStartClock = false
 			b.flightRevoke = nil

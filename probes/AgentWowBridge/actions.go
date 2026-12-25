@@ -37,6 +37,7 @@ func (b *bridge) resetFallState() {
 	b.fallNextSend = time.Time{}
 	b.fallLastSend = time.Time{}
 	b.fallLastSeq = 0
+	b.fallEpoch = 0
 	b.fallStepCount = 0
 	b.fallZSpeed0 = 0
 	b.fallZSpeed = 0
@@ -138,7 +139,31 @@ func (m *motionCapture) record(op, flags uint32, p [4]float32, zspeed, xySpeed f
  m.samples=append(m.samples,sample)
 }
 
-func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]float32,fallTimeMs uint32,zspeed,dirX,dirY,xySpeed float32)error{
+const swimVerticalEpsilon = 0.001
+
+// swimSegmentMotion computes WoW 3.3.5a MovementFlags and pitch (radians) for a
+// swimming segment. Surface horizontal swimming (|dz| <= 0.001) returns exact
+// flags=0x00200001 and pitch=+0.0 (byte-exact with water_ref01 / Asq P2).
+// Vertical underwater motion sets pitch=clamp(atan2(dz, dxy), [-pi/2, +pi/2])
+// and mutually exclusive ASCENDING (0x00400000) or DESCENDING (0x00800000)
+// per UnitDefines.h:393-395 and WorldSession.cpp:1072-1073.
+func swimSegmentMotion(dxy, dz float64) (uint32, float32) {
+ flags := uint32(moveSwimming)
+ if math.Abs(dz) <= swimVerticalEpsilon {
+  return flags | moveForward, 0
+ }
+ if dxy >= swimVerticalEpsilon {
+  flags |= moveForward
+ }
+ if dz > 0 {
+  flags |= moveAscending
+ } else {
+  flags |= moveDescending
+ }
+ return flags, clampSwimPitch(float32(math.Atan2(dz, dxy)))
+}
+
+func(b *bridge) movePacketWithFallPitch(ctx context.Context,op,flags uint32,p [4]float32,pitch float32,fallTimeMs uint32,zspeed,dirX,dirY,xySpeed float32)error{
  guid,err:=strconv.ParseUint(b.guid,10,64);if err!=nil{return err}
  clock,err:=b.session.GetClock(ctx,&emptypb.Empty{});if err!=nil{return err}
  // Asq P2 #4102-4139 and #4468-4496: the fall clock freezes at water
@@ -155,26 +180,28 @@ func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]floa
    fallTimeMs=elapsed
   }
  }
- if flags&0x00200000!=0 {
+ if flags&moveSwimming!=0 {
   b.mu.Lock()
   if op==0xca && b.pathFalling {
    fallTimeMs=b.fallClientElapsed
-  }else if b.moveFlags&0x00200000!=0 {fallTimeMs=b.ackFall.ms}
+  }else if b.moveFlags&moveSwimming!=0 {fallTimeMs=b.ackFall.ms}
   b.mu.Unlock()
  }
+ pitch=clampSwimPitch(pitch)
  var payload []byte
- if op==0xca && flags==0x00200000 {
+ if op==0xca && flags==moveSwimming && pitch==0 {
   payload=swimStartPayload(guid,clock.ClientTimeMs,fallTimeMs,p)
  }else{
-  payload=movementPayloadWithFall(guid,flags,clock.ClientTimeMs,p,fallTimeMs,zspeed,dirX,dirY,xySpeed)
+  payload=movementPayloadWithPitch(guid,flags,clock.ClientTimeMs,p,pitch,fallTimeMs,zspeed,dirX,dirY,xySpeed)
  }
  _,err=b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:op,Payload:payload})
  if err==nil && op==0xca {
   b.mu.Lock()
   if !b.transferPending && (!b.serverPositionValid || b.serverPositionSeq<=b.startSeq) && !b.rooted && !b.clientControlDisabled {
-   b.position=p;b.moveFlags=flags;b.ackFall=fallSnapshot{ms:fallTimeMs}
+   b.position=p;b.moveFlags=flags;b.movePitch=pitch;b.ackFall=fallSnapshot{ms:fallTimeMs}
    if flags&moveRoot!=0 {
     b.rooted=true
+    b.movePitch=0
     if b.rootSeq==0 {b.rootSeq=b.sequence}
     b.rootSupport=nil
    }
@@ -183,6 +210,14 @@ func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]floa
  }
  if err==nil && b.motion!=nil {b.motion.record(op,flags,p,zspeed,xySpeed)}
  return err
+}
+
+func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]float32,fallTimeMs uint32,zspeed,dirX,dirY,xySpeed float32)error{
+ return b.movePacketWithFallPitch(ctx,op,flags,p,0,fallTimeMs,zspeed,dirX,dirY,xySpeed)
+}
+
+func(b *bridge) movePacketWithPitch(ctx context.Context,op,flags uint32,p [4]float32,pitch float32)error{
+ return b.movePacketWithFallPitch(ctx,op,flags,p,pitch,0,0,0,0,0)
 }
 
 // swimStartPayload builds the canonical MSG_MOVE_START_SWIM (0x0CA) payload
@@ -233,7 +268,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  }
  if err=b.adoptFlightRevokeFall(ctx);err!=nil{return nil,err}
  if err=b.adoptKnockFall(ctx);err!=nil{return nil,err}
- b.mu.Lock();p:=b.position;ready:=b.positioned;startSeq:=b.sequence;b.mu.Unlock()
+ b.mu.Lock();p:=b.position;ready:=b.positioned;startSeq:=b.sequence;startEpoch:=b.motionEpoch;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
  landFlags:=uint32(0x101);landStop:=uint32(0x100)
  if r.Run{landFlags=1;landStop=0}
@@ -241,8 +276,9 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  // control handoff or server relocation supplies no evidence of contact.
  if b.pathFalling{
   _,tpBetween:=b.teleportedSince(b.fallLastSeq)
+  epochBetween:=b.fallEpoch!=0 && startEpoch!=b.fallEpoch
   timedOut:=!b.fallLastStep.IsZero() && time.Since(b.fallLastStep)>fallContinueTimeout
-  if b.isMovementBlocked() || tpBetween{
+  if b.isMovementBlocked() || tpBetween || epochBetween{
    b.resetFallState()
    return nil,status.Error(codes.Aborted,"airborne path superseded; recheck live position")
   }
@@ -258,7 +294,13 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  if b.isMovementBlocked(){
   return &api.StepResponse{SubmittedPosition:p[:],ElapsedMs:0},nil
  }
- allowVertical:=r.JumpStart || len(r.FallSegments)!=0 || b.pathFalling
+ hasSwim:=r.Swim
+ if !hasSwim{
+  for _,sw:=range r.SwimSegments{
+   if sw{hasSwim=true;break}
+  }
+ }
+ allowVertical:=r.JumpStart || len(r.FallSegments)!=0 || b.pathFalling || hasSwim
  if _,e:=validatePathWithVertical(p,r.Points,allowVertical);e!=nil{return nil,status.Error(codes.InvalidArgument,e.Error())}
  b.mu.Lock()
  if b.serverPositionValid && b.serverPositionSeq>startSeq{
@@ -282,10 +324,15 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  }
  interrupted:=false
  moving:=b.pathFalling
+ lastMoveFlags:=uint32(0)
+ lastVertFlags:=uint32(0)
  // Persist airborne state across bounded RPC chunks on clean mid-air completion.
  // Never synthesize a ground stop over a forced position or failed send.
  defer func(){
-  if _,moved:=b.teleportedSince(startSeq); moved || b.isTransferPending() || b.isClientControlDisabled() || b.isCharging() || b.hasPendingKnock(){
+  b.mu.Lock()
+  epochChanged:=b.motionEpoch!=startEpoch
+  b.mu.Unlock()
+  if _,moved:=b.teleportedSince(startSeq); moved || epochChanged || b.isTransferPending() || b.isClientControlDisabled() || b.isCharging() || b.hasPendingKnock(){
    b.resetFallState()
    return
   }
@@ -302,12 +349,16 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   if !moving{return}
   stop,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
   rootedNow:=b.isRooted()
-  f:=landStop;if b.pathSwimming{f=0x00200000}
-  if rootedNow{f|=0x00000800}
-  b.mu.Lock();b.moveFlags=f;b.mu.Unlock()
-  e:=b.movePacket(stop,0xb7,f,p);if err==nil&&e!=nil{err=e}
+  f:=landStop;if b.pathSwimming{f=moveSwimming}
+  if rootedNow{f|=moveRoot}
+  b.mu.Lock();b.moveFlags=f;b.movePitch=0;b.mu.Unlock()
+  stopOp:=uint32(0xb7)
+  if b.pathSwimming && lastVertFlags!=0 && lastMoveFlags&moveForward==0{stopOp=0x35a}
+  e:=b.movePacket(stop,stopOp,f,p);if err==nil&&e!=nil{err=e}
  }()
  prevYaw:=p[3]
+ prevPitch:=float32(0)
+ prevVertFlags:=uint32(0)
  lastMoveSend:=time.Time{}
  const groundHeartbeatInterval=250*time.Millisecond
  for i,target:=range r.Points{
@@ -330,7 +381,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   yawDelta:=math.Abs(float64(p[3]-prevYaw))
   if yawDelta>math.Pi{yawDelta=2*math.Pi-yawDelta}
   flags:=landFlags
-  if swim{flags=0x00200001}
+  pitch:=float32(0)
+  if swim{flags,pitch=swimSegmentMotion(distance,dz)}
   segSpeed:=b.currentMoveSpeed(r.Run,swim)
    stepMs:=uint32(50)
    if len(r.FallStepMs)!=0 && r.FallStepMs[i]>0{stepMs=r.FallStepMs[i]}
@@ -352,17 +404,21 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     }
     p[0],p[1],p[2]=target.X,target.Y,target.Z
     // Airborne/falling/knockback -> deep water entry (Asq P2 #4104/#4477, Crystal Lake #834):
-    // clear FORWARD | FALLING | PENDING_STOP | PENDING_ROOT so 0x0CA emits canonical 36B
-    // flags=0x00200000 via swimStartPayload with preserved fallTime (or 0x00200800 if
+    // clear FORWARD | FALLING | PENDING_STOP | PENDING_ROOT | ASCENDING | DESCENDING so 0x0CA emits
+    // canonical 36B flags=0x00200000 via swimStartPayload with preserved fallTime (or 0x00200800 if
     // PENDING_ROOT was active), and never emits 0x0C9.
     b.mu.Lock();pendingSwimRoot:=b.moveFlags&pendingRoot!=0;b.mu.Unlock()
-    flags &^= 1 | moveFalling | movePendingStop | pendingRoot
+    flags &^= moveForward | moveFalling | movePendingStop | pendingRoot | moveAscending | moveDescending
     if pendingSwimRoot {flags |= moveRoot}
     moving=false
     if err=b.movePacket(ctx,0xca,flags,p);err!=nil{return nil,err}
     b.resetFallState()
     b.pathSwimming=true
     prevYaw=p[3]
+    prevPitch=0
+    prevVertFlags=0
+    lastMoveFlags=flags
+    lastVertFlags=0
     lastMoveSend=time.Now()
     continue
    }
@@ -374,13 +430,13 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     if err=b.leaveWaterOnFoot(ctx,p,flags,startSeq);err!=nil{return nil,err}
    }else{
     op:=uint32(0xcb);if swim{op=0xca}
-    if err=b.movePacket(ctx,op,flags,p);err!=nil{return nil,err}
+    if err=b.movePacketWithPitch(ctx,op,flags,p,pitch);err!=nil{return nil,err}
    }
-   if !swim {b.mu.Lock();if !b.serverPositionValid || b.serverPositionSeq<=startSeq{b.ackFall=fallSnapshot{}};b.mu.Unlock()}
+   if !swim {b.mu.Lock();if !b.serverPositionValid || b.serverPositionSeq<=startSeq{b.ackFall=fallSnapshot{};b.movePitch=0};b.mu.Unlock()}
    b.pathSwimming=swim
   }
   if fall && !b.pathFalling && !swim{
-   b.pathFalling=true;b.fallStart=time.Now();b.fallLastStep=b.fallStart;b.fallDeadline=b.fallStart;b.fallStepCount=0
+   b.pathFalling=true;b.fallEpoch=startEpoch;b.fallStart=time.Now();b.fallLastStep=b.fallStart;b.fallDeadline=b.fallStart;b.fallStepCount=0
    b.fallNextSend=b.fallStart.Add(fallHeartbeatCadence)
    b.fallZSpeed0=0;b.fallZSpeed=0
    b.fallSin=float32(math.Sin(float64(p[3])));b.fallCos=float32(math.Cos(float64(p[3])));b.fallXY=float32(segSpeed)
@@ -549,26 +605,45 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    interrupted=true
    break
   }
+  vertFlags:=flags&(moveAscending|moveDescending)
+  b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.movePitch=pitch;b.mu.Unlock()
   if !moving{
-   b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.mu.Unlock()
-   if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
+   startOp:=uint32(0xb5)
+   if flags&moveForward==0{
+    if vertFlags==moveAscending{startOp=0x359}else if vertFlags==moveDescending{startOp=0x3a7}
+   }
+   if err=b.movePacketWithFallPitch(ctx,startOp,flags,p,pitch,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
    moving=true
+   lastMoveSend=time.Now()
+  }else if vertFlags!=prevVertFlags{
+   // AzerothCore Opcodes.h:887-888,965: MSG_MOVE_START_ASCEND (0x359),
+   // MSG_MOVE_START_DESCEND (0x3A7), MSG_MOVE_STOP_ASCEND (0x35A).
+   vOp:=uint32(0x35a)
+   if vertFlags==moveAscending{vOp=0x359}else if vertFlags==moveDescending{vOp=0x3a7}
+   if err=b.movePacketWithPitch(ctx,vOp,flags,p,pitch);err!=nil{return nil,err}
+   lastMoveSend=time.Now()
+  }else if swim && math.Abs(float64(pitch-prevPitch))>0.05{
+   // Notify server & observers of underwater pitch change (MSG_MOVE_SET_PITCH 0x0DB).
+   if err=b.movePacketWithPitch(ctx,0x0db,flags,p,pitch);err!=nil{return nil,err}
    lastMoveSend=time.Now()
   }else if yawDelta>0.05{
    // Notify server & observer clients of heading change immediately (MSG_MOVE_SET_FACING)
    // before advancing along the new segment, preventing dead-reckoning overshoot on turns.
-   b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.mu.Unlock()
-   if err=b.movePacket(ctx,0xda,flags,p);err!=nil{return nil,err}
+   if err=b.movePacketWithPitch(ctx,0xda,flags,p,pitch);err!=nil{return nil,err}
    lastMoveSend=time.Now()
-  }else{
-   b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.mu.Unlock()
   }
   prevYaw=p[3]
+  prevPitch=pitch
+  prevVertFlags=vertFlags
+  lastMoveFlags=flags
+  lastVertFlags=vertFlags
   isLastPoint:=i==len(r.Points)-1
+  segDist:=distance
+  if swim && math.Abs(dz)>swimVerticalEpsilon{segDist=math.Sqrt(dx*dx+dy*dy+dz*dz)}
   traveled:=0.0
   lastStep:=time.Now()
   aborted:=false
-  for traveled<distance{
+  for traveled<segDist{
    if b.isMovementBlocked() || b.hasPendingKnock(){aborted=true;interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
@@ -578,7 +653,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    }
    liveSpeed:=b.currentMoveSpeed(r.Run,swim)
    if liveSpeed<0.1{liveSpeed=0.1}
-   remDist:=distance-traveled
+   remDist:=segDist-traveled
    remTime:=time.Duration(remDist/liveSpeed*float64(time.Second))
    delay:=25*time.Millisecond
    if remTime<delay{delay=remTime}
@@ -600,20 +675,20 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    liveSpeed=b.currentMoveSpeed(r.Run,swim)
    if liveSpeed<0.1{liveSpeed=0.1}
    traveled+=liveSpeed*dt
-   if traveled>=distance{
+   if traveled>=segDist{
     p[0],p[1],p[2]=target.X,target.Y,target.Z
     b.mu.Lock();b.position=p;b.mu.Unlock()
     if isLastPoint || time.Since(lastMoveSend)>=groundHeartbeatInterval{
-     if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
+     if err=b.movePacketWithPitch(ctx,0xee,flags,p,pitch);err!=nil{return nil,err}
      lastMoveSend=now
     }
     break
    }
-   fraction:=traveled/distance
+   fraction:=traveled/segDist
    p[0]=start[0]+float32(fraction)*float32(dx);p[1]=start[1]+float32(fraction)*float32(dy);p[2]=start[2]+float32(fraction)*(target.Z-start[2])
    b.mu.Lock();b.position=p;b.mu.Unlock()
    if time.Since(lastMoveSend)>=groundHeartbeatInterval{
-    if err=b.movePacket(ctx,0xee,flags,p);err!=nil{return nil,err}
+    if err=b.movePacketWithPitch(ctx,0xee,flags,p,pitch);err!=nil{return nil,err}
     lastMoveSend=now
    }
   }

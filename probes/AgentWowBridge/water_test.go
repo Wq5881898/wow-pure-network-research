@@ -216,3 +216,246 @@ func TestFollowPathAirborneKnockbackToDeepWaterEntry(t *testing.T) {
         }
     })
 }
+
+func TestUnderwater3DSwimPitchAndFlags(t *testing.T) {
+    u32 := binary.LittleEndian.Uint32
+    f32 := func(b []byte, off int) float32 { return math.Float32frombits(u32(b[off : off+4])) }
+
+    t.Run("surface_horizontal_swim_stays_pitch_zero", func(t *testing.T) {
+        fs := &recordingSessionClient{clockMs: 10000}
+        b := &bridge{
+            guid:         "10",
+            session:      fs,
+            position:     [4]float32{0, 0, 56.0, 0},
+            positioned:   true,
+            swimSpeed:    4.722222,
+            pathSwimming: true,
+            moveFlags:    moveSwimming,
+        }
+        // Horizontal surface swim (including tiny sub-epsilon dz=0.0005).
+        _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run:  true,
+            Swim: true,
+            Points: []*api.Waypoint{
+                {X: 0.4, Y: 0, Z: 56.0},
+                {X: 0.8, Y: 0, Z: 56.0005},
+            },
+        })
+        if err != nil {
+            t.Fatalf("FollowPath horizontal swim failed: %v", err)
+        }
+        sent := fs.snapshot()
+        if len(sent) < 3 {
+            t.Fatalf("expected >=3 swim packets (0x0B5, 0x0EE, 0x0B7), got %d", len(sent))
+        }
+        for i, pkt := range sent {
+            if len(pkt.Payload) != 36 {
+                t.Fatalf("pkt[%d] op=%#x len=%d want 36 (no jump tail)", i, pkt.Opcode, len(pkt.Payload))
+            }
+            flags := u32(pkt.Payload[2:6])
+            if flags&moveSwimming == 0 || flags&(moveAscending|moveDescending|moveFalling) != 0 {
+                t.Fatalf("pkt[%d] op=%#x unexpected flags=%#08x", i, pkt.Opcode, flags)
+            }
+            if pitchBits := u32(pkt.Payload[28:32]); pitchBits != 0 {
+                t.Fatalf("pkt[%d] op=%#x horizontal swim pitch bits=%#08x want 0", i, pkt.Opcode, pitchBits)
+            }
+        }
+        if sent[0].Opcode != 0x0b5 || u32(sent[0].Payload[2:6]) != 0x00200001 {
+            t.Fatalf("start pkt op=%#x flags=%#08x want 0x0b5 / 0x00200001", sent[0].Opcode, u32(sent[0].Payload[2:6]))
+        }
+        last := sent[len(sent)-1]
+        if last.Opcode != 0x0b7 || u32(last.Payload[2:6]) != moveSwimming {
+            t.Fatalf("stop pkt op=%#x flags=%#08x want 0x0b7 / 0x00200000", last.Opcode, u32(last.Payload[2:6]))
+        }
+    })
+
+    t.Run("diving_down_sets_negative_pitch_and_descending", func(t *testing.T) {
+        fs := &recordingSessionClient{clockMs: 20000}
+        b := &bridge{
+            guid:         "10",
+            session:      fs,
+            position:     [4]float32{0, 0, 56.0, 0},
+            positioned:   true,
+            swimSpeed:    4.722222,
+            pathSwimming: true,
+            moveFlags:    moveSwimming,
+        }
+        // Diagonal 45-degree underwater dive: dxy=0.4, dz=-0.4 -> pitch = -pi/4.
+        _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run:    true,
+            Swim:   true,
+            Points: []*api.Waypoint{{X: 0.4, Y: 0, Z: 55.6}},
+        })
+        if err != nil {
+            t.Fatalf("FollowPath dive failed: %v", err)
+        }
+        sent := fs.snapshot()
+        if len(sent) < 3 {
+            t.Fatalf("expected >=3 dive packets, got %d", len(sent))
+        }
+        wantPitch := float32(-math.Pi / 4)
+        wantFlags := uint32(moveSwimming | moveForward | moveDescending)
+        for i, pkt := range sent[:len(sent)-1] {
+            if len(pkt.Payload) != 36 {
+                t.Fatalf("dive pkt[%d] len=%d want 36", i, len(pkt.Payload))
+            }
+            flags := u32(pkt.Payload[2:6])
+            if flags != wantFlags {
+                t.Fatalf("dive pkt[%d] flags=%#08x want %#08x", i, flags, wantFlags)
+            }
+            if flags&moveAscending != 0 || flags&moveFalling != 0 {
+                t.Fatalf("dive pkt[%d] illegal flags=%#08x", i, flags)
+            }
+            pitch := f32(pkt.Payload, 28)
+            if pitch >= 0 || math.Abs(float64(pitch-wantPitch)) > 1e-4 {
+                t.Fatalf("dive pkt[%d] pitch=%v want %v", i, pitch, wantPitch)
+            }
+        }
+        last := sent[len(sent)-1]
+        if last.Opcode != 0x0b7 || len(last.Payload) != 36 || u32(last.Payload[2:6]) != moveSwimming || u32(last.Payload[28:32]) != 0 {
+            t.Fatalf("dive stop mismatch: op=%#x len=%d flags=%#08x pitch=%#08x",
+                last.Opcode, len(last.Payload), u32(last.Payload[2:6]), u32(last.Payload[28:32]))
+        }
+    })
+
+    t.Run("ascending_sets_positive_pitch_and_ascending_with_transitions", func(t *testing.T) {
+        fs := &recordingSessionClient{clockMs: 30000}
+        b := &bridge{
+            guid:         "10",
+            session:      fs,
+            position:     [4]float32{0, 0, 50.0, 0},
+            positioned:   true,
+            swimSpeed:    4.722222,
+            pathSwimming: true,
+            moveFlags:    moveSwimming,
+        }
+        // Multi-segment 3D underwater path: ascend (+45 deg) -> level horizontal -> descend (-45 deg).
+        _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run:  true,
+            Swim: true,
+            Points: []*api.Waypoint{
+                {X: 0.3, Y: 0, Z: 50.3},
+                {X: 0.6, Y: 0, Z: 50.3},
+                {X: 0.9, Y: 0, Z: 50.0},
+            },
+        })
+        if err != nil {
+            t.Fatalf("FollowPath 3D swim transitions failed: %v", err)
+        }
+        sent := fs.snapshot()
+        sawAscend, sawStopAscend, sawDescend := false, false, false
+        for i, pkt := range sent {
+            if len(pkt.Payload) != 36 {
+                t.Fatalf("pkt[%d] op=%#x len=%d want 36", i, pkt.Opcode, len(pkt.Payload))
+            }
+            flags := u32(pkt.Payload[2:6])
+            if flags&moveAscending != 0 && flags&moveDescending != 0 {
+                t.Fatalf("pkt[%d] violated WorldSession.cpp:1072 ASCENDING|DESCENDING mutual exclusion: %#08x", i, flags)
+            }
+            if flags&moveFalling != 0 {
+                t.Fatalf("pkt[%d] unexpected FALLING flag on swim packet: %#08x", i, flags)
+            }
+            pitch := f32(pkt.Payload, 28)
+            if flags == moveSwimming|moveForward|moveAscending && pitch > 0.7 {
+                sawAscend = true
+            }
+            if pkt.Opcode == 0x35a && flags == moveSwimming|moveForward && u32(pkt.Payload[28:32]) == 0 {
+                sawStopAscend = true
+            }
+            if pkt.Opcode == 0x3a7 && flags == moveSwimming|moveForward|moveDescending && pitch < -0.7 {
+                sawDescend = true
+            }
+        }
+        if !sawAscend || !sawStopAscend || !sawDescend {
+            t.Fatalf("missing expected 3D swim transitions: ascend=%v stopAscend=%v descend=%v",
+                sawAscend, sawStopAscend, sawDescend)
+        }
+    })
+
+    t.Run("clamping_limits_pure_vertical_and_exact_wire_length", func(t *testing.T) {
+        // 1. Pitch clamping & sign normalization.
+        if got := clampSwimPitch(2.5); got != swimMaxPitch {
+            t.Fatalf("clamp(+2.5)=%v want %v", got, swimMaxPitch)
+        }
+        if got := clampSwimPitch(-2.5); got != -swimMaxPitch {
+            t.Fatalf("clamp(-2.5)=%v want %v", got, -swimMaxPitch)
+        }
+        negZero := float32(math.Copysign(0, -1))
+        for _, bad := range []float32{negZero, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+            if bits := math.Float32bits(clampSwimPitch(bad)); bits != 0 {
+                t.Fatalf("clamp(%v) bits=%#08x want 0", bad, bits)
+            }
+        }
+
+        // 2. Exact wire length (no 16-byte jump tail on swim) for 1-byte and 4-byte packed GUIDs.
+        p := [4]float32{1, 2, 3, 0.5}
+        w1 := movementPayloadWithPitch(10, moveSwimming|moveDescending, 1234, p, -3.0, 500, 9, 9, 9, 9)
+        if len(w1) != 36 {
+            t.Fatalf("1-byte GUID swim payload len=%d want 36", len(w1))
+        }
+        if got := f32(w1, 28); got != -swimMaxPitch {
+            t.Fatalf("clamped wire pitch=%v want %v", got, -swimMaxPitch)
+        }
+        if gotFall := u32(w1[32:36]); gotFall != 500 {
+            t.Fatalf("fallTime=%d want 500", gotFall)
+        }
+        w4 := movementPayloadWithPitch(0x01020304, moveSwimming|moveAscending, 1234, p, 3.0, 750, 9, 9, 9, 9)
+        if len(w4) != 39 {
+            t.Fatalf("4-byte GUID swim payload len=%d want 39", len(w4))
+        }
+        if got := f32(w4, 31); got != swimMaxPitch {
+            t.Fatalf("clamped 4-byte GUID wire pitch=%v want %v", got, swimMaxPitch)
+        }
+
+        // 3. Pure vertical dive (0x3A7 -> 0x0EE -> 0x35A) and pure vertical ascent (0x359 -> 0x0EE -> 0x35A).
+        fs := &recordingSessionClient{clockMs: 40000}
+        b := &bridge{
+            guid:         "10",
+            session:      fs,
+            position:     [4]float32{10, 20, 50.0, 0},
+            positioned:   true,
+            swimSpeed:    4.722222,
+            pathSwimming: true,
+            moveFlags:    moveSwimming,
+        }
+        if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run: true, Swim: true, Points: []*api.Waypoint{{X: 10, Y: 20, Z: 49.5}},
+        }); err != nil {
+            t.Fatalf("pure vertical dive failed: %v", err)
+        }
+        diveSent := fs.snapshot()
+        if len(diveSent) < 3 || diveSent[0].Opcode != 0x3a7 || diveSent[len(diveSent)-1].Opcode != 0x35a {
+            t.Fatalf("unexpected pure vertical dive opcodes: count=%d first=%#x last=%#x",
+                len(diveSent), diveSent[0].Opcode, diveSent[len(diveSent)-1].Opcode)
+        }
+        if len(diveSent[0].Payload) != 36 || u32(diveSent[0].Payload[2:6]) != moveSwimming|moveDescending ||
+            f32(diveSent[0].Payload, 28) != -swimMaxPitch {
+            t.Fatalf("pure vertical dive start mismatch: len=%d flags=%#08x pitch=%v",
+                len(diveSent[0].Payload), u32(diveSent[0].Payload[2:6]), f32(diveSent[0].Payload, 28))
+        }
+        if math.Abs(float64(b.position[2]-49.5)) > 1e-4 {
+            t.Fatalf("post-dive Z=%v want 49.5", b.position[2])
+        }
+
+        beforeAscend := len(diveSent)
+        if _, err := b.FollowPath(context.Background(), &api.PathRequest{
+            Run: true, Swim: true, Points: []*api.Waypoint{{X: 10, Y: 20, Z: 50.0}},
+        }); err != nil {
+            t.Fatalf("pure vertical ascend failed: %v", err)
+        }
+        ascSent := fs.snapshot()[beforeAscend:]
+        if len(ascSent) < 3 || ascSent[0].Opcode != 0x359 || ascSent[len(ascSent)-1].Opcode != 0x35a {
+            t.Fatalf("unexpected pure vertical ascend opcodes: count=%d first=%#x last=%#x",
+                len(ascSent), ascSent[0].Opcode, ascSent[len(ascSent)-1].Opcode)
+        }
+        if len(ascSent[0].Payload) != 36 || u32(ascSent[0].Payload[2:6]) != moveSwimming|moveAscending ||
+            f32(ascSent[0].Payload, 28) != swimMaxPitch {
+            t.Fatalf("pure vertical ascend start mismatch: len=%d flags=%#08x pitch=%v",
+                len(ascSent[0].Payload), u32(ascSent[0].Payload[2:6]), f32(ascSent[0].Payload, 28))
+        }
+        if math.Abs(float64(b.position[2]-50.0)) > 1e-4 {
+            t.Fatalf("post-ascend Z=%v want 50.0", b.position[2])
+        }
+    })
+}
+
