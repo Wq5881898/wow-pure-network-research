@@ -66,6 +66,9 @@ type bridge struct {
   ackFall fallSnapshot // Same mu-protected sample as position and moveFlags, never read action-owned integrator fields from OnPacket.
   ackTail chan struct{} // FIFO for position-bearing ACKs; protected by mu.
   flightRevoke *flightRevokeState // mu-protected; horizontal airborne 0x344->0x345 handoff to FollowPath.
+  knockBack *knockState // mu-protected; generic 0x0EF->0x0F0 handoff to FollowPath.
+  knockTestOwned bool // mu-protected; true only while isolated Asq knockTest owns 0x0EF->0x0F0.
+  pathActive bool // mu-protected; true while FollowPath actively updates b.position.
   motionEpoch uint64 // Invalidate delayed replies across a relocation or transfer.
   motion *motionCapture // Per FollowPath call, serialized by action.
   pathSwimming bool // Protected by action; persists across bounded path calls.
@@ -73,6 +76,8 @@ type bridge struct {
   fallClientElapsed uint32
   shoreContact *[3]float32 // single-use, independently checked shallow support (action lock)
   pathFalling bool // Protected by action; persists across bounded path calls while airborne.
+  pathKnock bool // Protected by action; true while FollowPath executes an adopted knockback arc.
+  knockFlags uint32 // Protected by action; active MovementFlags for adopted knockback.
   fallStart time.Time
   fallLastStep time.Time
   fallDeadline time.Time

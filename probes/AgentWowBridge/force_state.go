@@ -105,7 +105,7 @@ type rootOrder struct {
 func (b *bridge) publishAirborne(p [4]float32, flags, elapsed uint32, startSeq uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.rooted || b.transferPending || b.clientControlDisabled || b.serverPositionSeq > startSeq || time.Now().Before(b.chargingUntil) {
+	if b.rooted || b.transferPending || b.clientControlDisabled || b.knockBack != nil || b.serverPositionSeq > startSeq || time.Now().Before(b.chargingUntil) {
 		return false
 	}
 	b.position, b.moveFlags = p, flags
@@ -585,6 +585,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.motionEpoch++
 			b.transportUnresolved = false
 			b.ackFall = fallSnapshot{}
+			b.flightRevoke = nil
+			b.knockBack = nil
 			b.moveFlags = flags
 			if b.rooted { b.moveFlags = (flags &^ maskMoving) | moveRoot }
 			b.position = pos
@@ -616,6 +618,8 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		if guid, dest, faceAngle, hasFace, durationMs, ok := parseSelfMonsterMove(payload); ok && guid == self {
 			b.motionEpoch++
 			b.ackFall = fallSnapshot{}
+			b.flightRevoke = nil
+			b.knockBack = nil
 			pos := b.position
 			pos[0], pos[1], pos[2] = dest[0], dest[1], dest[2]
 			if hasFace {
@@ -688,6 +692,7 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 			b.chargingUntil = time.Time{}
 			b.moveFlags = 0
 			b.flightRevoke = nil
+			b.knockBack = nil
 			b.pathSwimming = false
 			b.resetFallState()
 			if b.session != nil {
@@ -710,6 +715,12 @@ func (b *bridge) handleForcedMovementPacket(opcode uint32, payload []byte, self 
 		b.handleHorizontalFlightRevoke(payload, self)
 		return
 	}
+
+	// 9. SMSG_MOVE_KNOCK_BACK (0x0EF) -> 52B 0x0F0 ACK + real parabolic fall handoff.
+	if opcode == knockBackOpcode {
+		b.handleKnockBack(payload, self)
+		return
+	}
 }
 
 // Caller holds mu. The vertical integrator also hands back orders arriving
@@ -721,6 +732,8 @@ func (b *bridge) applyRootOrder(guid uint64, order rootOrder) {
 		ackOp = 0x0e9
 		b.moveFlags = (b.moveFlags &^ maskMoving) | moveRoot
 		b.ackFall = fallSnapshot{}
+		b.flightRevoke = nil
+		b.knockBack = nil
 	} else {
 		b.moveFlags &^= moveRoot
 	}

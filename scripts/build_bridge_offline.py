@@ -30,13 +30,12 @@ def main():
         shutil.copy2(harness/'coast.go', output/'coast.go')
         shutil.copy2(harness/'lift.go', output/'lift.go')
         shutil.copy2(harness/'ship.go', output/'ship.go')
-        shutil.copy2(harness/'knock.go', output/'knock.go')
-        shutil.copy2(harness/'knock_test.go', output/'knock_test.go')
+        shutil.copy2(harness/'knock.go', output/'asq_knock.go')
+        shutil.copy2(harness/'knock_test.go', output/'asq_knock_test.go')
         shutil.copy2(harness/'probe_test.go', output/'probe_test.go')
         for filename, marker, addition in (
             ('module.proto', 'service Bridge {', '  rpc AsqRootTest(AsqTestRequest) returns (StepResponse);'),
             ('module.yaml', '\nrpc:', '  asq_root_test: /research.bridge.v1.Bridge/AsqRootTest'),
-            ('module.yaml', '\npackets:', '  SMSG_MOVE_KNOCK_BACK: /research.bridge.v1.Bridge/OnPacket'),
         ):
             path = output / filename
             text = path.read_text(encoding='utf-8')

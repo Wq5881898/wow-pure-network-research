@@ -15,11 +15,9 @@ import (
     api "wow-research/bridge/api"
 )
 
-const knockFlags = 1 | moveFalling | 0x4000 // FORWARD | FALLING | PENDING_STOP, even at zero XY speed.
-
-// swimStartPayload (36B MSG_MOVE_START_SWIM 0x0CA: flags=0x00200000, pitch=0.0,
-// preserved fallTime) is defined canonically in probes/AgentWowBridge/actions.go
-// (compiled into the same package main by scripts/build_bridge_offline.py --asq-root-test).
+// knockFlags, impulse, parseKnockImpulseRaw, and swimStartPayload are defined
+// canonically in probes/AgentWowBridge/{knock.go,actions.go} (compiled into the
+// same package main by scripts/build_bridge_offline.py --asq-root-test).
 
 // waterContact returns the first descending time (s) and XYZ where the knockback
 // arc drops to or below (liquidZ - swimDepth), matching Asq Crystal Lake #834.
@@ -53,25 +51,6 @@ func (v impulse) waterContact(origin [4]float32, liquidZ, swimDepth float64) (fl
         return hi, p, true
     }
     return 0, origin, false
-}
-
-type impulse struct {
-    counter uint32
-    x,y,xy,wireZ float32
-}
-
-// parseKnockImpulseRaw decodes packedGUID + counter + (x, y, xy, wireZ) from
-// SMSG_MOVE_KNOCK_BACK (0x0EF) without imposing a direction gate.
-func parseKnockImpulseRaw(data []byte) (uint64, impulse, bool) {
-    id, off, ok := readPackedGUID(data)
-    if !ok || len(data) != off+20 {
-        return 0, impulse{}, false
-    }
-    f := func(k int) float32 {
-        return math.Float32frombits(binary.LittleEndian.Uint32(data[off+k:]))
-    }
-    v := impulse{binary.LittleEndian.Uint32(data[off:]), f(4), f(8), f(12), f(16)}
-    return id, v, true
 }
 
 func readImpulse(data []byte, vertical bool) (impulse, bool) {
@@ -177,8 +156,9 @@ func (b *bridge) knockTest(ctx context.Context,r *api.AsqTestRequest,p [4]float3
         if err:=send(ctx,0x95,probePayload(phase));err!=nil{return nil,err}
         time.Sleep(400*time.Millisecond)
     }
-    b.mu.Lock();seq:=b.sequence;valid:=b.position==p && b.motionEpoch==epoch && b.moveFlags==0;b.mu.Unlock()
-    if !valid || b.isMovementBlocked(){return nil,bad}
+    b.mu.Lock();seq:=b.sequence;valid:=b.position==p && b.motionEpoch==epoch && b.moveFlags==0;if valid {b.knockTestOwned=true};b.mu.Unlock()
+    if !valid || b.isMovementBlocked(){b.mu.Lock();b.knockTestOwned=false;b.mu.Unlock();return nil,bad}
+    defer func(){b.mu.Lock();b.knockTestOwned=false;b.mu.Unlock()}()
     sendCmd:=r.Phase;if general {sendCmd="knock-push"}
     if err:=send(ctx,0x95,probePayload(sendCmd));err!=nil{return nil,err}
     wait,cancel:=context.WithTimeout(ctx,5*time.Second);defer cancel()

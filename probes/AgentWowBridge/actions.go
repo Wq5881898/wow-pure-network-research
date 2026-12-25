@@ -27,6 +27,8 @@ var (
 
 func (b *bridge) resetFallState() {
 	b.pathFalling = false
+	b.pathKnock = false
+	b.knockFlags = 0
 	b.fallClientStart = 0
 	b.fallClientElapsed = 0
 	b.fallStart = time.Time{}
@@ -142,13 +144,16 @@ func(b *bridge) movePacketWithFall(ctx context.Context,op,flags uint32,p [4]floa
  // Asq P2 #4102-4139 and #4468-4496: the fall clock freezes at water
  // contact, including subsequent swim starts and heartbeats. Never use a
  // previous land contact or a wall-clock duration as this client timestamp.
- if b.pathFalling && (flags&moveFalling!=0 || op==0xca) {
+ if b.pathFalling && (flags&moveFalling!=0 || op==0xca || (b.pathKnock && op==0xc9)) {
   if b.fallStepCount==0 {b.fallClientStart=clock.ClientTimeMs}
   elapsed:=clock.ClientTimeMs-b.fallClientStart
   if elapsed<b.fallClientElapsed || elapsed>math.MaxInt32 {
    return status.Error(codes.Aborted,"fall clock regressed")
   }
   b.fallClientElapsed=elapsed
+  if b.pathKnock {
+   fallTimeMs=elapsed
+  }
  }
  if flags&0x00200000!=0 {
   b.mu.Lock()
@@ -222,6 +227,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   return nil,status.Error(codes.InvalidArgument,"fall_step_ms requires one value per waypoint")
  }
  if err=b.adoptFlightRevokeFall(ctx);err!=nil{return nil,err}
+ if err=b.adoptKnockFall(ctx);err!=nil{return nil,err}
  b.mu.Lock();p:=b.position;ready:=b.positioned;startSeq:=b.sequence;b.mu.Unlock()
  if !ready{return nil,status.Error(codes.FailedPrecondition,"fresh login position required")}
  landFlags:=uint32(0x101);landStop:=uint32(0x100)
@@ -254,7 +260,8 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   b.mu.Unlock()
   return nil,status.Error(codes.Aborted,"server relocated before dispatch")
  }
- b.positioned=false;b.startSeq=startSeq;mapID:=b.currentMapID;b.mu.Unlock()
+ b.positioned=false;b.pathActive=true;b.startSeq=startSeq;mapID:=b.currentMapID;b.mu.Unlock()
+ defer func(){b.mu.Lock();b.pathActive=false;b.mu.Unlock()}()
  begun:=time.Now()
  if r.RecordMotion {
   b.motion=&motionCapture{started:b.started,mapID:mapID}
@@ -272,7 +279,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  // Persist airborne state across bounded RPC chunks on clean mid-air completion.
  // Never synthesize a ground stop over a forced position or failed send.
  defer func(){
-  if _,moved:=b.teleportedSince(startSeq); moved || b.isTransferPending() || b.isClientControlDisabled() || b.isCharging(){
+  if _,moved:=b.teleportedSince(startSeq); moved || b.isTransferPending() || b.isClientControlDisabled() || b.isCharging() || b.hasPendingKnock(){
    b.resetFallState()
    return
   }
@@ -298,7 +305,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
  lastMoveSend:=time.Time{}
  const groundHeartbeatInterval=250*time.Millisecond
  for i,target:=range r.Points{
-  if b.isMovementBlocked(){interrupted=true;break}
+  if b.isMovementBlocked() || b.hasPendingKnock(){interrupted=true;break}
   if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
    p=tpPos
    interrupted=true
@@ -313,7 +320,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   fall:=false
   if len(r.FallSegments)!=0{fall=r.FallSegments[i]}
   if distance<.001 && math.Abs(dz)<.001 && swim==b.pathSwimming && !(b.pathFalling && !fall){continue}
-  if distance>=.001{p[3]=float32(math.Atan2(dy,dx));if p[3]<0{p[3]+=2*math.Pi}}
+  if distance>=.001 && !b.pathKnock{p[3]=float32(math.Atan2(dy,dx));if p[3]<0{p[3]+=2*math.Pi}}
   yawDelta:=math.Abs(float64(p[3]-prevYaw))
   if yawDelta>math.Pi{yawDelta=2*math.Pi-yawDelta}
   flags:=landFlags
@@ -331,7 +338,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
      timer:=time.NewTimer(wait)
      select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
     }
-    if b.isMovementBlocked(){interrupted=true;break}
+    if b.isMovementBlocked() || b.hasPendingKnock(){interrupted=true;break}
     if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
      p=tpPos
      interrupted=true
@@ -396,7 +403,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     timer:=time.NewTimer(wait)
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
-   if b.isMovementBlocked(){interrupted=true;break}
+   if b.isMovementBlocked() || b.hasPendingKnock(){interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     interrupted=true
@@ -404,8 +411,17 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    }
    ft:=uint32(time.Since(b.fallStart)/time.Millisecond)
    p[0],p[1],p[2]=target.X,target.Y,target.Z
-   if err=b.movePacketWithFall(ctx,0xc9,flags,p,ft,0,0,0,0);err!=nil{return nil,err}
-   b.mu.Lock();if !b.serverPositionValid || b.serverPositionSeq<=startSeq{b.position=p;b.moveFlags=flags;b.ackFall=fallSnapshot{ms:ft}};b.mu.Unlock()
+   landOpFlags:=flags
+   if b.pathKnock{
+    landOpFlags=landStop|(b.knockFlags&flightPermit)
+   }
+   if err=b.movePacketWithFall(ctx,0xc9,landOpFlags,p,ft,0,0,0,0);err!=nil{return nil,err}
+   ackFt:=ft
+   if b.pathKnock{
+    ackFt=b.fallClientElapsed
+    moving=false
+   }
+   b.mu.Lock();if !b.serverPositionValid || b.serverPositionSeq<=startSeq{b.position=p;b.moveFlags=landOpFlags;b.ackFall=fallSnapshot{ms:ackFt}};b.mu.Unlock()
    b.resetFallState()
    prevYaw=p[3]
    lastMoveSend=time.Now()
@@ -413,16 +429,20 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   }
   if b.pathFalling{
    prevFallXY:=b.fallXY
-   liveFallSpeed:=b.currentMoveSpeed(r.Run,swim)
-   if distance<.001{
-    b.fallXY=0
+   if b.pathKnock{
+    flags=b.knockFlags
    }else{
-    b.fallSin=float32(math.Sin(float64(p[3])))
-    b.fallCos=float32(math.Cos(float64(p[3])))
-    b.fallXY=float32(liveFallSpeed)
+    liveFallSpeed:=b.currentMoveSpeed(r.Run,swim)
+    if distance<.001{
+     b.fallXY=0
+    }else{
+     b.fallSin=float32(math.Sin(float64(p[3])))
+     b.fallCos=float32(math.Cos(float64(p[3])))
+     b.fallXY=float32(liveFallSpeed)
+    }
+    flags|=0x00001000
+    if b.fallXY==0{flags=landStop|0x00001000}
    }
-   flags|=0x00001000
-   if b.fallXY==0{flags=landStop|0x00001000}
    if !moving{
     if !b.publishAirborne(p,flags,0,startSeq){interrupted=true;break}
     if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
@@ -439,27 +459,33 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     timer:=time.NewTimer(wait)
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
-   if b.isMovementBlocked(){interrupted=true;break}
+   if b.isMovementBlocked() || b.hasPendingKnock(){interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     interrupted=true
     break
    }
-   liveFallSpeed=b.currentMoveSpeed(r.Run,swim)
-   if distance<.001{
-    b.fallXY=0
-    flags=landStop|0x00001000
+   if b.pathKnock{
+    flags=b.knockFlags
    }else{
-    stepXYSpeed:=distance/(float64(stepMs)/1000.0)
-    if stepXYSpeed>liveFallSpeed+0.5 && stepXYSpeed<=30.0{
-     liveFallSpeed=stepXYSpeed
+    liveFallSpeed:=b.currentMoveSpeed(r.Run,swim)
+    if distance<.001{
+     b.fallXY=0
+     flags=landStop|0x00001000
+    }else{
+     stepXYSpeed:=distance/(float64(stepMs)/1000.0)
+     if stepXYSpeed>liveFallSpeed+0.5 && stepXYSpeed<=30.0{
+      liveFallSpeed=stepXYSpeed
+     }
+     b.fallXY=float32(liveFallSpeed)
     }
-    b.fallXY=float32(liveFallSpeed)
    }
    p[0],p[1],p[2]=target.X,target.Y,target.Z
    b.fallLastStep=time.Now()
    ft:=uint32(time.Since(b.fallStart)/time.Millisecond)
-   if len(r.FallZspeeds)!=0{
+   if b.pathKnock{
+    b.fallZSpeed=b.fallZSpeed0
+   }else if len(r.FallZspeeds)!=0{
     b.fallZSpeed=r.FallZspeeds[i]
    }else{
     b.updateFallZSpeed(ft,start[2],target.Z,stepMs)
@@ -479,25 +505,25 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
    prevYaw=p[3]
    continue
   }
-  if b.isMovementBlocked(){interrupted=true;break}
+  if b.isMovementBlocked() || b.hasPendingKnock(){interrupted=true;break}
   if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
    p=tpPos
    interrupted=true
    break
   }
   if !moving{
-   b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
+   b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.mu.Unlock()
    if err=b.movePacketWithFall(ctx,0xb5,flags,p,0,b.fallZSpeed,b.fallCos,b.fallSin,b.fallXY);err!=nil{return nil,err}
    moving=true
    lastMoveSend=time.Now()
   }else if yawDelta>0.05{
    // Notify server & observer clients of heading change immediately (MSG_MOVE_SET_FACING)
    // before advancing along the new segment, preventing dead-reckoning overshoot on turns.
-   b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
+   b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.mu.Unlock()
    if err=b.movePacket(ctx,0xda,flags,p);err!=nil{return nil,err}
    lastMoveSend=time.Now()
   }else{
-   b.mu.Lock();b.moveFlags=flags;b.mu.Unlock()
+   b.mu.Lock();if b.knockBack!=nil{b.mu.Unlock();interrupted=true;break};b.moveFlags=flags;b.mu.Unlock()
   }
   prevYaw=p[3]
   isLastPoint:=i==len(r.Points)-1
@@ -505,7 +531,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
   lastStep:=time.Now()
   aborted:=false
   for traveled<distance{
-   if b.isMovementBlocked(){aborted=true;interrupted=true;break}
+   if b.isMovementBlocked() || b.hasPendingKnock(){aborted=true;interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     aborted=true
@@ -523,7 +549,7 @@ func(b *bridge) FollowPath(ctx context.Context,r *api.PathRequest)(response *api
     select{case<-ctx.Done():timer.Stop();return nil,ctx.Err();case<-timer.C:}
    }
    // Re-check root/charging/teleport right after waking from 25ms tick before advancing p!
-   if b.isMovementBlocked(){aborted=true;interrupted=true;break}
+   if b.isMovementBlocked() || b.hasPendingKnock(){aborted=true;interrupted=true;break}
    if tpPos,teleported:=b.teleportedSince(startSeq); teleported{
     p=tpPos
     aborted=true
