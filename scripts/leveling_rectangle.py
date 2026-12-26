@@ -362,9 +362,8 @@ def main():
             a.error(str(exc))
         worker.main()
         return
-    win_py=os.environ.get('AGENT_WOW_WIN_PYTHON','/mnt/c/APP/Python/python.exe')
-    db_gate=r'C:\APP\opencode\project\wow pure network\scripts\agent_wow_db_gate.py'
-    db=json.loads(subprocess.check_output([win_py,'-B',db_gate,'--char-guid',char_guid],text=True,timeout=15))
+    from leveling_postcheck import query_live_db
+    db=query_live_db(char_guid, timeout=15)
     from agent_wow_stage_identity import stage_identity_blockers
     if str(db.get('char_guid')) != char_guid:
         a.error('DB snapshot belongs to a different character')
