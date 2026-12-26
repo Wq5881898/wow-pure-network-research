@@ -387,18 +387,58 @@ def summarize_diagnostics(report, *, long_gap_seconds=120.0):
     }
 
 
-def query_live_db(char_guid='9', *, timeout=20):
+def _wsl_db_gate_envs(base_env=None):
+    """Build candidate environments for invoking Windows python.exe from WSL.
+
+    When leveling_chain.py is detached inside WSL after its launching wsl.exe
+    exits, the inherited WSL_INTEROP socket (/run/WSL/<pid>_interop) can be
+    stale and cause `UtilAcceptVsock:251: accept4 failed 110`. Dropping the
+    stale socket (and trying live /run/WSL/*_interop fallbacks) prevents a
+    transient interop miss from killing a healthy long-running chain.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    candidates = []
+    current = env.get('WSL_INTEROP')
+    if current and os.path.exists(current):
+        candidates.append(env)
+    stripped = {k: v for k, v in env.items() if k != 'WSL_INTEROP'}
+    if stripped not in candidates:
+        candidates.append(stripped)
+    run_wsl = Path('/run/WSL')
+    if run_wsl.is_dir():
+        for sock in sorted(run_wsl.glob('*_interop')):
+            if sock.exists() and str(sock) != current:
+                alt = dict(stripped, WSL_INTEROP=str(sock))
+                if alt not in candidates:
+                    candidates.append(alt)
+    return candidates
+
+
+def query_live_db(char_guid='9', *, timeout=20, retries=3):
     """Independent read-only MySQL character state query (works from both Windows and WSL)."""
     if os.name == 'nt':
         from agent_wow_db_gate import query_character_state
         return query_character_state(char_guid, timeout=timeout)
-    out = subprocess.check_output(
-        [WIN_PYTHON, '-B', WIN_DB_GATE, '--char-guid', str(char_guid)],
-        cwd=str(ROOT),
-        text=True,
-        timeout=timeout,
-    )
-    return json.loads(out)
+    cmd = [WIN_PYTHON, '-B', WIN_DB_GATE, '--char-guid', str(char_guid)]
+    env_candidates = _wsl_db_gate_envs()
+    last_exc = None
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        env = env_candidates[min(attempt, len(env_candidates) - 1)]
+        try:
+            out = subprocess.check_output(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                timeout=timeout,
+            )
+            return json.loads(out)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.5 * (attempt + 1))
+    raise last_exc
 
 
 def list_active_game_processes(*, timeout=15):
