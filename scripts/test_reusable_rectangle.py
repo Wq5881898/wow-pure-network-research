@@ -5,6 +5,7 @@ import math
 import sys
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2426,6 +2427,198 @@ class ReusableRectangleTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     worker.atomic_write_json(target, {'ok': False}, max_retries=5, retry_delay=0.05, sleep_fn=sleeps2.append)
             self.assertEqual(sleeps2, [0.05, 0.05, 0.05, 0.05, 0.05])
+
+    def test_confirm_anchor_safe65_waits_for_ora_poison_11918_then_enforces_full_65s(self):
+        # Exact captured AzerothCore 3.3.5a payloads from ora_razorhill_5_10_20261226_s1
+        # seq 5695: SMSG_AURA_UPDATE (0x496) slot 2 spell 11918 flags=0xA1 dur=14895ms on guid 14
+        poison_apply_b64 = 'AQ4Cji4AAKEGANsVJjUMMPGYOgAALzoAAA=='
+        # seq 5864: SMSG_PERIODICAURALOG (0x24e) tgt=14 spell=11918 aura_type=3 dmg=1
+        poison_tick_b64 = 'AQ7bFSY1DDDxji4AAAEAAAADAAAAAQAAAAAAAAAIAAAAAAAAAAAAAAAA'
+        # seq 5865: SMSG_AURA_UPDATE (0x496) slot 2 spell=0 (expired)
+        poison_clear_b64 = 'AQ4CAAAAAA=='
+
+        import base64
+        decoded_tick = worker.decode_periodic_damage_log(base64.b64decode(poison_tick_b64))
+        self.assertIsNotNone(decoded_tick)
+        self.assertEqual(decoded_tick['target'], '14')
+        self.assertEqual(decoded_tick['spell'], 11918)
+        self.assertEqual(decoded_tick['aura_type'], 3)
+        self.assertEqual(decoded_tick['damage'], 1)
+
+        now = [1000.0]
+        event_log = [
+            {'sequence': 5695, 'kind': 'spell_control_raw', 'opcode': 0x496, 'payload_base64': poison_apply_b64},
+            {'sequence': 5838, 'kind': 'spell_damage_raw', 'opcode': 0x24e, 'payload_base64': poison_tick_b64},
+        ]
+        hp_state = [146]
+
+        def fake_clock():
+            return now[0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+            # At t=1004.0 (4s later), final Poison tick drops HP 146->145 and expires aura
+            if abs(now[0] - 1004.0) < 1e-6:
+                event_log.append({'sequence': 5864, 'kind': 'spell_damage_raw', 'opcode': 0x24e, 'payload_base64': poison_tick_b64})
+                event_log.append({'sequence': 5865, 'kind': 'spell_control_raw', 'opcode': 0x496, 'payload_base64': poison_clear_b64})
+                hp_state[0] = 145
+            # At t=1006.0, out-of-combat regen restores 145->146
+            elif abs(now[0] - 1006.0) < 1e-6:
+                hp_state[0] = 146
+
+        def fake_drain():
+            return {
+                'self': {'level': 5, 'health': hp_state[0], 'max_health': 146, 'ghost': False, 'in_combat': False},
+                'event_log': list(event_log),
+                'visible_objects': [],
+                'errors': [],
+            }
+
+        settle_events = []
+        final_st = worker.confirm_anchor_safe65(
+            fake_drain,
+            self_guid='14',
+            level_check=lambda lv: 5 <= lv <= 10,
+            duration_seconds=65.0,
+            poll_interval=2.0,
+            settle_budget_seconds=90.0,
+            clock=fake_clock,
+            sleep=fake_sleep,
+            events_out=settle_events,
+        )
+        self.assertEqual(final_st['self']['health'], 146)
+        # Must wait through t=1006.0 (poison expired + full HP restored), then run a FULL 65.0s unbroken window!
+        self.assertGreaterEqual(now[0], 1006.0 + 65.0)
+        self.assertTrue(any(e['event'] == 'safe65_pre_settle_wait' for e in settle_events))
+        self.assertTrue(any(e['event'] == 'safe65_window_started' for e in settle_events))
+
+    def test_confirm_anchor_safe65_restarts_full_window_on_mid_window_dot_and_rejects_unexplained_or_combat(self):
+        poison_tick_b64 = 'AQ7bFSY1DDDxji4AAAEAAAADAAAAAQAAAAAAAAAIAAAAAAAAAAAAAAAA'
+
+        # Case 1: Mid-window periodic damage tick (0x24e) out of combat restarts the 65s proof from 0
+        now = [2000.0]
+        event_log = []
+        hp_state = [146]
+
+        def sleep_dot(dt):
+            now[0] += dt
+            if abs(now[0] - 2004.0) < 1e-6:
+                event_log.append({'sequence': 10, 'kind': 'spell_damage_raw', 'opcode': 0x24e, 'payload_base64': poison_tick_b64})
+                hp_state[0] = 145
+            elif abs(now[0] - 2006.0) < 1e-6:
+                hp_state[0] = 146
+
+        events = []
+        worker.confirm_anchor_safe65(
+            lambda: {
+                'self': {'level': 5, 'health': hp_state[0], 'max_health': 146, 'ghost': False, 'in_combat': False},
+                'event_log': list(event_log),
+                'visible_objects': [],
+                'errors': [],
+            },
+            self_guid='14',
+            level_check=lambda lv: 5 <= lv <= 10,
+            duration_seconds=65.0,
+            poll_interval=2.0,
+            settle_budget_seconds=90.0,
+            clock=lambda: now[0],
+            sleep=sleep_dot,
+            events_out=events,
+        )
+        self.assertGreaterEqual(now[0], 2006.0 + 65.0)
+        self.assertTrue(any(e['event'] == 'safe65_dot_restart' for e in events))
+
+        # Case 2: Unexplained HP drop (no active debuff, no new 0x24e) MUST fail immediately
+        t2 = [3000.0]
+        hp2 = [146]
+
+        def sleep_unexplained(dt):
+            t2[0] += dt
+            if abs(t2[0] - 3004.0) < 1e-6:
+                hp2[0] = 145
+
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.confirm_anchor_safe65(
+                lambda: {
+                    'self': {'level': 5, 'health': hp2[0], 'max_health': 146, 'ghost': False, 'in_combat': False},
+                    'event_log': [],
+                    'visible_objects': [],
+                    'errors': [],
+                },
+                self_guid='14',
+                level_check=lambda lv: 5 <= lv <= 10,
+                duration_seconds=65.0,
+                poll_interval=2.0,
+                settle_budget_seconds=90.0,
+                clock=lambda: t2[0],
+                sleep=sleep_unexplained,
+            )
+        self.assertIn('safe65_hp_drop', str(ctx.exception))
+
+        # Case 3: Combat during safe65 MUST fail immediately even with active DoT
+        poison_apply_b64 = 'AQ4Cji4AAKEGANsVJjUMMPGYOgAALzoAAA=='
+        with self.assertRaises(RuntimeError) as ctx_combat:
+            worker.confirm_anchor_safe65(
+                lambda: {
+                    'self': {'level': 5, 'health': 146, 'max_health': 146, 'ghost': False, 'in_combat': True},
+                    'event_log': [{'sequence': 1, 'kind': 'spell_control_raw', 'opcode': 0x496, 'payload_base64': poison_apply_b64}],
+                    'visible_objects': [],
+                    'errors': [],
+                },
+                self_guid='14',
+                level_check=lambda lv: 5 <= lv <= 10,
+                duration_seconds=65.0,
+                poll_interval=2.0,
+                settle_budget_seconds=90.0,
+                clock=lambda: 4000.0,
+                sleep=lambda dt: None,
+            )
+        self.assertIn('safe65_unsafe', str(ctx_combat.exception))
+
+        # Case 4: Long non-damage negative debuff (e.g. 600s) must NOT falsely block safe65
+        import base64, struct
+        # Build SMSG_AURA_UPDATE for guid=14 (packed 0x01, 0x0e), slot=5, spell=15007 (Res Sickness),
+        # flags=0xA8 (AFLAG_NEGATIVE|AFLAG_DURATION|AFLAG_CASTER), level=5, stacks=0, max_dur=600000, dur=600000
+        long_debuff_raw = bytes([0x01, 0x0e]) + struct.pack('<BIBBBII', 5, 15007, 0xA8, 5, 0, 600000, 600000)
+        long_debuff_b64 = base64.b64encode(long_debuff_raw).decode()
+        t4 = [5000.0]
+        worker.confirm_anchor_safe65(
+            lambda: {
+                'self': {'level': 5, 'health': 146, 'max_health': 146, 'ghost': False, 'in_combat': False},
+                'event_log': [{'sequence': 1, 'kind': 'spell_control_raw', 'opcode': 0x496, 'payload_base64': long_debuff_b64}],
+                'visible_objects': [],
+                'errors': [],
+            },
+            self_guid='14',
+            level_check=lambda lv: 5 <= lv <= 10,
+            duration_seconds=65.0,
+            poll_interval=2.0,
+            settle_budget_seconds=90.0,
+            clock=lambda: t4[0],
+            sleep=lambda dt: t4.__setitem__(0, t4[0] + dt),
+        )
+        # Started immediately at t=5000 without blocking on 600s non-damage debuff
+        self.assertLess(t4[0], 5000.0 + 70.0)
+
+        # Case 5: Persistent DoT exceeding settle_budget_seconds raises timeout
+        t5 = [6000.0]
+        with self.assertRaises(RuntimeError) as ctx_to:
+            worker.confirm_anchor_safe65(
+                lambda: {
+                    'self': {'level': 5, 'health': 146, 'max_health': 146, 'ghost': False, 'in_combat': False},
+                    'event_log': [{'sequence': 1, 'kind': 'spell_control_raw', 'opcode': 0x496, 'payload_base64': poison_apply_b64}],
+                    'visible_objects': [],
+                    'errors': [],
+                },
+                self_guid='14',
+                level_check=lambda lv: 5 <= lv <= 10,
+                duration_seconds=65.0,
+                poll_interval=2.0,
+                settle_budget_seconds=10.0,
+                clock=lambda: t5[0],
+                sleep=lambda dt: t5.__setitem__(0, t5[0] + dt),
+            )
+        self.assertIn('safe65_dot_settle_timeout', str(ctx_to.exception))
 
 
 if __name__ == '__main__':

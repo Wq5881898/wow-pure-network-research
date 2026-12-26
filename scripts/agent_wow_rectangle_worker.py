@@ -1,9 +1,11 @@
 """Reusable bounded rectangle grinding/patrol worker over the local realm."""
-import fcntl, hashlib, json, math, os, signal, sys, time
+import base64, fcntl, hashlib, json, math, os, signal, sys, time
 from pathlib import Path
 if 'scripts' not in sys.path:
     sys.path.insert(0, 'scripts')
 import agent_wow_session as session
+from agent_wow_worldstate import Reader
+from warrior_shout import aura_records
 from agent_wow_run_artifacts import validate_run_artifacts
 from agent_wow_stale_contact import ContactRecheck, stale_start
 from agent_wow_escape_control import _chunks,_chunk_ok
@@ -127,6 +129,226 @@ def stage_danger_path(spec, char_guid, cache):
     if str(char_guid) == '9' and stage != '12_13_barrens_farwatch':
         return cache / 'level18_danger_ledger.json'
     return cache / f'leveling_danger_guid{int(char_guid)}_{hashlib.sha256(stage.encode()).hexdigest()[:16]}.json'
+
+AFLAG_DURATION = 0x20
+AFLAG_NEGATIVE = 0x80
+PERIODIC_DAMAGE_AURA_TYPES = (3, 89)  # SPELL_AURA_PERIODIC_DAMAGE, SPELL_AURA_PERIODIC_DAMAGE_PERCENT
+
+
+def decode_periodic_damage_log(raw):
+    """Decode SMSG_PERIODICAURALOG (0x24e) periodic damage ticks per AC Unit.cpp:6800-6830."""
+    try:
+        r = Reader(raw)
+        target = r.guid()
+        caster = r.guid()
+        spell = r.u32()
+        count = r.u32()
+        aura_type = r.u32()
+        if aura_type not in PERIODIC_DAMAGE_AURA_TYPES:
+            return None
+        damage = r.u32()
+        overkill = r.u32()
+        school = r.u32()
+        absorb = r.u32()
+        resist = r.u32()
+        critical = r.u8()
+        return {
+            'target': target,
+            'caster': caster,
+            'spell': spell,
+            'count': count,
+            'aura_type': aura_type,
+            'damage': damage,
+            'overkill': overkill,
+            'school': school,
+            'absorb': absorb,
+            'resist': resist,
+            'critical': critical,
+        }
+    except Exception:
+        return None
+
+
+class SelfDotTracker:
+    """Incrementally track active negative auras and periodic damage ticks on self from server packets."""
+
+    def __init__(self, self_guid, *, max_short_debuff_ms=45000):
+        self.self_guid = str(self_guid)
+        self.max_short_debuff_ms = int(max_short_debuff_ms)
+        self.cursor = 0
+        self.active_auras = {}
+        self.periodic_damage_spells = {}
+        self.last_periodic_damage_seq = 0
+
+    def update(self, state):
+        for event in (state or {}).get('event_log') or ():
+            seq = int(event.get('sequence') or 0)
+            if seq <= self.cursor:
+                continue
+            self.cursor = seq
+            op = event.get('opcode')
+            if op not in (0x495, 0x496, 0x24e):
+                continue
+            payload_b64 = event.get('payload_base64')
+            if not payload_b64:
+                continue
+            try:
+                raw = base64.b64decode(payload_b64, validate=True)
+            except Exception:
+                continue
+            if op in (0x495, 0x496):
+                try:
+                    target_guid = Reader(raw).guid()
+                    rows = aura_records(raw)
+                except Exception:
+                    continue
+                if op == 0x495 and target_guid == self.self_guid:
+                    self.active_auras.clear()
+                for row in rows:
+                    if row.get('guid') != self.self_guid:
+                        continue
+                    slot = row['slot']
+                    if not row.get('spell'):
+                        self.active_auras.pop(slot, None)
+                    else:
+                        self.active_auras[slot] = {
+                            'spell': int(row['spell']),
+                            'flags': int(row.get('flags') or 0),
+                            'max_duration': row.get('max_duration'),
+                            'duration': row.get('duration'),
+                            'caster': row.get('caster'),
+                            'sequence': seq,
+                        }
+            elif op == 0x24e:
+                tick = decode_periodic_damage_log(raw)
+                if tick and tick['target'] == self.self_guid and tick['damage'] > 0:
+                    self.periodic_damage_spells[int(tick['spell'])] = seq
+                    self.last_periodic_damage_seq = seq
+
+    def blocking_debuffs(self):
+        out = []
+        for slot, aura in sorted(self.active_auras.items()):
+            flags = int(aura.get('flags') or 0)
+            if not (flags & AFLAG_NEGATIVE):
+                continue
+            spell = int(aura['spell'])
+            dur = aura.get('duration')
+            is_periodic = spell in self.periodic_damage_spells
+            is_short_timed = bool(flags & AFLAG_DURATION) and isinstance(dur, int) and 0 < dur <= self.max_short_debuff_ms
+            if is_periodic or is_short_timed:
+                out.append({'slot': slot, 'spell': spell, 'flags': flags, 'duration': dur, 'periodic': is_periodic})
+        return out
+
+
+def confirm_anchor_safe65(
+    drain_fn,
+    *,
+    self_guid,
+    level_check=None,
+    duration_seconds=65.0,
+    poll_interval=2.0,
+    settle_budget_seconds=90.0,
+    max_short_debuff_ms=45000,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    events_out=None,
+):
+    """Verify an unbroken `duration_seconds` safe window at the login anchor.
+
+    Preserves all safety invariants (full HP, non-ghost, out-of-combat, no directed
+    attackers, valid stage level for 65 continuous seconds):
+    - Waits within `settle_budget_seconds` for active short negative debuffs or
+      confirmed periodic-damage DoTs on self to expire and HP to recover to max_health
+      before starting the 65s proof clock.
+    - During the 65s window, any combat, directed attacker, ghost, zero HP, decoder
+      error, or out-of-stage level fails immediately.
+    - An out-of-combat HP dip during the window restarts the full 65s proof from 0
+      only when backed by an active blocking debuff or newly observed
+      SMSG_PERIODICAURALOG damage on self within `settle_budget_seconds`; unexplained
+      HP drops fail immediately.
+    """
+    lv_ok_fn = level_at_or_in_stage if level_check is None else level_check
+    tracker = SelfDotTracker(self_guid, max_short_debuff_ms=max_short_debuff_ms)
+    settle_deadline = clock() + float(settle_budget_seconds)
+    window_start = None
+    window_start_dot_seq = 0
+    restarts = 0
+    recorded_pre_wait = False
+
+    while True:
+        now = clock()
+        st = drain_fn()
+        tracker.update(st)
+        me = st['self']
+        level = me.get('level', 0)
+        hp = me['health']
+        max_hp = me['max_health']
+        ghost = bool(me.get('ghost'))
+        in_combat = me.get('in_combat')
+        attackers = directed_attacker_ids(st, str(self_guid))
+
+        if (not lv_ok_fn(level) or ghost or hp <= 0 or in_combat is not False
+                or attackers or bool(st.get('errors'))):
+            raise RuntimeError(
+                f'safe65_unsafe:level={level},hp={hp}/{max_hp},ghost={ghost},'
+                f'in_combat={in_combat},attackers={sorted(attackers)}'
+            )
+
+        debuffs = tracker.blocking_debuffs()
+        if window_start is None:
+            if hp == max_hp and not debuffs:
+                window_start = now
+                window_start_dot_seq = tracker.last_periodic_damage_seq
+                if events_out is not None and (restarts > 0 or recorded_pre_wait):
+                    events_out.append({
+                        'event': 'safe65_window_started',
+                        'restarts': restarts,
+                        'health': hp,
+                        'max_health': max_hp,
+                        'dot_seq': window_start_dot_seq,
+                    })
+            else:
+                if now >= settle_deadline:
+                    raise RuntimeError(
+                        f'safe65_dot_settle_timeout:hp={hp}/{max_hp},debuffs={debuffs}'
+                    )
+                if events_out is not None and not recorded_pre_wait:
+                    recorded_pre_wait = True
+                    events_out.append({
+                        'event': 'safe65_pre_settle_wait',
+                        'health': hp,
+                        'max_health': max_hp,
+                        'debuffs': debuffs,
+                        'dot_seq': tracker.last_periodic_damage_seq,
+                    })
+                sleep(min(float(poll_interval), max(0.0, settle_deadline - now)))
+                continue
+
+        if hp < max_hp:
+            dot_evidenced = bool(debuffs) or (tracker.last_periodic_damage_seq > window_start_dot_seq)
+            if dot_evidenced and now < settle_deadline:
+                restarts += 1
+                if events_out is not None:
+                    events_out.append({
+                        'event': 'safe65_dot_restart',
+                        'restarts': restarts,
+                        'health': hp,
+                        'max_health': max_hp,
+                        'debuffs': debuffs,
+                        'dot_seq': tracker.last_periodic_damage_seq,
+                    })
+                window_start = None
+                sleep(min(float(poll_interval), max(0.0, settle_deadline - now)))
+                continue
+            raise RuntimeError(
+                f'safe65_hp_drop:hp={hp}/{max_hp},in_combat={in_combat},'
+                f'debuffs={debuffs},dot_seq={tracker.last_periodic_damage_seq}'
+            )
+
+        if now - window_start >= float(duration_seconds):
+            return st
+        sleep(float(poll_interval))
+
 
 def level_in_stage(level, plan=None):
     cfg=P if plan is None else plan
@@ -7079,10 +7301,18 @@ def main():
                     save(force=True)
                     if math.dist(b.submitted_position,escape['safe_anchor'])>=.2 or not readiness(time.monotonic()+90):
                         raise RuntimeError('post_service_anchor_readiness_unconfirmed')
-                until=time.monotonic()+65
-                while time.monotonic()<until:
-                    me=b.drain()['self'];assert level_at_or_in_stage(me.get('level',0)) and me['health']==me['max_health'] and not me['ghost'] and me['in_combat'] is False
-                    time.sleep(2)
+                safe65_events=[]
+                confirm_anchor_safe65(
+                    b.drain,
+                    self_guid=self_guid,
+                    level_check=level_at_or_in_stage,
+                    duration_seconds=65.0,
+                    poll_interval=2.0,
+                    settle_budget_seconds=90.0,
+                    events_out=safe65_events,
+                )
+                if safe65_events:
+                    d['safe65_settle_events']=safe65_events
                 if bow_pull:
                     d['ammo_return']={'entry':b.state['self'].get('ammo_id'),'count':arrow_count(b.state,self_guid)}
                 d['safe65']=True;d['final']=player_progress(b.state)
