@@ -18,6 +18,7 @@ from mail_equip_once import (
     filter_safe_mails,
     plan_equipment_slots,
     split_bag_and_gear_attachments,
+    validate_mail_pickup_args,
 )
 
 
@@ -59,11 +60,51 @@ class MailEquipOnceTests(unittest.TestCase):
             {'mail_id': 4, 'cod': 0, 'money': 0, 'days_left': 29.5, 'subject': 'Level 10 Armor (1/2)', 'attachments': []},
             {'mail_id': 5, 'cod': 0, 'money': 0, 'days_left': 29.5, 'subject': 'Level 10 Armor (2/2)', 'attachments': []},
         ]
-        safe_mails, skipped = filter_safe_mails(mails)
+        with self.assertRaises(ValueError):
+            filter_safe_mails(mails)
+
+        safe_mails, skipped = filter_safe_mails(mails, allow_all_subjects=True)
         self.assertEqual([m['mail_id'] for m in safe_mails], [1, 4, 5])
         reasons = {s['mail_id']: s['reason'] for s in skipped}
         self.assertEqual(reasons[2], 'cod_blocked')
         self.assertEqual(reasons[3], 'expired_or_invalid_days_left')
+
+        filtered, skipped_sub = filter_safe_mails(mails, subject_filters=['Level 10 Armor'])
+        self.assertEqual([m['mail_id'] for m in filtered], [4, 5])
+        reasons_sub = {s['mail_id']: s['reason'] for s in skipped_sub}
+        self.assertEqual(reasons_sub[1], 'subject_filtered')
+
+    def test_validate_mail_pickup_args_requires_subject_filter_by_default(self):
+        with self.assertRaises(ValueError):
+            validate_mail_pickup_args(skip_mail=False, subject_filters=[], allow_all_subjects=False)
+        with self.assertRaises(ValueError):
+            validate_mail_pickup_args(skip_mail=False, subject_filters=['   '], allow_all_subjects=False)
+        validate_mail_pickup_args(skip_mail=False, subject_filters=['Lv10'], allow_all_subjects=False)
+        validate_mail_pickup_args(skip_mail=False, subject_filters=[], allow_all_subjects=True)
+        validate_mail_pickup_args(skip_mail=True, subject_filters=[], allow_all_subjects=False)
+
+    def test_zero_req_level_high_ilvl_quest_gear_deferred(self):
+        item_meta = {
+            6975: {'name': 'Whirlwind Axe', 'class': 2, 'inventory_type': 17, 'container_slots': 0, 'required_level': 0, 'quality': 3, 'item_level': 40},
+            7130: {'name': 'Brutal Helm', 'class': 4, 'inventory_type': 1, 'container_slots': 0, 'required_level': 0, 'quality': 2, 'item_level': 31},
+            7133: {'name': 'Brutal Hauberk', 'class': 4, 'inventory_type': 5, 'container_slots': 0, 'required_level': 0, 'quality': 3, 'item_level': 30},
+            7132: {'name': 'Brutal Legguards', 'class': 4, 'inventory_type': 7, 'container_slots': 0, 'required_level': 0, 'quality': 2, 'item_level': 29},
+            4562: {'name': 'Severing Axe', 'class': 2, 'inventory_type': 17, 'container_slots': 0, 'required_level': 5, 'quality': 2, 'item_level': 10},
+            6125: {'name': "Brawler's Harness", 'class': 4, 'inventory_type': 4, 'container_slots': 0, 'required_level': 0, 'quality': 1, 'item_level': 1},
+        }
+        taken = [{'item_low_guid': 1000 + i, 'entry': e} for i, e in enumerate(item_meta.keys())]
+
+        plan_lv10, deferred_lv10 = plan_equipment_slots(taken, item_meta, player_level=10, prefer_2h=True)
+        self.assertEqual(sorted(item['entry'] for _, item in plan_lv10), [4562, 6125])
+        deferred_by_entry = {d['entry']: d for d in deferred_lv10}
+        self.assertEqual(sorted(deferred_by_entry.keys()), [6975, 7130, 7132, 7133])
+        for entry in (6975, 7130, 7132, 7133):
+            self.assertEqual(deferred_by_entry[entry]['reason'], 'zero_req_level_ilvl_too_high')
+
+        # At Lv 30 (Whirlwind quest level), ilvl 40 <= 30 + 10 is allowed
+        plan_lv30, deferred_lv30 = plan_equipment_slots(taken, item_meta, player_level=30, prefer_2h=True)
+        self.assertEqual(deferred_lv30, [])
+        self.assertIn(6975, [item['entry'] for _, item in plan_lv30])
 
     def test_bags_first_and_multi_mail_full_slots_0_to_18(self):
         # 18-slot bags (4) + 18 armor/weapon pieces split across 2 mails (>12 attachments)

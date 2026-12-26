@@ -163,9 +163,25 @@ def decode_send_mail_result(raw):
     return out
 
 
-def filter_safe_mails(mails, *, subject_filters=()):
-    """Filter mails via CLS-04 check_mail_attachment_safety (cod == 0) and optional subject substrings."""
+def validate_mail_pickup_args(*, skip_mail=False, subject_filters=(), allow_all_subjects=False):
+    """Enforce explicit --subject-filter unless --allow-all-subjects or --skip-mail is set."""
+    if skip_mail:
+        return
+    needles = [str(s).strip() for s in (subject_filters or ()) if str(s).strip()]
+    if not needles and not allow_all_subjects:
+        raise ValueError(
+            'Refusing to pick up all mails without --subject-filter; pass --subject-filter <substr> '
+            'or explicitly pass --allow-all-subjects.'
+        )
+
+
+def filter_safe_mails(mails, *, subject_filters=(), allow_all_subjects=False):
+    """Filter mails via CLS-04 check_mail_attachment_safety (cod == 0) and required subject substrings."""
     needles = [str(s).strip().lower() for s in (subject_filters or ()) if str(s).strip()]
+    if not needles and not allow_all_subjects:
+        raise ValueError(
+            'filter_safe_mails requires explicit subject_filters unless allow_all_subjects=True'
+        )
     safe_mails = []
     skipped = []
     for m in mails:
@@ -264,11 +280,20 @@ def split_bag_and_gear_attachments(safe_mails, item_meta):
     return bags, others
 
 
-def plan_equipment_slots(taken_items, item_meta, *, player_level, prefer_2h=True):
+def plan_equipment_slots(
+    taken_items,
+    item_meta,
+    *,
+    player_level,
+    prefer_2h=True,
+    max_zero_req_ilvl_delta=10,
+):
     """Build ordered [(slot, item_record), ...] for equipment slots 0..18 (WoW UI 1..19).
 
-    Defers items whose RequiredLevel > player_level. Handles dual rings (10,11),
-    dual trinkets (12,13), and 2H vs 1H+shield conflicts cleanly.
+    Defers items whose RequiredLevel > player_level, and also defers high-level quest gear
+    with RequiredLevel == 0 when ItemLevel > player_level + max_zero_req_ilvl_delta (e.g.
+    Whirlwind Axe 6975 ilvl 40 or Brutal armor 7130/7132/7133 ilvl 29-31 at Lv 10).
+    Handles dual rings (10,11), dual trinkets (12,13), and 2H vs 1H+shield conflicts cleanly.
     """
     eligible = []
     deferred = []
@@ -279,10 +304,26 @@ def plan_equipment_slots(taken_items, item_meta, *, player_level, prefer_2h=True
         if inv not in INVTYPE_TO_SLOTS or inv == 18:
             continue
         req_lv = int(info.get('required_level') or row.get('required_level') or 0)
+        ilvl = int(info.get('item_level') or row.get('item_level') or 0)
         if req_lv > int(player_level):
-            deferred.append({'entry': entry, 'name': info.get('name', str(entry)), 'required_level': req_lv, 'reason': 'level_too_low'})
+            deferred.append({
+                'entry': entry,
+                'name': info.get('name', str(entry)),
+                'required_level': req_lv,
+                'item_level': ilvl,
+                'reason': 'level_too_low',
+            })
             continue
-        score = (int(info.get('item_level') or 0), int(info.get('quality') or 0), -int(row.get('item_low_guid') or 0))
+        if req_lv == 0 and ilvl > int(player_level) + int(max_zero_req_ilvl_delta):
+            deferred.append({
+                'entry': entry,
+                'name': info.get('name', str(entry)),
+                'required_level': req_lv,
+                'item_level': ilvl,
+                'reason': 'zero_req_level_ilvl_too_high',
+            })
+            continue
+        score = (ilvl, int(info.get('quality') or 0), -int(row.get('item_low_guid') or 0))
         eligible.append((score, inv, row))
 
     # Sort best item_level/quality first.
@@ -626,7 +667,25 @@ def main():
     ap.add_argument('--run-id', required=True)
     ap.add_argument('--char-guid', required=True)
     ap.add_argument('--mailbox-entry', type=int, default=143981, help='Mailbox gameobject entry (143981=Razor Hill, 143982=Crossroads, 195556=Orgrimmar)')
-    ap.add_argument('--subject-contains', nargs='*', default=[], help='Optional case-insensitive subject substrings to include')
+    ap.add_argument(
+        '--subject-filter',
+        '--subject-contains',
+        dest='subject_filters',
+        nargs='*',
+        default=[],
+        help='Case-insensitive subject substrings required to pick up mail (mandatory unless --allow-all-subjects or --skip-mail)',
+    )
+    ap.add_argument(
+        '--allow-all-subjects',
+        action='store_true',
+        help='Explicitly opt in to picking up all cod==0 mails without a subject filter',
+    )
+    ap.add_argument(
+        '--max-zero-req-ilvl-delta',
+        type=int,
+        default=10,
+        help='Auto-defer RequiredLevel==0 gear whose ItemLevel > player_level + delta (default: 10)',
+    )
     ap.add_argument('--take-money', action='store_true', help='Also take attached money from cod==0 mails')
     ap.add_argument('--no-equip', action='store_true', help='Take mail items without auto-equipping gear (bags 19..22 still equip unless --no-equip-bags)')
     ap.add_argument('--no-equip-bags', action='store_true', help='Do not auto-equip bag items to slots 19..22')
@@ -640,6 +699,15 @@ def main():
     ap.add_argument('--skip-mail', action='store_true', help='Skip mailbox step (e.g. buy food & return to anchor)')
     ap.add_argument('--no-return', action='store_true', help='When --milestones is set, stay at last stop instead of returning to rh_anchor')
     args = ap.parse_args()
+
+    try:
+        validate_mail_pickup_args(
+            skip_mail=args.skip_mail,
+            subject_filters=args.subject_filters,
+            allow_all_subjects=args.allow_all_subjects,
+        )
+    except ValueError as exc:
+        ap.error(str(exc))
 
     extra_food = parse_extra_food_specs(args.buy_extra_food)
     milestones = None
@@ -783,7 +851,11 @@ def main():
             mb_guid, mail_list = request_mail_list(backend, char_guid, mb_entry)
             report['mailbox_guid'] = mb_guid
             report['mail_count_raw'] = mail_list['mail_count']
-            safe_mails, skipped = filter_safe_mails(mail_list['mails'], subject_filters=args.subject_contains)
+            safe_mails, skipped = filter_safe_mails(
+                mail_list['mails'],
+                subject_filters=args.subject_filters,
+                allow_all_subjects=args.allow_all_subjects,
+            )
             report['mail_skipped'] = skipped
             save()
 
@@ -824,7 +896,11 @@ def main():
                 st = safe(backend, char_guid)
                 cur_lv = int((st.get('self') or {}).get('level') or db_before.get('level') or 1)
                 equip_plan, deferred = plan_equipment_slots(
-                    taken_gear, item_meta, player_level=cur_lv, prefer_2h=not args.prefer_shield
+                    taken_gear,
+                    item_meta,
+                    player_level=cur_lv,
+                    prefer_2h=not args.prefer_shield,
+                    max_zero_req_ilvl_delta=args.max_zero_req_ilvl_delta,
                 )
                 report['deferred_equips'] = deferred
                 save()

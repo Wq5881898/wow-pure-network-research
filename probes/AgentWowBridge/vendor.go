@@ -60,3 +60,40 @@ func(b *bridge) BuyItem(ctx context.Context,r *api.BuyRequest)(*emptypb.Empty,er
  data,err:=buyPayload(r.VendorGuid,r.Item,r.VendorSlot,r.Count);if err!=nil{return nil,err}
  return b.session.SendPacket(ctx,&mod.SendPacketRequest{Opcode:0x1a2,Payload:data})
 }
+
+// CMSG_AUTOSTORE_BAG_ITEM = 0x10B (AzerothCore Opcodes.h:297, ItemPackets.cpp:108-113):
+// uint8 SourceBag, uint8 SourceSlot, uint8 DestinationBag.
+func autoStoreBagItemPayload(sourceBag, sourceSlot, destinationBag uint32) ([]byte, error) {
+	if sourceBag > 255 || sourceSlot > 255 || (destinationBag != 255 && (destinationBag < 19 || destinationBag > 22)) {
+		return nil, status.Error(codes.InvalidArgument, "valid source bag/slot (0..255) and destination bag (255 or 19..22) required")
+	}
+	return []byte{byte(sourceBag), byte(sourceSlot), byte(destinationBag)}, nil
+}
+
+func (b *bridge) AutoStoreBagItem(ctx context.Context, r *api.AutoStoreBagItemRequest) (*emptypb.Empty, error) {
+	data, err := autoStoreBagItemPayload(r.SourceBag, r.SourceSlot, r.DestinationBag)
+	if err != nil {
+		return nil, err
+	}
+	return b.session.SendPacket(ctx, &mod.SendPacketRequest{Opcode: 0x10b, Payload: data})
+}
+
+// CMSG_DESTROYITEM = 0x111 (AzerothCore Opcodes.h:303, ItemPackets.cpp:55-63):
+// uint8 Bag, uint8 Slot, uint8 Count, uint8 Data1, uint8 Data2, uint8 Data3.
+func destroyItemPayload(bag, slot, count uint32) ([]byte, error) {
+	if bag > 255 || slot > 255 || count > 255 {
+		return nil, status.Error(codes.InvalidArgument, "bag, slot and count must fit uint8")
+	}
+	if bag == 255 && slot >= 19 && slot <= 22 {
+		return nil, status.Error(codes.InvalidArgument, "destroying equipped bag slots 19..22 is blocked")
+	}
+	return []byte{byte(bag), byte(slot), byte(count), 0, 0, 0}, nil
+}
+
+func (b *bridge) DestroyItem(ctx context.Context, r *api.DestroyItemRequest) (*emptypb.Empty, error) {
+	data, err := destroyItemPayload(r.Bag, r.Slot, r.Count)
+	if err != nil {
+		return nil, err
+	}
+	return b.session.SendPacket(ctx, &mod.SendPacketRequest{Opcode: 0x111, Payload: data})
+}

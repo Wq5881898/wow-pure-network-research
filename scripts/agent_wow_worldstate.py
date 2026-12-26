@@ -1113,6 +1113,8 @@ def replay(trace, _resume=None):
                 events.append({'sequence':seq,'kind':'recovery','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             elif op in (0x1a9,0x1ab,0x1af):
                 events.append({'sequence':seq,'kind':'taxi','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
+            elif op in (0x155,0x158):
+                events.append({'sequence':seq,'kind':'homebind','opcode':op,'payload_base64':base64.b64encode(data).decode()});decoded=[]
             elif op == 0x0e2:
                 ev = {'sequence':seq,'kind':'force_run_speed_change','opcode':op,'payload_base64':base64.b64encode(data).decode()}
                 sp_guid, sp_val = _decode_force_speed_change(data, has_extra_byte=True)

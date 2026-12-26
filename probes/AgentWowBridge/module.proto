@@ -29,6 +29,8 @@ message SellRequest { uint64 vendor_guid = 1; uint64 item_guid = 2; uint32 count
 message BuyRequest { uint64 vendor_guid = 1; uint32 item = 2; uint32 vendor_slot = 3; uint32 count = 4; }
 message RepairRequest { uint64 vendor_guid = 1; uint64 item_guid = 2; }
 message EquipRequest { uint64 item_guid = 1; uint32 slot = 2; }
+message AutoStoreBagItemRequest { uint32 source_bag = 1; uint32 source_slot = 2; uint32 destination_bag = 3; }
+message DestroyItemRequest { uint32 bag = 1; uint32 slot = 2; uint32 count = 3; }
 message AmmoRequest { uint32 item = 1; }
 message TrainRequest { uint64 guid = 1; uint32 spell = 2; }
 message ShoutRequest { uint32 cast_count = 1; }
@@ -70,6 +72,8 @@ service Bridge {
  rpc TrainerList(LootRequest) returns (google.protobuf.Empty);
  rpc TrainerBuy(TrainRequest) returns (google.protobuf.Empty);
   rpc EquipItem(EquipRequest) returns (google.protobuf.Empty);
+  rpc AutoStoreBagItem(AutoStoreBagItemRequest) returns (google.protobuf.Empty);
+  rpc DestroyItem(DestroyItemRequest) returns (google.protobuf.Empty);
   rpc SetAmmo(AmmoRequest) returns (google.protobuf.Empty);
   rpc StopShoot(google.protobuf.Empty) returns (google.protobuf.Empty);
  rpc RepairItem(RepairRequest) returns (google.protobuf.Empty);
