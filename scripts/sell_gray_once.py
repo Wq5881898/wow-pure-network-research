@@ -14,19 +14,21 @@ PRICES = {4865: 5, 4867: 8, 7073: 6, 7074: 4, 7098: 6, 7099: 6, 7101: 5}
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def money(state):
+def money(state, self_guid='9'):
+    target = str(self_guid)
     fields = {}
     for event in state['event_log']:
-        if event.get('guid') == '9':
+        if event.get('guid') == target:
             fields.update(event.get('fields', {}))
     # PLAYER_FIELD_COINAGE = UNIT_END(148) + 0x3fe = 1170.
     return fields.get('1170', 0)
 
 
-def backpack_guids(state):
+def backpack_guids(state, self_guid='9'):
+    target = str(self_guid)
     fields = {}
     for event in state['event_log']:
-        if event.get('guid') == '9':
+        if event.get('guid') == target:
             fields.update(event.get('fields', {}))
     # 16 backpack slots, GUID pairs, excluding equipped and vendor buyback.
     carried = {str(fields.get(str(i), 0) | (fields.get(str(i + 1), 0) << 32))
@@ -43,7 +45,7 @@ def backpack_guids(state):
     for guid,bag in objects.items():
         owner=str(bag.get('6',0)|(bag.get('7',0)<<32))
         slots=bag.get('64')
-        if owner!='9' or not isinstance(slots,int) or not 0<=slots<=36:
+        if owner!=target or not isinstance(slots,int) or not 0<=slots<=36:
             continue
         carried.update(str(bag.get(str(66+2*i),0)|(bag.get(str(67+2*i),0)<<32))
                        for i in range(slots))

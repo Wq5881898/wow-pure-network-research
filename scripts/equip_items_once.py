@@ -117,12 +117,12 @@ def main():
     try:
         backend.open()
         state = _safe(backend, char_guid)
-        report['before'] = snapshot(state)
+        report['before'] = snapshot(state, self_guid=char_guid)
         save()
 
         for entry, slot in plan:
             state = _safe(backend, char_guid)
-            carried = backpack_guids(state)
+            carried = backpack_guids(state, self_guid=char_guid)
             candidates = [
                 o for o in state.get('visible_objects', [])
                 if o.get('entry') == entry
@@ -153,7 +153,7 @@ def main():
             while time.monotonic() < deadline:
                 time.sleep(0.2)
                 state = _safe(backend, char_guid)
-                equipped = snapshot(state)['equipped']
+                equipped = snapshot(state, self_guid=char_guid)['equipped']
                 if any(i['slot'] == slot and i['guid'] == item['guid'] for i in equipped):
                     row['confirmed'] = True
                     break
@@ -163,7 +163,7 @@ def main():
             time.sleep(0.15)
 
         time.sleep(0.5)
-        report['after'] = snapshot(_safe(backend, char_guid))
+        report['after'] = snapshot(_safe(backend, char_guid), self_guid=char_guid)
         report['status'] = 'equipped_verified'
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'

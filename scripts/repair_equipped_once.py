@@ -11,13 +11,14 @@ from agent_wow_exit_recovery import finish_session
 from sell_gray_once import money
 
 
-def snapshot(state):
+def snapshot(state, self_guid='9'):
+    target = str(self_guid)
     fields = {}
     objects = {}
     created = set()
     for event in state['event_log']:
         guid = event.get('guid')
-        if guid == '9':
+        if guid == target:
             fields.update(event.get('fields', {}))
         if guid:
             if event.get('kind') in (2, 3):
@@ -38,7 +39,7 @@ def snapshot(state):
                           'current_source': ('transmitted' if '60' in item else
                                              'creation_zero_default' if guid in created else 'unknown'),
                          'maximum_transmitted': '61' in item})
-    return {'money': money(state), 'equipped': equipped,
+    return {'money': money(state, self_guid=target), 'equipped': equipped,
             'self': {k: state['self'].get(k) for k in ('health', 'max_health', 'level', 'ghost', 'in_combat')},
             'login': state['login']}
 
