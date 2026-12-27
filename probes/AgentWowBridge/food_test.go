@@ -24,11 +24,21 @@ func TestReviewedPotionUsesItemTemplateSpell(t *testing.T) {
     if err != nil || binary.LittleEndian.Uint32(got[3:7]) != 17534 { t.Fatalf("wire %x err %v",got,err) }
 }
 
+func TestHearthstoneUsesItemTemplateSpell(t *testing.T) {
+    r := &api.FoodRequest{Entry:6948, Bag:255, Slot:23, ItemGuid:0x0102030405060708, CastCount:1}
+    got, err := foodPayload(r)
+    if err != nil || len(got) != 24 || binary.LittleEndian.Uint32(got[3:7]) != 8690 {
+        t.Fatalf("hearthstone wire %x err %v", got, err)
+    }
+    if binary.LittleEndian.Uint64(got[7:15]) != 0x0102030405060708 {
+        t.Fatalf("hearthstone item guid mismatch: %x", got[7:15])
+    }
+}
+
 func TestFoodRejectsInjectionAndInvalidPositions(t *testing.T) {
     if _,err:=foodPayload(nil); err==nil { t.Fatal("nil accepted") }
     for _,r := range []*api.FoodRequest{
         {Entry:4995,Bag:255,Slot:23,ItemGuid:1},
-        {Entry:6948,Bag:255,Slot:23,ItemGuid:1},
         {Entry:118,Bag:255,Slot:23,ItemGuid:1},
         {Entry:117,Bag:0,Slot:23,ItemGuid:1},
         {Entry:117,Bag:255,Slot:22,ItemGuid:1},

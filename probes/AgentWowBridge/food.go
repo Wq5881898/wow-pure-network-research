@@ -10,13 +10,14 @@ import (
     api "wow-research/bridge/api"
 )
 
-// Local item_template + Spell.dbc reviewed consumables and mount items.
+// Local item_template + Spell.dbc reviewed consumables, mount items and Hearthstone.
 // No caller-selected opcode, spell, glyph, cast flags, target or payload.
 var reviewedUseItemSpells = map[uint32]uint32{
     117: 433, 2681: 433, 4540: 433,
     2287: 434, 4541: 434, 4592: 434, 3770: 435, 4542: 435,
     8948: 1131, 8952: 1131, // Dried King Bolete and Roasted Quail
     13446: 17534, // Major Healing Potion
+    6948: 8690, // Hearthstone (item_template.sql entry=6948 spellid_1=8690)
     1132: 55884, 5665: 55884, 5668: 55884, 46099: 55884,
     18796: 55884, 18797: 55884, 18798: 55884,
 }

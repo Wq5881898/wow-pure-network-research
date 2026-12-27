@@ -18,6 +18,7 @@ rpc:
   learn_talent: /research.bridge.v1.Bridge/LearnTalent
   use_food: /research.bridge.v1.Bridge/UseFood
   stop_food: /research.bridge.v1.Bridge/StopFood
+  bind_innkeeper: /research.bridge.v1.Bridge/BindInnkeeper
   hamstring: /research.bridge.v1.Bridge/Hamstring
   buy_item: /research.bridge.v1.Bridge/BuyItem
   battle_shout: /research.bridge.v1.Bridge/BattleShout
@@ -112,6 +113,8 @@ packets:
   SMSG_TRANSFER_PENDING: /research.bridge.v1.Bridge/OnPacket
   SMSG_NEW_WORLD: /research.bridge.v1.Bridge/OnPacket
   SMSG_TRANSFER_ABORTED: /research.bridge.v1.Bridge/OnPacket
+  SMSG_BINDPOINTUPDATE: /research.bridge.v1.Bridge/OnPacket
+  SMSG_PLAYERBOUND: /research.bridge.v1.Bridge/OnPacket
   SMSG_QUESTUPDATE_ADD_KILL: /research.bridge.v1.Bridge/OnPacket
   SMSG_QUESTUPDATE_COMPLETE: /research.bridge.v1.Bridge/OnPacket
   SMSG_GOSSIP_MESSAGE: /research.bridge.v1.Bridge/OnPacket
