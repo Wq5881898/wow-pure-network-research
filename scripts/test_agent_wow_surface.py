@@ -686,6 +686,60 @@ class DynamicDoorGuardPathTests(unittest.TestCase):
         self.assertEqual(meta_open['door_blocks'], [])
         self.assertEqual(len(open_backend.rpc_calls), 1)
 
+    def test_slide_blocked_by_vmap_obstacle_rejects_wall_phasing(self):
+        """A steep-slope slide hitting a solid M2/WMO wall (LoS=False) must fail closed, never phase inside."""
+        # Steep 55-deg slope descending along +X (dz/dx = -tan(55 deg) ~= -1.428)
+        class _SteepSlopeTerrain:
+            def terrain_sample(self, x, y):
+                z = 150.0 - 1.428 * max(0.0, float(x))
+                # Flatten below x=12 so an unblocked slide can land cleanly
+                slope = 55.0 if float(x) < 12.0 else 10.0
+                if float(x) >= 12.0:
+                    z = 150.0 - 1.428 * 12.0
+                return {
+                    'ground_z': z,
+                    'normal_z': math.cos(math.radians(slope)),
+                    'slope_deg': slope,
+                    'liquid_z': None,
+                    'liquid_kind': None,
+                    'water_depth': 0.0,
+                }
+
+        provider = SurfaceProvider(map_id=1)
+        provider.terrain = _SteepSlopeTerrain()
+        # Mock LoS that blocks crossing x=9.0 (simulating a solid tree trunk wall hit during sliding)
+        provider.line_of_sight = lambda a, b, **_kw: not (a[0] <= 9.0 <= b[0] or b[0] <= 9.0 <= a[0])
+        solver = MotionSolver(provider)
+        pts = [{'x': 1.0, 'y': 0.0, 'z': 148.57}, {'x': 2.0, 'y': 0.0, 'z': 147.14}]
+        with self.assertRaisesRegex(ValueError, 'slide blocked by VMap obstacle'):
+            solver.solve_path([0.0, 0.0, 150.0], pts, enable_gravity=True, run_speed=7.0)
+
+        # With clear LoS, the exact same steep downhill slide succeeds and lands on flat ground below x=12.
+        provider.line_of_sight = lambda a, b, **_kw: True
+        solved = solver.solve_path([0.0, 0.0, 150.0], pts, enable_gravity=True, run_speed=7.0)
+        self.assertGreaterEqual(solved.points[-1]['x'], 12.0)
+
+        # Real-data regression for Ashenvale r3_s2 Move 102 (Kalidartree01.m2 wall at Y=-2221)
+        data_root = Path('/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data')
+        maps_dir = data_root / 'maps'
+        vmaps_dir = data_root / 'vmaps'
+        vmap_bin = Path(__file__).resolve().parents[1] / '.cache' / 'vmap_query'
+        if maps_dir.is_dir() and vmaps_dir.is_dir() and vmap_bin.is_file():
+            real_provider = SurfaceProvider(map_id=1, maps_dir=maps_dir, vmaps_dir=vmaps_dir)
+            try:
+                real_solver = MotionSolver(real_provider)
+                # Move 102 approach steps from hillside [2113.72, -2209.16, 149.77] down toward [2105.59, -2218.08, 144.94]
+                r3_pts = [
+                    {'x': 2107.20, 'y': -2213.22, 'z': 151.61},
+                    {'x': 2106.03, 'y': -2214.53, 'z': 150.29},
+                    {'x': 2105.16, 'y': -2215.89, 'z': 147.99},
+                ]
+                with self.assertRaisesRegex(ValueError, 'slide blocked by VMap obstacle'):
+                    real_solver.solve_path([2108.53, -2211.73, 152.24], r3_pts, enable_gravity=True, run_speed=7.0)
+            finally:
+                if real_provider.vmap is not None:
+                    real_provider.vmap.close()
+
 
 if __name__ == '__main__':
     unittest.main()

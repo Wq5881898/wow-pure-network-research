@@ -2377,7 +2377,8 @@ def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, c
         rem_dist = [0.0] * len(b_xyz)
         for i in range(len(b_xyz) - 2, -1, -1):
             rem_dist[i] = rem_dist[i + 1] + math.dist(b_xyz[i], b_xyz[i + 1])
-        for frac in (0.0, 0.2, 0.4, 0.6, 0.8):
+        back_fracs = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9) if validate_escape_tails else (0.0, 0.2, 0.4, 0.6, 0.8)
+        for frac in back_fracs:
             idx = min(len(b_xyz) - 2, int(len(b_xyz) * frac))
             node = b_xyz[idx]
             if math.dist(act, node) <= 2.0:
@@ -2388,6 +2389,38 @@ def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, c
                 'est_len': math.dist(act, node) + rem_dist[idx],
                 'source': f'back_node_{int(frac * 100)}',
             })
+
+    if validate_escape_tails and reviewed_returns:
+        # In repair mode (e.g. after a steep-slope fall/slide detour), also sample
+        # intermediate gentle/corridor waypoints along nearby reviewed patrol returns
+        # so multi-azimuth bypass options exist around steep hills.
+        for r_idx, item in enumerate(reviewed_returns):
+            path = [xyz(p) for p in (item.get('path') or ())]
+            if len(path) < 12:
+                continue
+            if math.dist(act, path[0]) > 220.0:
+                continue
+            rem_p = [0.0] * len(path)
+            for i in range(len(path) - 2, -1, -1):
+                rem_p[i] = rem_p[i + 1] + math.dist(path[i], path[i + 1])
+            walked = 0.0
+            last_emit = 0.0
+            for idx in range(1, len(path) - 1):
+                walked += math.dist(path[idx - 1], path[idx])
+                if walked > 140.0:
+                    break
+                if walked - last_emit < 35.0:
+                    continue
+                node = path[idx]
+                if math.dist(act, node) <= 4.0:
+                    continue
+                last_emit = walked
+                raw.append({
+                    'node': node,
+                    'tail': path[idx + 1:],
+                    'est_len': math.dist(act, node) + rem_p[idx],
+                    'source': f"reviewed_mid_{r_idx}_{idx}",
+                })
 
     cur_pts = [xyz(p) for p in ((current_escape or {}).get('points') or ())]
     if len(cur_pts) >= 24:
@@ -2418,28 +2451,32 @@ def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, c
         0 if item['in_corridor'] else 1,
         item['est_len'] - (5.0 if item['source'] == 'direct_anchor' else 0.0),
     ))
+    dedup_radius = 10.0 if validate_escape_tails else 12.0
     dedup = []
     for item in raw:
-        if any(math.dist(item['node'], prev['node']) <= 12.0 for prev in dedup):
+        if any(math.dist(item['node'], prev['node']) <= dedup_radius for prev in dedup):
             continue
         dedup.append(item)
     return dedup
+
+
+def _endpoint_projection_ok(req, proj):
+    """Mirror AgentWowNav endpointProjectionOk: strict XY (<=0.6yd) allows <=2.5yd steep-slope voxel Z."""
+    dxy = math.hypot(proj[0] - req[0], proj[1] - req[1])
+    dz = abs(proj[2] - req[2])
+    if dxy <= 0.6:
+        return dz <= 2.5
+    return math.hypot(dxy, dz) <= 1.0
 
 
 def _densify_nav_connector(backend, start, destination, raw):
     samples = (raw or {}).get('surface_samples')
     st = xyz(start)
     dst = xyz(destination)
-    s0_xy = math.hypot(samples[0][0] - st[0], samples[0][1] - st[1]) if samples else math.inf
-    s0_z_cap = 2.5 if s0_xy <= 0.15 else 2.0
-    s1_xy = math.hypot(samples[-1][0] - dst[0], samples[-1][1] - dst[1]) if samples else math.inf
-    s1_z_cap = 2.5 if s1_xy <= 0.15 else 2.0
     if (
         not samples
-        or s0_xy > 1.0
-        or abs(samples[0][2] - st[2]) > s0_z_cap
-        or s1_xy > 1.0
-        or abs(samples[-1][2] - dst[2]) > s1_z_cap
+        or not _endpoint_projection_ok(st, samples[0])
+        or not _endpoint_projection_ok(dst, samples[-1])
     ):
         raise RuntimeError('endpoint projection >1')
     waypoints = [list(p[:3]) for p in samples]
@@ -2558,6 +2595,12 @@ def _retreat_prefix_walkable(backend, origin, cand, anchor):
         return False
     if not solved.points:
         return False
+    for st in (getattr(solved, 'steep_steps', None) or ()):
+        if (st.get('source') in ('map', 'vmap')
+                and float(st.get('step_slope_deg') or 0.0) > 50.0
+                and float(st.get('surface_slope_deg') or 0.0) > 50.0
+                and float(st.get('dz') or 0.0) > 0.25):
+            return False
     end = xyz(solved.points[-1])
     goal = xyz(ch0[-1])
     if math.dist(origin[:3], goal) >= 5.0 and math.dist(origin[:3], end) < 2.0:
@@ -2728,6 +2771,15 @@ def straighten_escape(
                 nav_start = list(g[:3])
         return nav_start
 
+    repair_bounds_pad = 25.0
+    repair_back_pad = 55.0
+    if not base_valid and not in_escape_corridor([act], bounds, route_back):
+        # If a steep-slope fall/slide displaced the character slightly past the normal
+        # 25yd bounds pad, allow just enough pad (capped at 60yd) for the repair route
+        # to re-enter the verified hunting bounds / back corridor.
+        repair_bounds_pad = 60.0
+        repair_back_pad = 85.0
+
     for item in targets[:eff_max_targets]:
         if best_cand is not None and not item.get('in_corridor', True):
             break
@@ -2794,7 +2846,7 @@ def straighten_escape(
         cand = conn + tail_pts
         if not validate_escape_points(cand, act, anc):
             continue
-        if not in_escape_corridor(cand, bounds, route_back):
+        if not in_escape_corridor(cand, bounds, route_back, bounds_pad=repair_bounds_pad, back_pad=repair_back_pad):
             continue
         if not base_valid and not _retreat_prefix_walkable(backend, act, cand, anc):
             continue
@@ -5036,7 +5088,13 @@ def main():
                 if not prepared:return stopped('approach chunk has no displaced point')
                 d.setdefault('approach_exit_checks',[]).append({'cursor':b.cursor,'chunk':index+1,'proposed':xyz(chunk[-1]),'selected':prepared[-1]['source'],'reviewed_landings':len(prepared)})
             params=field_move_params(here,chunk) if is_field else {'points':chunk,'run':True}
-            reply=movement_rpc('bridge.follow_path',params);land=reply.get('result',{}).get('submittedPosition')
+            try:
+                reply=movement_rpc('bridge.follow_path',params)
+            except ValueError as exc:
+                if is_field:
+                    return stopped(f'surface_rejected:{exc}')
+                raise
+            land=reply.get('result',{}).get('submittedPosition')
             if not land:return stopped('missing_accepted_landing',reply=reply)
             actual=list(land[:3]);b.submitted_position=actual;b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
             committed=commit(chunk,reply,actual);d['moves'].append({'phase':phase,'origin':here,'points':committed,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})

@@ -82,13 +82,26 @@ def choices(back, enemy, limit=25):
     return result
 
 
+def _endpoint_projection_ok(req, proj):
+    dxy = math.hypot(proj[0] - req[0], proj[1] - req[1])
+    dz = abs(proj[2] - req[2])
+    if dxy <= 0.6:
+        return dz <= 2.5
+    return math.hypot(dxy, dz) <= 1.0
+
+
 def surface(backend, start, destination):
     raw = backend._nav(start, destination)
     samples = raw.get('surface_samples')
-    if not samples or math.dist(samples[0], start) > 1.0 or math.dist(samples[-1], destination) > 1.0:
+    if not samples or not _endpoint_projection_ok(start, samples[0]) or not _endpoint_projection_ok(destination, samples[-1]):
         raise RuntimeError('endpoint projection >1')
+    waypoints = [list(p[:3]) for p in samples]
+    while len(waypoints) > 1 and math.hypot(waypoints[0][0] - start[0], waypoints[0][1] - start[1]) < 0.05:
+        waypoints.pop(0)
+    if waypoints and math.hypot(waypoints[-1][0] - destination[0], waypoints[-1][1] - destination[1]) < 0.05:
+        waypoints[-1] = list(destination[:3])
     path = [dict(zip(('x', 'y', 'z'), start))] + backend._densify(
-        dict(raw, waypoints=samples), start, slope_tolerance=0.7
+        dict(raw, waypoints=waypoints), start, slope_tolerance=0.7
     )
     here = start
     for chunk in _chunks(path, start):

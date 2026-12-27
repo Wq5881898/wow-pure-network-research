@@ -3051,6 +3051,173 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertGreater(nav_close_idx, finish_idx)
         self.assertGreater(surf_close_idx, finish_idx)
 
+    def test_retreat_prefix_rejects_steep_climb_and_repair_targets_cover_corridor(self):
+        """Ensure _retreat_prefix_walkable rejects >50deg uphill climbs and repair mode expands targets."""
+        anchor = [2338.0, -2540.0, 102.428]
+        origin = [2113.7, -2209.2, 149.8]
+        # Build a 400yd route_back so denser repair sampling produces more nodes than normal mode
+        back = [[2037.8 + (anchor[0] - 2037.8) * i / 40, -2313.7 + (anchor[1] - -2313.7) * i / 40, 102.4] for i in range(41)]
+        norm_targets = worker.escape_shortcut_targets(origin, anchor, back, [], validate_escape_tails=False)
+        repair_targets = worker.escape_shortcut_targets(origin, anchor, back, [], validate_escape_tails=True)
+        self.assertGreater(len(repair_targets), len(norm_targets))
+
+        # _retreat_prefix_walkable must reject candidates whose opening chunk hits >50deg uphill steep_steps
+        class _SteepUphillSolver:
+            def solve_path(self, orig, pts, **_kw):
+                return types.SimpleNamespace(
+                    points=list(pts),
+                    steep_steps=[{'index': 1, 'source': 'map', 'step_slope_deg': 54.0, 'surface_slope_deg': 55.0, 'dz': 0.6}],
+                )
+
+        cand = [dict(zip(('x', 'y', 'z'), p)) for p in [origin, [2150.0, -2250.0, 130.0], anchor]]
+        bk_steep = types.SimpleNamespace(surface_solver=_SteepUphillSolver(), allow_swim=False)
+        self.assertFalse(worker._retreat_prefix_walkable(bk_steep, origin, cand, anchor))
+
+        # _endpoint_projection_ok mirrors C++ nav gate: strict XY (<=0.6) allows <=2.5yd Z; >0.6 keeps 1.0yd 3D.
+        self.assertTrue(worker._endpoint_projection_ok([0, 0, 100.0], [0.0, 0.0, 102.14]))
+        self.assertTrue(worker._endpoint_projection_ok([0, 0, 100.0], [0.55, 0.0, 102.45]))
+        self.assertFalse(worker._endpoint_projection_ok([0, 0, 100.0], [0.0, 0.0, 102.60]))
+        self.assertFalse(worker._endpoint_projection_ok([0, 0, 100.0], [0.7, 0.0, 100.8]))
+        self.assertFalse(worker._endpoint_projection_ok([0, 0, 100.0], [1.05, 0.0, 100.0]))
+
+    def test_ashenvale_r3_s1_steep_voxel_and_r3_s2_retreat_replan_offline(self):
+        """100% offline reproduction on real Ashenvale nav/maps/vmaps for r3_s1 & r3_s2 field coordinates."""
+        import os
+        import agent_wow_observed_nav as obs_nav
+        from agent_wow_surface import MotionSolver, SurfaceProvider
+
+        nav_bin = ROOT / '.cache/region_nav_resident'
+        data_root = Path('/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data')
+        mmaps = data_root / 'mmaps'
+        maps_dir = data_root / 'maps'
+        vmaps_dir = data_root / 'vmaps'
+        vmap_bin = ROOT / '.cache/vmap_query'
+        plan_path = ROOT / 'data/stages/27_30_ashenvale_splintertree_5yd.json'
+        if not (nav_bin.is_file() and mmaps.is_dir() and maps_dir.is_dir() and vmaps_dir.is_dir() and vmap_bin.is_file() and plan_path.is_file()):
+            self.skipTest('real Ashenvale nav/maps/vmaps assets not present')
+
+        spec = json.loads(plan_path.read_text(encoding='utf-8'))
+        anchor = list((spec.get('base') or {}).get('back')[-1][:3])
+        route_back = list((spec.get('base') or {}).get('back') or [])
+        reviewed = worker.build_reviewed_node_returns(spec)
+        bounds = spec.get('bounds')
+
+        old_ab = os.environ.get('AGENT_WOW_NAV_CORRIDOR_AB')
+        os.environ['AGENT_WOW_NAV_CORRIDOR_AB'] = '1'
+        sp = SurfaceProvider(map_id=1, maps_dir=maps_dir, vmaps_dir=vmaps_dir)
+        solver = MotionSolver(sp)
+        st_idle = {
+            'self': {'guid': '14', 'level': 27, 'health': 1009, 'max_health': 1009, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [],
+            'event_log': [],
+        }
+
+        class _RealOfflineBackend:
+            allow_swim = False
+            run_speed = 7.0
+            def __init__(self):
+                self.cursor = 0
+                self.surface_solver = solver
+                self._densify = session.PureNetworkBackend._densify
+                self.state = st_idle
+                self._nav = None
+            def drain(self):
+                return st_idle
+            def stream_now(self):
+                return 1000.0
+
+        bk = _RealOfflineBackend()
+        nav = obs_nav.ObservedNav(bk, nav_bin, mmaps, lambda *_a, **_kw: None, persistent=True)
+        bk._nav = nav
+        try:
+            self.assertTrue(nav.warm(anchor))
+            # 1) r3_s1 steep slope [2025.2241, -2304.5544, 105.098755] (Recast voxel dz=+1.175yd, dxy~=0):
+            #    Direct nav query to spot:19 (both forward and reverse) MUST now pass under CORRIDOR_AB=1!
+            s1_pos = [2025.2241, -2304.5544, 105.098755]
+            spot19 = [1987.47, -2286.07, 95.3688]
+            fwd = nav(s1_pos, spot19)
+            rev = nav(spot19, s1_pos)
+            self.assertEqual(fwd.get('status'), 'PASS')
+            self.assertEqual(rev.get('status'), 'PASS')
+
+            # 2) r3_s1 & r3_s2 Ashenvale hillside positions MUST all replan a verified walkable retreat route
+            #    via straighten_escape(..., force_repair=True) backed by real MotionSolver.solve_path().
+            hillside_cases = [
+                ('r3_s1_steep_slope', s1_pos),
+                ('r3_s2_move101_hilltop', [2113.7185, -2209.1553, 149.77354]),
+                ('r3_s2_move100_ridge', [2118.31, -2210.93, 144.47]),
+                ('r3_s2_move99_midslope', [2124.516, -2217.6904, 135.07303]),
+            ]
+            for label, pos in hillside_cases:
+                broken_esc = {
+                    'origin': list(pos),
+                    'points': [dict(zip(('x', 'y', 'z'), pos)), dict(zip(('x', 'y', 'z'), anchor))],
+                    'safe_anchor': list(anchor),
+                    'source': 'broken_for_repair',
+                }
+                rebound, info = worker.straighten_escape(
+                    escape=broken_esc,
+                    actual=pos,
+                    anchor=anchor,
+                    bounds=bounds,
+                    route_back=route_back,
+                    reviewed_returns=reviewed,
+                    state=st_idle,
+                    hostile=set(),
+                    self_guid='14',
+                    now=1000.0,
+                    backend=bk,
+                    emergency=False,
+                    use_emergency_nav=True,
+                    max_targets=12,
+                    wall_budget=4.0,
+                    query_timeout=0.8,
+                    force_repair=True,
+                )
+                self.assertIsNotNone(info, f'{label} failed to replan verified route')
+                self.assertTrue(worker.validate_escape_points(rebound['points'], pos, anchor), f'{label} invalid escape')
+                self.assertTrue(worker._retreat_prefix_walkable(bk, pos, rebound['points'], anchor), f'{label} prefix not walkable')
+
+            # 3) r3_s2 sealed Kalidartree01.m2 hollow interior [2108.325, -2233.583, 123.37723]:
+            #    Detour navmesh is a disconnected island; straighten_escape MUST fail closed (never fabricate wall-clip chord).
+            trapped = [2108.325, -2233.583, 123.37723]
+            trapped_esc = {
+                'origin': list(trapped),
+                'points': [dict(zip(('x', 'y', 'z'), trapped)), dict(zip(('x', 'y', 'z'), anchor))],
+                'safe_anchor': list(anchor),
+                'source': 'trapped_hollow',
+            }
+            _, trapped_info = worker.straighten_escape(
+                escape=trapped_esc,
+                actual=trapped,
+                anchor=anchor,
+                bounds=bounds,
+                route_back=route_back,
+                reviewed_returns=reviewed,
+                state=st_idle,
+                hostile=set(),
+                self_guid='14',
+                now=1000.0,
+                backend=bk,
+                emergency=False,
+                use_emergency_nav=True,
+                max_targets=12,
+                wall_budget=2.5,
+                query_timeout=0.5,
+                force_repair=True,
+            )
+            self.assertIsNone(trapped_info)
+        finally:
+            nav.close()
+            if sp.vmap is not None:
+                sp.vmap.close()
+            if old_ab is None:
+                os.environ.pop('AGENT_WOW_NAV_CORRIDOR_AB', None)
+            else:
+                os.environ['AGENT_WOW_NAV_CORRIDOR_AB'] = old_ab
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -44,6 +44,18 @@ static bool fixCorridor(std::vector<dtPolyRef>& path, const dtPolyRef* visited, 
     return true;
 }
 
+// Steep walkable slopes (35-49 deg) can have Recast coarse-voxel Z float
+// 1.0-2.3 yd above/below real .map terrain at the exact same XY (dxy ~= 0).
+// Keep horizontal projection strictly bounded (dxy <= 0.6 yd) when permitting
+// steep-slope vertical voxel offset (|dz| <= 2.5 yd), and preserve the strict
+// 1.0 yd 3D gate whenever horizontal projection shifts beyond 0.6 yd.
+static bool endpointProjectionOk(const float* req, const float* proj) {
+    const float dxy = std::hypot(req[0] - proj[0], req[2] - proj[2]);
+    const float dz = std::abs(req[1] - proj[1]);
+    if (dxy <= 0.6f) return dz <= 2.5f;
+    return std::hypot(dxy, dz) <= 1.f;
+}
+
 int main(int argc, char** argv) {
     try {
         if(argc==2 && std::strcmp(argv[1],"--corridor-self-test")==0) {
@@ -57,6 +69,12 @@ int main(int argc, char** argv) {
             dtPolyRef overflow[]{1,9000,9001};auto original=large;
             if(fixCorridor(large,overflow,3)||large!=original)
                 throw std::runtime_error("capacity rejection test failed");
+            float z0[3]{0,0,0}, steepOk[3]{0,2.14f,0}, steepEdge[3]{0.55f,2.45f,0},
+                  overhangBad[3]{0,2.6f,0}, wallShiftBad[3]{0.7f,0.8f,0}, farHorizBad[3]{1.05f,0,0};
+            if(!endpointProjectionOk(z0,steepOk) || !endpointProjectionOk(z0,steepEdge)
+               || endpointProjectionOk(z0,overhangBad) || endpointProjectionOk(z0,wallShiftBad)
+               || endpointProjectionOk(z0,farHorizBad))
+                throw std::runtime_error("endpoint projection gate self-test failed");
             std::puts("corridor self-test PASS: merge, disjoint refs, capacity");return 0;
         }
         if (argc != 9) throw std::runtime_error("usage: nav <mmaps-directory> <map-id> <x y z> <x y z>");
@@ -102,9 +120,7 @@ int main(int argc, char** argv) {
         dtPolyRef ra=0, rb=0;
         if (dtStatusFailed(query->findNearestPoly(a,ext,&filter,&ra,pa)) || dtStatusFailed(query->findNearestPoly(b,ext,&filter,&rb,pb)) || !ra || !rb) throw std::runtime_error("no endpoint polygon");
         if(std::getenv("AGENT_WOW_NAV_CORRIDOR_AB")) {
-            auto distance=[](const float* x,const float* y){return std::sqrt(
-                (x[0]-y[0])*(x[0]-y[0])+(x[1]-y[1])*(x[1]-y[1])+(x[2]-y[2])*(x[2]-y[2]));};
-            if(distance(a,pa)>1.f || distance(b,pb)>1.f)
+            if(!endpointProjectionOk(a,pa) || !endpointProjectionOk(b,pb))
                 throw std::runtime_error("experimental endpoint projection exceeds 1 yard; arrival not authorized");
         }
         dtPolyRef polygons[4096]; int n=0;
@@ -218,7 +234,7 @@ int main(int argc, char** argv) {
                 surface.insert(surface.end(),current,current+3);
             }
         }
-        if(updateCorridor && (std::hypot(current[0]-b[0],current[2]-b[2])>1.f || std::abs(current[1]-b[1])>1.f))
+        if(updateCorridor && !endpointProjectionOk(b, current))
             throw std::runtime_error("experimental sampled endpoint differs from request; arrival not authorized");
         std::printf("{\"status\":\"PASS\",\"map\":%d,\"loaded_tiles\":%d,\"missing_tiles\":%d,\"path_polygons\":%d,\"waypoints\":[",map,loaded,missing,n);
         for (int i=0;i<count;++i) std::printf("%s[%.5f,%.5f,%.5f]",i?",":"",pts[3*i+2],pts[3*i],pts[3*i+1]);

@@ -325,7 +325,7 @@ class SurfaceProvider:
         `ignore_m2=True` maps to VMAP::ModelIgnoreFlags::M2 for Blizzlike open-world
         spell LoS (WorldConfig.cpp:536-537); default `False` checks all geometry.
         """
-        if self.vmap is None:
+        if self.vmap is None or not callable(getattr(self.vmap, 'line_of_sight', None)):
             return None
         sx, sy, sz = float(start[0]), float(start[1]), float(start[2]) + float(eye_height)
         ex, ey, ez = float(end[0]), float(end[1]), float(end[2]) + float(target_height)
@@ -876,6 +876,18 @@ class MotionSolver:
                                     ground_z=t_slide['ground_z'], liquid_z=t_slide['liquid_z'],
                                     liquid_kind=t_slide['liquid_kind'], water_depth=t_slide['water_depth'],
                                 )
+                        # Real WoW 3.3.5a client collides with solid M2/WMO walls (e.g. hollow giant
+                        # tree trunks/rocks) during steep-slope slides; never phase through a VMap wall
+                        # into a sealed interior disconnected from the navmesh.
+                        if (step_xy > 0.05
+                                and self.surface.line_of_sight(
+                                    (cur_x, cur_y, cur_z),
+                                    (next_x, next_y, next_z),
+                                    eye_height=1.0,
+                                    target_height=1.0,
+                                    ignore_m2=False,
+                                ) is False):
+                            raise ValueError('slide blocked by VMap obstacle')
                         if prev_slide_z - next_z > 2.6:
                             # Slid off the edge of a steep cliff/rock: advance along downhill and resume gravity free-fall.
                             slid_off_ledge = True
