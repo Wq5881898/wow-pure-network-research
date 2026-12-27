@@ -2690,6 +2690,158 @@ class ReusableRectangleTests(unittest.TestCase):
             )
         self.assertIn('safe65_dot_settle_timeout', str(ctx_to.exception))
 
+    def test_vertical_return_seam_from_reversed_fall_is_repaired_by_straighten_escape_and_field_leash(self):
+        """Reproduce ora_ashenvale_lv27_30_20261228_r1_s3 Move 59 reversed fall seam (dxy=0, dz=0.6275yd)."""
+        # 1) Verify the Ashenvale stage's own base.back has zero vertical return seams.
+        ash_stage = json.loads((ROOT / 'data/stages/27_30_ashenvale_splintertree_5yd.json').read_text(encoding='utf-8'))
+        ash_back = ash_stage['base']['back']
+        self.assertTrue(
+            worker.validate_escape_points(
+                [dict(zip(('x', 'y', 'z'), p)) for p in ash_back],
+                ash_back[0],
+                ash_stage['base']['login_anchor'],
+            )
+        )
+
+        # 2) Build a straight, non-crooked escape route that contains the exact reversed
+        #    Move 59 vertical-only ledge landing seam (dxy=0.0, dz=+0.627548 > MAX_VERTICAL_SEAM=0.55).
+        start = [2097.658, -2076.1978, 109.57989]
+        seam_lo = [2083.87197, -2089.49577, 118.261949]
+        seam_hi = [2083.87197, -2089.49577, 118.889497]
+        goal = [2071.3999, -2290.6001, 107.4682]
+        anchor = [2071.3999, -2330.6001, 102.42808]
+        bounds = [1940.0, 2235.0, -2365.0, -1940.0]
+
+        def line_pts(a, b, step=3.0):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [[a[j] + (b[j] - a[j]) * i / n for j in range(3)] for i in range(n + 1)]
+
+        route_back = line_pts(goal, anchor)
+        broken_raw = (
+            line_pts(start, seam_lo)
+            + [seam_hi]
+            + line_pts(seam_hi, goal)[1:]
+            + route_back[1:]
+        )
+        broken_escape = {
+            'origin': list(start),
+            'points': [dict(zip(('x', 'y', 'z'), p)) for p in broken_raw],
+            'safe_anchor': list(anchor),
+            'source': 'accepted movement prefix reversed onto prepared escape',
+        }
+        # Confirm it fails return_chunks with the exact ValueError before repair.
+        self.assertFalse(worker.validate_escape_points(broken_escape['points'], start, anchor))
+        with self.assertRaisesRegex(ValueError, 'unsupported vertical return seam'):
+            worker.return_chunks(broken_escape['points'], start, anchor, max_segment=12, max_total=30)
+
+        class FakeRepairNav:
+            persistent = True
+            def reset(self):
+                pass
+            def query_escape(self, a, b, *, timeout=0.25):
+                # Reproduce exact Ashenvale hillside MMAP voxel Z offset at [2097.66, -2076.2, 109.58]
+                # (dxy=0.0001 yd, dz=+1.3978 yd > 1.0 yd) to verify _densify_nav_connector accepts it
+                # without creating a synthetic vertical-only seam at path[0]->path[1].
+                samples = line_pts(a, b)
+                samples[0] = [a[0] - 0.00009, a[1] + 0.00005, a[2] + 1.39781]
+                return {'status': 'PASS', 'surface_samples': samples}
+            def __call__(self, a, b):
+                return self.query_escape(a, b)
+
+        st_idle = {
+            'self': {'guid': '14', 'level': 27, 'health': 1009, 'max_health': 1009, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [],
+            'event_log': [],
+        }
+        bk = types.SimpleNamespace(_nav=FakeRepairNav(), _densify=session.PureNetworkBackend._densify)
+        # Even out-of-combat and without a 15yd length reduction, straighten_escape MUST repair an invalid escape.
+        rebound, info = worker.straighten_escape(
+            escape=broken_escape,
+            actual=start,
+            anchor=anchor,
+            bounds=bounds,
+            route_back=route_back,
+            reviewed_returns=[{'node': goal, 'path': route_back, 'source': 'reviewed_goal_return'}],
+            state=st_idle,
+            hostile=set(),
+            self_guid='14',
+            now=1000,
+            backend=bk,
+            emergency=False,
+        )
+        self.assertIsNotNone(info)
+        self.assertTrue(info['repaired_invalid_escape'])
+        self.assertEqual(info['mode'], 'repair')
+        self.assertTrue(info['source'].startswith('repair_'))
+        self.assertTrue(worker.validate_escape_points(rebound['points'], start, anchor))
+        chunks = worker.return_chunks(rebound['points'], start, anchor, max_segment=12, max_total=30)
+        self.assertGreaterEqual(len(chunks), 1)
+        self.assertLessEqual(math.dist(worker.xyz(chunks[-1][-1]), anchor), 0.1)
+
+        # 3) execute_field_leash_retreat_and_resume invokes repair_escape_fn when escape has a vertical seam.
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure('fixture_ashenvale_seam', ROOT / 'data/stages/27_30_ashenvale_splintertree_5yd.json', char_guid='14')
+        pos_box = {'pos': list(start)}
+        esc_box = {'esc': broken_escape}
+        repaired_calls = []
+        t_now = [0.0]
+
+        def _repair_cb(st_arg, here_arg):
+            repaired_calls.append(list(here_arg))
+            r_esc, r_info = worker.straighten_escape(
+                escape=esc_box['esc'],
+                actual=here_arg,
+                anchor=anchor,
+                bounds=bounds,
+                route_back=route_back,
+                reviewed_returns=[{'node': goal, 'path': route_back, 'source': 'reviewed_goal_return'}],
+                state=st_arg,
+                hostile=set(),
+                self_guid='14',
+                now=1000,
+                backend=bk,
+                emergency=False,
+            )
+            if r_info:
+                esc_box['esc'] = r_esc
+
+        def _fake_rpc(method, params):
+            if method == 'bridge.follow_path':
+                end_pt = params['points'][-1]
+                return {'result': {'submittedPosition': [end_pt['x'], end_pt['y'], end_pt['z'], 0.0]}}
+            return {'result': {'ok': True}}
+
+        resumed, rec = worker.execute_field_leash_retreat_and_resume(
+            reason='bounded patrol without a confirmed kill',
+            kills_so_far=12,
+            anchor=anchor,
+            self_guid='14',
+            hostile=set(),
+            deadline=1000.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos_box['pos'],
+            set_pos=lambda p: pos_box.__setitem__('pos', list(p[:3])),
+            get_escape=lambda: esc_box['esc'],
+            set_escape=lambda e: esc_box.__setitem__('esc', e),
+            drain_fn=lambda: st_idle,
+            rpc_fn=_fake_rpc,
+            stream_now_fn=lambda: 1000,
+            wait_recovery_fn=lambda *_a, **_kw: ('ready', {}),
+            return_to_bounds_fn=lambda: True,
+            inside_fn=lambda _p: True,
+            repair_escape_fn=_repair_cb,
+            clock=lambda: t_now[0],
+            wall_clock=lambda: t_now[0],
+            sleep=lambda s: t_now.__setitem__(0, t_now[0] + float(s)),
+        )
+        self.assertTrue(resumed)
+        self.assertEqual(len(repaired_calls), 1)
+        self.assertGreaterEqual(rec['chunks_retreated'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

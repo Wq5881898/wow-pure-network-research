@@ -2349,7 +2349,7 @@ def _straight_segment_in_corridor(a, b, bounds, route_back):
     return in_escape_corridor(samples, bounds, route_back, bounds_pad=10.0, back_pad=30.0)
 
 
-def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, current_escape=None, *, max_direct_yards=450.0, bounds=None):
+def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, current_escape=None, *, max_direct_yards=450.0, min_direct_yards=2.0, validate_escape_tails=False, bounds=None):
     """Build prioritized, deduplicated targets for straightening an escape route to anchor.
 
     When `bounds` is provided, targets whose straight connector stays inside the
@@ -2361,7 +2361,7 @@ def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, c
     anc = xyz(anchor)
     raw = []
     d_anc = math.dist(act, anc)
-    if 2.0 < d_anc <= max_direct_yards:
+    if float(min_direct_yards) < d_anc <= max_direct_yards:
         raw.append({'node': anc, 'tail': [], 'est_len': d_anc, 'source': 'direct_anchor'})
 
     for item in reviewed_returns or ():
@@ -2400,9 +2400,12 @@ def escape_shortcut_targets(actual, anchor, route_back, reviewed_returns=None, c
             node = cur_pts[idx]
             if math.dist(act, node) <= 8.0 or math.dist(node, anc) >= d_anc:
                 continue
+            tail_xyz = cur_pts[idx + 1:]
+            if validate_escape_tails and not validate_escape_points(points([node] + tail_xyz), node, anc):
+                continue
             raw.append({
                 'node': node,
-                'tail': cur_pts[idx + 1:],
+                'tail': tail_xyz,
                 'est_len': math.dist(act, node) + rem_cur[idx],
                 'source': f'escape_bypass_{int(frac * 100)}',
             })
@@ -2427,11 +2430,24 @@ def _densify_nav_connector(backend, start, destination, raw):
     samples = (raw or {}).get('surface_samples')
     st = xyz(start)
     dst = xyz(destination)
-    if not samples or math.dist(samples[0], st) > 1.0 or math.dist(samples[-1], dst) > 1.0:
+    if (
+        not samples
+        or math.hypot(samples[0][0] - st[0], samples[0][1] - st[1]) > 1.0
+        or abs(samples[0][2] - st[2]) > 2.0
+        or math.hypot(samples[-1][0] - dst[0], samples[-1][1] - dst[1]) > 1.0
+        or abs(samples[-1][2] - dst[2]) > 2.0
+    ):
         raise RuntimeError('endpoint projection >1')
+    waypoints = [list(p[:3]) for p in samples]
+    # Replace XY-coincident Detour voxel endpoints with the live ground-snapped start/destination
+    # so densification never emits a synthetic vertical-only seam (dxy < 0.001, |dz| > 0.55).
+    while len(waypoints) > 1 and math.hypot(waypoints[0][0] - st[0], waypoints[0][1] - st[1]) < 0.05:
+        waypoints.pop(0)
+    if waypoints and math.hypot(waypoints[-1][0] - dst[0], waypoints[-1][1] - dst[1]) < 0.05:
+        waypoints[-1] = list(dst)
     densify_fn = getattr(backend, '_densify', session.PureNetworkBackend._densify)
     path = [dict(zip(('x', 'y', 'z'), st))] + densify_fn(
-        dict(raw, waypoints=samples), st, slope_tolerance=0.7
+        dict(raw, waypoints=waypoints), st, slope_tolerance=0.7
     )
     end_gap = math.dist(xyz(path[-1]), dst)
     if 0.05 < end_gap <= 0.35 and abs(xyz(path[-1])[2] - dst[2]) <= 0.35:
@@ -2537,7 +2553,8 @@ def straighten_escape(
         return escape, None
     act = xyz(actual)
     anc = xyz(anchor)
-    if math.dist(act, anc) <= 15.0:
+    base_valid = validate_escape_points(escape['points'], act, anc)
+    if base_valid and math.dist(act, anc) <= 15.0:
         return escape, None
     nav = getattr(backend, '_nav', None)
     if nav is None:
@@ -2548,11 +2565,16 @@ def straighten_escape(
     base_score, base_detail = score_escape_candidate(
         escape['points'], act, anc, state, hostile, self_guid, now, emergency=emergency
     )
-    targets = escape_shortcut_targets(act, anc, route_back, reviewed_returns, escape, bounds=bounds)
+    targets = escape_shortcut_targets(
+        act, anc, route_back, reviewed_returns, escape,
+        bounds=bounds,
+        min_direct_yards=0.1 if not base_valid else 2.0,
+        validate_escape_tails=not base_valid,
+    )
     if not targets:
         return escape, None
 
-    best_score = base_score
+    best_score = base_score if base_valid else None
     best_detail = base_detail
     best_cand = None
     best_target = None
@@ -2627,7 +2649,7 @@ def straighten_escape(
         cand_score, cand_detail = score_escape_candidate(
             cand, act, anc, state, hostile, self_guid, now, emergency=emergency
         )
-        if cand_score < best_score:
+        if best_score is None or cand_score < best_score:
             best_score = cand_score
             best_detail = cand_detail
             best_cand = cand
@@ -2642,14 +2664,14 @@ def straighten_escape(
     if best_cand is None:
         return escape, None
     # Avoid negligible churn when both routes are already clean and straight.
-    if (not emergency
+    if (base_valid and not emergency
             and base_detail['sharp_turns'] == 0 and best_detail['sharp_turns'] == 0
             and base_detail['high_level_adds'] == best_detail['high_level_adds']
             and base_detail['new_hostile_adds'] == best_detail['new_hostile_adds']
             and best_detail['length'] > base_detail['length'] - 15.0):
         return escape, None
 
-    src_prefix = 'emergency_' if emergency else 'straight_'
+    src_prefix = 'repair_' if not base_valid else ('emergency_' if emergency else 'straight_')
     src = src_prefix + best_target['source']
     rebound = {
         **escape,
@@ -2659,7 +2681,8 @@ def straighten_escape(
         'source': src,
     }
     info = {
-        'mode': 'emergency' if emergency else 'proactive',
+        'mode': 'repair' if not base_valid else ('emergency' if emergency else 'proactive'),
+        'repaired_invalid_escape': not base_valid,
         'source': src,
         'node': list(best_target['node'][:3]),
         'origin': act,
@@ -3160,6 +3183,7 @@ def execute_field_leash_retreat_and_resume(
     incoming_handoff_fn=None,
     fallback_anchor_resume_fn=None,
     record_move_fn=None,
+    repair_escape_fn=None,
     max_level_delta=None,
     max_defend_delta=None,
     target_hp_ratio=0.75,
@@ -3292,6 +3316,13 @@ def execute_field_leash_retreat_and_resume(
             if not escape:
                 rec['reached_anchor'] = math.dist(here, anchor[:3]) <= 0.25
                 break
+            if (repair_escape_fn is not None
+                    and not validate_escape_points(escape.get('points') or [], here, escape['safe_anchor'])):
+                repair_escape_fn(cur_state, here)
+                escape = get_escape()
+                if not escape:
+                    rec['reached_anchor'] = math.dist(here, anchor[:3]) <= 0.25
+                    break
             if (needs_hamstring_chunk_fn is not None
                     and ((cur_state or {}).get('self') or {}).get('in_combat') is True
                     and needs_hamstring_chunk_fn(cur_state, here)):
@@ -4952,10 +4983,11 @@ def main():
                 escape=dict(escape,origin=here_prune,points=pruned_ps,source='retreat_self_loop_pruned')
                 b._escape_route=b.travel_return_route=escape
                 d.setdefault('escape_compactions',[]).append({'mode':'retreat_prune','source':'retreat_self_loop_pruned','before_len':before_n,'after_len':len(pruned_ps),'trimmed':before_n-len(pruned_ps),'origin':here_prune,'cursor':b.cursor,'epoch':time.time()})
-        if not reverse_peel and not P.get('return_only') and math.dist(b.submitted_position[:3],escape['safe_anchor'])>15.0:
-            here_now=list(b.submitted_position[:3])
+        here_now=list(b.submitted_position[:3])
+        escape_valid=validate_escape_points(escape['points'],here_now,escape['safe_anchor'])
+        if not P.get('return_only') and ((not escape_valid) or (not reverse_peel and math.dist(here_now,escape['safe_anchor'])>15.0)):
             geom=escape_geometry_metrics(escape['points'],here_now,escape['safe_anchor'])
-            if geom['crooked'] or geom['bloated'] or (geom['straight']>=40.0 and geom['length']>geom['straight']*1.22+20.0):
+            if (not escape_valid) or geom['crooked'] or geom['bloated'] or (geom['straight']>=40.0 and geom['length']>geom['straight']*1.22+20.0):
                 in_c=cur_state['self'].get('in_combat') is not False or bool(active_attackers(cur_state,self_guid))
                 try:
                     rebound,info=straighten_escape(
@@ -4972,9 +5004,9 @@ def main():
                         backend=b,
                         emergency=in_c,
                         use_emergency_nav=True,
-                        max_targets=8,
-                        wall_budget=0.40 if in_c else 0.80,
-                        query_timeout=0.22 if in_c else 0.40,
+                        max_targets=12 if not escape_valid else 8,
+                        wall_budget=(1.20 if in_c else 2.50) if not escape_valid else (0.40 if in_c else 0.80),
+                        query_timeout=(0.45 if in_c else 0.80) if not escape_valid else (0.22 if in_c else 0.40),
                     )
                     if info:
                         escape=rebound;b._escape_route=b.travel_return_route=escape
@@ -5865,10 +5897,13 @@ def main():
         def scan(s,pos):return scan_candidates(s,pos,b.stream_now(),excluded,retry_at,time.monotonic())
         def refresh_escape_shortcut(st, actual, *, force=False, wall_budget=None):
             nonlocal escape, last_nav_compact_move
-            if not (escape and healthy_search(st) and math.dist(actual, anchor) > 15.0):
+            if not (escape and healthy_search(st)):
+                return False
+            escape_valid = validate_escape_points(escape.get('points') or [], actual, anchor)
+            if escape_valid and math.dist(actual, anchor) <= 15.0:
                 return False
             geom = escape_geometry_metrics(escape['points'], actual, anchor)
-            if not force:
+            if not force and escape_valid:
                 if not geom['needs_straightening']:
                     return False
                 min_gap = max(8, int(P.get('escape_compact_min_gap', 8)))
@@ -5876,6 +5911,8 @@ def main():
                     return False
             last_nav_compact_move = len(d['moves'])
             budget = min(0.35, float(P.get('escape_compact_wall_budget', 0.35))) if wall_budget is None else float(wall_budget)
+            if not escape_valid:
+                budget = max(budget, 0.80)
             rebound, info = straighten_escape(
                 escape=escape,
                 actual=actual,
@@ -5889,9 +5926,9 @@ def main():
                 now=b.stream_now(),
                 backend=b,
                 emergency=False,
-                max_targets=5,
+                max_targets=8 if not escape_valid else 5,
                 wall_budget=budget,
-                query_timeout=min(0.25, budget),
+                query_timeout=min(0.40 if not escape_valid else 0.25, budget),
             )
             if info:
                 escape = rebound
@@ -6455,6 +6492,36 @@ def main():
                     b._escape_route=b.travel_return_route=escape
                 def _rec_move_fl(phase_name,origin_pt,ch,act):
                     d['moves'].append({'phase':phase_name,'origin':origin_pt,'points':ch,'actual':act,'run':True,'cursor':b.cursor,'epoch':time.time()})
+                def _repair_escape_fl(st_r,cur_r):
+                    nonlocal escape
+                    if not escape or not escape.get('points'):
+                        return
+                    in_c_r = ((st_r or {}).get('self') or {}).get('in_combat') is not False or bool(active_attackers(st_r, self_guid))
+                    try:
+                        rebound_r, info_r = straighten_escape(
+                            escape=escape,
+                            actual=cur_r,
+                            anchor=escape['safe_anchor'],
+                            bounds=active_bounds_rects() or P.get('bounds'),
+                            route_back=route.get('back') or [],
+                            reviewed_returns=reviewed_node_returns,
+                            state=st_r,
+                            hostile=hostile,
+                            self_guid=self_guid,
+                            now=b.stream_now(),
+                            backend=b,
+                            emergency=in_c_r,
+                            use_emergency_nav=True,
+                            max_targets=12,
+                            wall_budget=1.20 if in_c_r else 2.50,
+                            query_timeout=0.45 if in_c_r else 0.80,
+                        )
+                        if info_r:
+                            escape = rebound_r
+                            b._escape_route = b.travel_return_route = escape
+                            d.setdefault('emergency_escape_replans', []).append({**info_r, 'cursor': b.cursor, 'epoch': time.time()})
+                    except Exception as exc_r:
+                        d.setdefault('emergency_escape_replans', []).append({'status': 'field_leash_repair_failed', 'reason': repr(exc_r), 'cursor': b.cursor, 'epoch': time.time()})
                 resumed,rec=execute_field_leash_retreat_and_resume(
                     reason=stop_reason,
                     kills_so_far=kills,
@@ -6481,6 +6548,7 @@ def main():
                     fallback_anchor_resume_fn=(None if strict_field_leash and not (continuous_jadefire and resume_enabled)
                                                else _run_anchor_resume),
                     record_move_fn=_rec_move_fl,
+                    repair_escape_fn=_repair_escape_fl,
                     max_level_delta=max_target_level_delta(),
                     max_defend_delta=max_defend_level_delta(),
                     target_hp_ratio=1.0 if jadefire_field_only else search_hp_ratio(),
