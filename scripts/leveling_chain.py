@@ -36,6 +36,7 @@ if str(ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(ROOT / 'scripts'))
 
 from leveling_postcheck import (
+    _wsl_db_gate_envs,
     list_active_game_processes,
     query_live_db,
     run_postcheck,
@@ -407,7 +408,7 @@ def is_recoverable_death_fault(post):
     return has_death_signal
 
 
-def query_live_corpse(char_guid='9', *, timeout=15):
+def query_live_corpse(char_guid='9', *, timeout=15, retries=3):
     """Read-only MySQL query for the character's active corpse position."""
     guid_text = str(char_guid).strip()
     if not guid_text.isdigit():
@@ -439,8 +440,26 @@ def query_live_corpse(char_guid='9', *, timeout=15):
         "from leveling_chain import query_live_corpse;"
         f"print(json.dumps(query_live_corpse({guid_int!r})))"
     )
-    out = subprocess.check_output([win_py, '-B', '-c', q_code], cwd=str(ROOT), text=True, timeout=timeout)
-    return json.loads(out)
+    cmd = [win_py, '-B', '-c', q_code]
+    env_candidates = _wsl_db_gate_envs()
+    last_exc = None
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        env = env_candidates[min(attempt, len(env_candidates) - 1)]
+        try:
+            out = subprocess.check_output(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                timeout=timeout,
+            )
+            return json.loads(out)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.5 * (attempt + 1))
+    raise last_exc
 
 
 def _query_detour_surface_path(start, end, map_id=1, *, timeout=25.0):

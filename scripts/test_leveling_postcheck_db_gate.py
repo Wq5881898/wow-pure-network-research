@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(ROOT / 'scripts'))
 
+import leveling_chain as lc
 import leveling_postcheck as lp
 
 
@@ -56,6 +57,35 @@ class TestWslDbGateRecovery(unittest.TestCase):
              mock.patch.object(lp.time, 'sleep'):
             with self.assertRaises(subprocess.CalledProcessError):
                 lp.query_live_db('14', retries=2)
+
+    def test_query_live_corpse_retries_on_transient_called_process_error(self):
+        payload = {'position': [-2625.26, -2160.7, 95.9437], 'map': 1}
+        calls = []
+
+        def fake_check_output(cmd, cwd=None, env=None, text=None, timeout=None):
+            calls.append(dict(env))
+            if len(calls) == 1:
+                raise subprocess.CalledProcessError(1, cmd)
+            return json.dumps(payload)
+
+        with mock.patch.object(lc.os, 'name', 'posix'), \
+             mock.patch.object(lc, '_wsl_db_gate_envs', return_value=[{'WSL_INTEROP': 'dead'}, {'PATH': '/usr/bin'}]), \
+             mock.patch.object(lc.subprocess, 'check_output', side_effect=fake_check_output), \
+             mock.patch.object(lc.time, 'sleep'):
+            result = lc.query_live_corpse('14', retries=3)
+
+        self.assertEqual(result, payload)
+        self.assertEqual(len(calls), 2)
+        self.assertIn('WSL_INTEROP', calls[0])
+        self.assertNotIn('WSL_INTEROP', calls[1])
+
+    def test_query_live_corpse_raises_after_retries_exhausted(self):
+        with mock.patch.object(lc.os, 'name', 'posix'), \
+             mock.patch.object(lc, '_wsl_db_gate_envs', return_value=[{'PATH': '/usr/bin'}]), \
+             mock.patch.object(lc.subprocess, 'check_output', side_effect=subprocess.CalledProcessError(1, ['python.exe'])), \
+             mock.patch.object(lc.time, 'sleep'):
+            with self.assertRaises(subprocess.CalledProcessError):
+                lc.query_live_corpse('14', retries=2)
 
 
 if __name__ == '__main__':
