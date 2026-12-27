@@ -2842,6 +2842,215 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertEqual(len(repaired_calls), 1)
         self.assertGreaterEqual(rec['chunks_retreated'], 1)
 
+    def test_retreat_slide_detour_never_stitches_underground_chord_and_replans(self):
+        """Reproduce ora_ashenvale_lv27_30_20261228_r2_s8 slide-back detour in retreat().
+
+        When a chunk slides downhill back to [2116.69, -2210.19, 144.14] (25.3 yd from
+        chunk[-1]), retreat must NEVER stitch an unverified chord `[actual] + suffix`
+        straight through terrain; it must rejoin verified suffix if landed forward on it,
+        or replan via Detour, or fail closed.
+        """
+        origin = [2116.769, -2210.1458, 144.23448]
+        slid_actual = [2116.6885, -2210.194, 144.13623]
+        chunk_end = [2094.9519, -2223.03174, 141.37291]
+        mid_suffix = [2085.0, -2231.0, 134.0]
+        anchor = [2075.0, -2240.0, 128.0]
+
+        def line_pts(a, b, step=3.0):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [dict(zip(('x', 'y', 'z'), [a[j] + (b[j] - a[j]) * i / n for j in range(3)])) for i in range(n + 1)]
+
+        ch0 = line_pts(origin, chunk_end)
+        ch1 = line_pts(chunk_end, mid_suffix)
+        ch2 = line_pts(mid_suffix, anchor)
+        chunks = [ch0, ch1, ch2]
+        escape = {
+            'origin': list(origin),
+            'points': ch0 + ch1[1:] + ch2[1:],
+            'safe_anchor': list(anchor),
+            'source': 'existing',
+        }
+
+        # 1) Without replan_fn, a 25.3 yd slide-back MUST fail closed instead of stitching an underground chord.
+        with self.assertRaisesRegex(RuntimeError, 'retreat fall/slide detour'):
+            worker.reconcile_retreat_escape_after_chunk(escape, chunks, slid_actual, replan_fn=None)
+
+        # 2) If a forward downhill fall lands within <= 2.5 yd of a verified suffix point, trim cleanly onto suffix.
+        forward_land = [ch1[2]['x'] + 0.3, ch1[2]['y'] - 0.2, ch1[2]['z'] - 0.1]
+        esc_fwd, tail_fwd, info_fwd = worker.reconcile_retreat_escape_after_chunk(
+            escape, chunks, forward_land, replan_fn=None
+        )
+        self.assertIsNotNone(info_fwd)
+        self.assertEqual(info_fwd['mode'], 'detour_suffix_rejoin')
+        self.assertTrue(worker.validate_escape_points(esc_fwd['points'], forward_land, anchor))
+        self.assertGreater(len(tail_fwd), 0)
+
+        # 3) With replan_fn, a 25.3 yd slide-back triggers Detour replanning from slid_actual.
+        replan_calls = []
+        clean_route = line_pts(slid_actual, anchor)
+
+        def _replan(cur_act):
+            replan_calls.append(list(cur_act))
+            rebound = {
+                'origin': list(cur_act),
+                'points': clean_route,
+                'safe_anchor': list(anchor),
+                'source': 'repair_reviewed_patrol_node_return',
+            }
+            return rebound, {'mode': 'repair', 'source': rebound['source']}
+
+        esc_rep, tail_rep, info_rep = worker.reconcile_retreat_escape_after_chunk(
+            escape, chunks, slid_actual, replan_fn=_replan
+        )
+        self.assertEqual(len(replan_calls), 1)
+        self.assertEqual(replan_calls[0], slid_actual)
+        self.assertEqual(esc_rep['source'], 'repair_reviewed_patrol_node_return')
+        self.assertGreater(info_rep['detour_endpoint_gap'], 20.0)
+        self.assertTrue(worker.validate_escape_points(esc_rep['points'], slid_actual, anchor))
+        self.assertEqual(len(tail_rep), len(clean_route) - 1)
+
+    def test_straighten_escape_xy_coincident_voxel_z_and_surface_prefix_filter(self):
+        """Reproduce Ashenvale 49-deg slope voxel Z=+2.14yd offset and cliff-slide candidate rejection."""
+        act = [2116.6885, -2210.194, 144.13623]
+        voxel_start = [2116.68848, -2210.19409, 146.27528]  # dxy=0.0001 yd, dz=+2.139 yd
+        west_cliff_node = [2071.4, -2290.6, 107.5]
+        east_downhill_node = [2161.3, -2248.6, 106.8]
+        anchor = [2338.0, -2540.0, 102.42808]
+        bounds = [1940.0, 2235.0, -2365.0, -1940.0]
+
+        def line_pts(a, b, step=4.0):
+            d = math.dist(a, b)
+            n = max(1, int(math.ceil(d / step)))
+            return [[a[j] + (b[j] - a[j]) * i / n for j in range(3)] for i in range(n + 1)]
+
+        west_tail = line_pts(west_cliff_node, anchor)
+        east_tail = line_pts(east_downhill_node, anchor)
+        broken_escape = {
+            'origin': list(act),
+            'points': [dict(zip(('x', 'y', 'z'), p)) for p in line_pts(act, west_cliff_node) + west_tail[1:]],
+            'safe_anchor': list(anchor),
+            'source': 'existing',
+        }
+
+        class FakeAshenvaleNav:
+            persistent = True
+            def __init__(self, ground_point):
+                self.ground_point = ground_point
+                self.queries = []
+            def reset(self):
+                pass
+            def ground_escape(self, x, y, z, *, timeout=0.15):
+                return list(self.ground_point)
+            def query_escape(self, a, b, *, timeout=0.25):
+                self.queries.append((list(a), list(b)))
+                if abs(a[2] - act[2]) < 0.5:
+                    raise RuntimeError('nav path unavailable: experimental endpoint projection exceeds 1 yard; arrival not authorized')
+                samples = line_pts(a, b)
+                samples[0] = list(self.ground_point)
+                return {'status': 'PASS', 'surface_samples': samples}
+
+        class FakeSurfaceSolver:
+            """Simulates west cliff sliding back to start, east downhill walking cleanly."""
+            def solve_path(self, origin, pts, **_kw):
+                first_dx = pts[-1]['x'] - origin[0]
+                if first_dx < 0:
+                    # Going West up 55-deg cliff slides right back to origin!
+                    return types.SimpleNamespace(
+                        points=[{'x': origin[0], 'y': origin[1], 'z': origin[2]}],
+                        summary={'fall_events': 1},
+                    )
+                return types.SimpleNamespace(
+                    points=list(pts),
+                    summary={'fall_events': 0},
+                )
+
+        st_idle = {
+            'self': {'guid': '14', 'level': 27, 'health': 1009, 'max_health': 1009, 'ghost': False, 'in_combat': False},
+            'transport_poll': {'caught_up': True},
+            'errors': [],
+            'visible_objects': [],
+            'event_log': [],
+        }
+        reviewed = [
+            {'node': west_cliff_node, 'path': west_tail, 'source': 'west_cliff_return'},
+            {'node': east_downhill_node, 'path': east_tail, 'source': 'east_downhill_return'},
+        ]
+
+        # 1) Strictly XY-coincident voxel start succeeds, rejects west cliff via surface solver, picks east downhill.
+        nav_ok = FakeAshenvaleNav(voxel_start)
+        bk_ok = types.SimpleNamespace(
+            _nav=nav_ok,
+            _densify=session.PureNetworkBackend._densify,
+            surface_solver=FakeSurfaceSolver(),
+            allow_swim=False,
+        )
+        rebound, info = worker.straighten_escape(
+            escape=broken_escape,
+            actual=act,
+            anchor=anchor,
+            bounds=bounds,
+            route_back=west_tail,
+            reviewed_returns=reviewed,
+            state=st_idle,
+            hostile=set(),
+            self_guid='14',
+            now=1000,
+            backend=bk_ok,
+            emergency=False,
+            use_emergency_nav=True,
+            max_targets=8,
+            wall_budget=2.5,
+            query_timeout=0.5,
+            force_repair=True,
+        )
+        self.assertIsNotNone(info)
+        self.assertEqual(info['source'], 'repair_east_downhill_return')
+        # Emitted path must start at real ground-snapped `act`, never floating voxel Z!
+        self.assertLessEqual(math.dist(worker.xyz(rebound['points'][0]), act), 1e-6)
+        self.assertTrue(worker.validate_escape_points(rebound['points'], act, anchor))
+
+        # 2) Far off-mesh ground projection (dxy=1.2 yd > 0.85 yd) must NEVER be accepted as start override.
+        nav_shifted = FakeAshenvaleNav([act[0] + 1.2, act[1], voxel_start[2]])
+        bk_shifted = types.SimpleNamespace(
+            _nav=nav_shifted,
+            _densify=session.PureNetworkBackend._densify,
+            surface_solver=FakeSurfaceSolver(),
+            allow_swim=False,
+        )
+        _, info_shifted = worker.straighten_escape(
+            escape=broken_escape,
+            actual=act,
+            anchor=anchor,
+            bounds=bounds,
+            route_back=west_tail,
+            reviewed_returns=reviewed,
+            state=st_idle,
+            hostile=set(),
+            self_guid='14',
+            now=1000,
+            backend=bk_shifted,
+            emergency=False,
+            use_emergency_nav=True,
+            max_targets=8,
+            wall_budget=2.5,
+            query_timeout=0.5,
+            force_repair=True,
+        )
+        self.assertIsNone(info_shifted)
+
+    def test_main_finally_closes_nav_and_surface_only_after_retreat(self):
+        """Ensure b._nav.close() and surface_solver.surface.close() run AFTER retreat/town_service/finish_session."""
+        src = (ROOT / 'scripts/agent_wow_rectangle_worker.py').read_text(encoding='utf-8')
+        tail_start = src.rfind('if need_retreat:retreat()')
+        self.assertGreater(tail_start, 0)
+        finish_idx = src.find('finish_session(', tail_start)
+        nav_close_idx = src.find('b._nav.close()', tail_start)
+        surf_close_idx = src.find('surface_solver.surface.close()', tail_start)
+        self.assertGreater(finish_idx, tail_start)
+        self.assertGreater(nav_close_idx, finish_idx)
+        self.assertGreater(surf_close_idx, finish_idx)
+
 
 if __name__ == '__main__':
     unittest.main()

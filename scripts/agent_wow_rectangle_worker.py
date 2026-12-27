@@ -2430,12 +2430,16 @@ def _densify_nav_connector(backend, start, destination, raw):
     samples = (raw or {}).get('surface_samples')
     st = xyz(start)
     dst = xyz(destination)
+    s0_xy = math.hypot(samples[0][0] - st[0], samples[0][1] - st[1]) if samples else math.inf
+    s0_z_cap = 2.5 if s0_xy <= 0.15 else 2.0
+    s1_xy = math.hypot(samples[-1][0] - dst[0], samples[-1][1] - dst[1]) if samples else math.inf
+    s1_z_cap = 2.5 if s1_xy <= 0.15 else 2.0
     if (
         not samples
-        or math.hypot(samples[0][0] - st[0], samples[0][1] - st[1]) > 1.0
-        or abs(samples[0][2] - st[2]) > 2.0
-        or math.hypot(samples[-1][0] - dst[0], samples[-1][1] - dst[1]) > 1.0
-        or abs(samples[-1][2] - dst[2]) > 2.0
+        or s0_xy > 1.0
+        or abs(samples[0][2] - st[2]) > s0_z_cap
+        or s1_xy > 1.0
+        or abs(samples[-1][2] - dst[2]) > s1_z_cap
     ):
         raise RuntimeError('endpoint projection >1')
     waypoints = [list(p[:3]) for p in samples]
@@ -2528,6 +2532,104 @@ def score_escape_candidate(cand, origin, anchor, state, hostile, self_guid, now,
     return score, detail
 
 
+def _retreat_prefix_walkable(backend, origin, cand, anchor):
+    """Verify a retreat candidate's opening chunk solves physically without sliding back or hitting unverified height."""
+    from agent_wow_surface import get_surface_solver, resolve_move_speed
+    solver = get_surface_solver(backend)
+    if solver is None:
+        return True
+    try:
+        chunks = return_chunks(cand, origin, anchor, max_segment=12, max_total=RETREAT_FAST_CHUNK_YARDS)
+    except ValueError:
+        return False
+    if not chunks:
+        return True
+    ch0 = chunks[0]
+    try:
+        solved = solver.solve_path(
+            list(origin[:3]),
+            ch0,
+            allow_swim=bool(getattr(backend, 'allow_swim', False)),
+            snap_ground=True,
+            enable_gravity=gravity_enabled_by_env(),
+            run_speed=resolve_move_speed(backend, run=True),
+        )
+    except ValueError:
+        return False
+    if not solved.points:
+        return False
+    end = xyz(solved.points[-1])
+    goal = xyz(ch0[-1])
+    if math.dist(origin[:3], goal) >= 5.0 and math.dist(origin[:3], end) < 2.0:
+        return False
+    if math.dist(end, goal) <= 3.0:
+        return True
+    suffix = remaining_return_suffix(chunks)
+    if suffix and min(math.dist(end, xyz(p)) for p in suffix[:40]) <= 3.0:
+        return True
+    return False
+
+
+def reconcile_retreat_escape_after_chunk(
+    escape,
+    chunks,
+    actual,
+    *,
+    replan_fn=None,
+    endpoint_tol=1.5,
+    suffix_match_tol=2.5,
+):
+    """Advance retreat escape after a chunk without stitching an unverified chord after a fall/slide detour.
+
+    When gravity/sliding diverts `actual` away from `chunks[0][-1]` by more than `endpoint_tol`:
+    1) If `actual` landed on/near a later verified waypoint already in `suffix`, trim `suffix`
+       to that verified waypoint instead of creating a straight chord across terrain.
+    2) Otherwise, invoke `replan_fn(actual)` to build a fresh Detour + surface-verified escape
+       from `actual`. Never stitch an unverified multi-yard chord across terrain.
+    """
+    act = list(actual[:3])
+    anchor = escape['safe_anchor']
+    chunk_goal = xyz(chunks[0][-1])
+    suffix = remaining_return_suffix(chunks)
+    endpoint_gap = math.dist(act, chunk_goal)
+    if endpoint_gap <= float(endpoint_tol):
+        return dict(escape, origin=act, points=points([act]) + suffix), suffix, None
+
+    if suffix:
+        best_idx = None
+        best_dist = float(suffix_match_tol) + 1e-9
+        for idx, pt in enumerate(suffix):
+            d_pt = math.dist(act, xyz(pt))
+            if d_pt < best_dist:
+                best_dist = d_pt
+                best_idx = idx
+        if best_idx is not None:
+            p_match = xyz(suffix[best_idx])
+            tail = suffix[best_idx + 1:] if math.dist(act[:2], p_match[:2]) < 0.05 else suffix[best_idx:]
+            cand_pts = points([act]) + tail
+            if validate_escape_points(cand_pts, act, anchor):
+                return (
+                    dict(escape, origin=act, points=cand_pts, source='retreat_detour_suffix_rejoin'),
+                    tail,
+                    {
+                        'mode': 'detour_suffix_rejoin',
+                        'endpoint_gap': round(endpoint_gap, 3),
+                        'match_dist': round(best_dist, 3),
+                        'trimmed_suffix_pts': best_idx,
+                    },
+                )
+
+    if replan_fn is not None:
+        rebound, info = replan_fn(act)
+        if rebound is not None and info is not None and validate_escape_points(rebound.get('points') or [], act, anchor):
+            new_tail = list(rebound['points'][1:]) if len(rebound['points']) > 1 else []
+            return rebound, new_tail, {**info, 'detour_endpoint_gap': round(endpoint_gap, 3)}
+
+    raise RuntimeError(
+        f'retreat fall/slide detour ({endpoint_gap:.2f}yd from chunk endpoint) could not replan verified route'
+    )
+
+
 def straighten_escape(
     *,
     escape,
@@ -2547,13 +2649,14 @@ def straighten_escape(
     wall_budget=0.40,
     query_timeout=0.22,
     clock=time.monotonic,
+    force_repair=False,
 ):
     """Replace a crooked or bloated escape trail with a straight corridor-validated Detour route."""
     if not escape or not escape.get('points'):
         return escape, None
     act = xyz(actual)
     anc = xyz(anchor)
-    base_valid = validate_escape_points(escape['points'], act, anc)
+    base_valid = False if force_repair else validate_escape_points(escape['points'], act, anc)
     if base_valid and math.dist(act, anc) <= 15.0:
         return escape, None
     nav = getattr(backend, '_nav', None)
@@ -2573,6 +2676,16 @@ def straighten_escape(
     )
     if not targets:
         return escape, None
+    if force_repair:
+        targets = sorted(
+            targets,
+            key=lambda item: (
+                0 if item.get('in_corridor', True) else 1,
+                round(math.dist(act, item['node']) / 25.0),
+                item['est_len'],
+            ),
+        )
+    eff_max_targets = max(max_targets, len(targets)) if not base_valid else max_targets
 
     best_score = base_score if base_valid else None
     best_detail = base_detail
@@ -2592,7 +2705,30 @@ def straighten_escape(
         nav.reset()
         return nav.ground(mid_pt[0], mid_pt[1], mid_pt[2])
 
-    for item in targets[:max_targets]:
+    nav_start = act
+    start_voxel_probed = False
+
+    def _resolve_xy_coincident_nav_start(rem_s):
+        nonlocal nav_start, start_voxel_probed
+        if start_voxel_probed:
+            return nav_start
+        start_voxel_probed = True
+        try:
+            g = _run_ground(act, rem_s)
+        except PlanningYield:
+            if fast_nav:
+                raise
+            return nav_start
+        except Exception:
+            g = None
+        if g is not None:
+            g_xy = math.hypot(g[0] - act[0], g[1] - act[1])
+            g_z_cap = 2.5 if g_xy <= 0.15 else 2.0
+            if g_xy <= 0.85 and abs(g[2] - act[2]) <= g_z_cap:
+                nav_start = list(g[:3])
+        return nav_start
+
+    for item in targets[:eff_max_targets]:
         if best_cand is not None and not item.get('in_corridor', True):
             break
         rem = wall_budget - (clock() - t0)
@@ -2603,7 +2739,7 @@ def straighten_escape(
         conn = None
         queries_tried += 1
         try:
-            raw = _run_nav(act, node, rem)
+            raw = _run_nav(nav_start, node, rem)
             conn = _densify_nav_connector(backend, act, node, raw)
         except PlanningYield:
             if fast_nav:
@@ -2614,14 +2750,29 @@ def straighten_escape(
                 break
             continue
         except RuntimeError as exc:
-            if ('surface walk left planned corridor' in str(exc)
+            msg = str(exc)
+            if ('experimental endpoint projection exceeds 1 yard' in msg
+                    and not start_voxel_probed
+                    and (wall_budget - (clock() - t0)) >= 0.12):
+                alt_start = _resolve_xy_coincident_nav_start(wall_budget - (clock() - t0))
+                if alt_start != act and (wall_budget - (clock() - t0)) > 0.05:
+                    try:
+                        raw = _run_nav(alt_start, node, wall_budget - (clock() - t0))
+                        conn = _densify_nav_connector(backend, act, node, raw)
+                    except PlanningYield:
+                        if fast_nav:
+                            raise
+                        return escape, None
+                    except (NavCandidateUnavailable, RuntimeError):
+                        conn = None
+            elif ('surface walk left planned corridor' in msg
                     and math.dist(act, node) >= 60.0
                     and (wall_budget - (clock() - t0)) >= 0.18):
                 mid_hint = [(act[i] + node[i]) / 2.0 for i in range(3)]
                 try:
                     mid = _run_ground(mid_hint, wall_budget - (clock() - t0))
                     if mid is not None:
-                        r1 = _run_nav(act, mid, wall_budget - (clock() - t0))
+                        r1 = _run_nav(nav_start, mid, wall_budget - (clock() - t0))
                         c1 = _densify_nav_connector(backend, act, mid, r1)
                         r2 = _run_nav(mid, node, wall_budget - (clock() - t0))
                         c2 = _densify_nav_connector(backend, mid, node, r2)
@@ -2644,6 +2795,8 @@ def straighten_escape(
         if not validate_escape_points(cand, act, anc):
             continue
         if not in_escape_corridor(cand, bounds, route_back):
+            continue
+        if not base_valid and not _retreat_prefix_walkable(backend, act, cand, anc):
             continue
 
         cand_score, cand_detail = score_escape_candidate(
@@ -3344,8 +3497,21 @@ def execute_field_leash_retreat_and_resume(
             expected_end = expected_landing_endpoint(chunk, getattr(rpc_fn, 'last_solved_info', None))
             if math.dist(actual, expected_end) > 0.1:
                 raise RuntimeError('partial field leash recovery endpoint; retain owner')
-            suffix = remaining_return_suffix(chunks)
-            new_escape = dict(escape, origin=actual, points=points([actual]) + suffix)
+            def _replan_fl_detour(cur_act):
+                if repair_escape_fn is None:
+                    return None, None
+                before_esc = get_escape()
+                try:
+                    repair_escape_fn(cur_state, cur_act, force_repair=True)
+                except TypeError:
+                    repair_escape_fn(cur_state, cur_act)
+                after_esc = get_escape()
+                if after_esc and after_esc is not before_esc:
+                    return after_esc, {'mode': 'field_leash_detour_repair', 'source': after_esc.get('source', 'repaired')}
+                return None, None
+            new_escape, suffix, _detour_info = reconcile_retreat_escape_after_chunk(
+                escape, chunks, actual, replan_fn=_replan_fl_detour,
+            )
             set_escape(new_escape)
             rec['chunks_retreated'] += 1
             rec['distance_retreated'] = round(rec['distance_retreated'] + math.dist(here, actual), 2)
@@ -4985,29 +5151,33 @@ def main():
                 d.setdefault('escape_compactions',[]).append({'mode':'retreat_prune','source':'retreat_self_loop_pruned','before_len':before_n,'after_len':len(pruned_ps),'trimmed':before_n-len(pruned_ps),'origin':here_prune,'cursor':b.cursor,'epoch':time.time()})
         here_now=list(b.submitted_position[:3])
         escape_valid=validate_escape_points(escape['points'],here_now,escape['safe_anchor'])
-        if not P.get('return_only') and ((not escape_valid) or (not reverse_peel and math.dist(here_now,escape['safe_anchor'])>15.0)):
+        prefix_walkable=(_retreat_prefix_walkable(b,here_now,escape['points'],escape['safe_anchor']) if escape_valid else False)
+        def _replan_retreat_from(cur_origin, st_live, *, force_repair=False):
+            in_c_loc=st_live['self'].get('in_combat') is not False or bool(active_attackers(st_live,self_guid))
+            return straighten_escape(
+                escape=escape,
+                actual=cur_origin,
+                anchor=escape['safe_anchor'],
+                bounds=active_bounds_rects() or P.get('bounds'),
+                route_back=route.get('back') or [],
+                reviewed_returns=reviewed_node_returns,
+                state=st_live,
+                hostile=hostile,
+                self_guid=self_guid,
+                now=b.stream_now(),
+                backend=b,
+                emergency=in_c_loc,
+                use_emergency_nav=True,
+                max_targets=12 if (not escape_valid or force_repair) else 8,
+                wall_budget=(1.20 if in_c_loc else 2.50) if (not escape_valid or force_repair) else (0.40 if in_c_loc else 0.80),
+                query_timeout=(0.45 if in_c_loc else 0.80) if (not escape_valid or force_repair) else (0.22 if in_c_loc else 0.40),
+                force_repair=force_repair,
+            )
+        if not P.get('return_only') and ((not escape_valid) or (not prefix_walkable) or (not reverse_peel and math.dist(here_now,escape['safe_anchor'])>15.0)):
             geom=escape_geometry_metrics(escape['points'],here_now,escape['safe_anchor'])
-            if (not escape_valid) or geom['crooked'] or geom['bloated'] or (geom['straight']>=40.0 and geom['length']>geom['straight']*1.22+20.0):
-                in_c=cur_state['self'].get('in_combat') is not False or bool(active_attackers(cur_state,self_guid))
+            if (not escape_valid) or (not prefix_walkable) or geom['crooked'] or geom['bloated'] or (geom['straight']>=40.0 and geom['length']>geom['straight']*1.22+20.0):
                 try:
-                    rebound,info=straighten_escape(
-                        escape=escape,
-                        actual=here_now,
-                        anchor=escape['safe_anchor'],
-                        bounds=active_bounds_rects() or P.get('bounds'),
-                        route_back=route.get('back') or [],
-                        reviewed_returns=reviewed_node_returns,
-                        state=cur_state,
-                        hostile=hostile,
-                        self_guid=self_guid,
-                        now=b.stream_now(),
-                        backend=b,
-                        emergency=in_c,
-                        use_emergency_nav=True,
-                        max_targets=12 if not escape_valid else 8,
-                        wall_budget=(1.20 if in_c else 2.50) if not escape_valid else (0.40 if in_c else 0.80),
-                        query_timeout=(0.45 if in_c else 0.80) if not escape_valid else (0.22 if in_c else 0.40),
-                    )
+                    rebound,info=_replan_retreat_from(here_now,cur_state,force_repair=(not prefix_walkable))
                     if info:
                         escape=rebound;b._escape_route=b.travel_return_route=escape
                         d.setdefault('emergency_escape_replans',[]).append({**info,'cursor':b.cursor,'epoch':time.time()})
@@ -5022,6 +5192,7 @@ def main():
                 and cur_state['self'].get('in_combat') is False
                 and not active_attackers(cur_state, self_guid)):
             try_mount_corridor('return_retreat', path_distance=math.dist(b.submitted_position[:3], escape['safe_anchor']))
+        last_valerr_replan_origin=None
         try:
             for _ in range(max_steps):
                 here=list(b.submitted_position[:3])
@@ -5045,21 +5216,43 @@ def main():
                         or me['health']!=me['max_health'] or state.get('errors')
                         or not assess_path(state,here,chunk)):
                         raise RuntimeError('return-only corridor blocked by live state')
-                reply=movement_rpc('bridge.follow_path',{'points':chunk,'run':True});land=reply.get('result',{}).get('submittedPosition')
+                try:
+                    reply=movement_rpc('bridge.follow_path',{'points':chunk,'run':True})
+                except ValueError as exc:
+                    if (not P.get('return_only')
+                            and (last_valerr_replan_origin is None or math.dist(here,last_valerr_replan_origin)>0.5)):
+                        last_valerr_replan_origin=list(here)
+                        cur_state=b.drain()
+                        if cur_state['self']['health']<=0 or cur_state['self'].get('ghost'):
+                            raise RuntimeError('corpse recovery required')
+                        rebound,info=_replan_retreat_from(here,cur_state,force_repair=True)
+                        if info:
+                            escape=rebound;b._escape_route=b.travel_return_route=escape
+                            d.setdefault('emergency_escape_replans',[]).append({**info,'trigger':repr(exc),'cursor':b.cursor,'epoch':time.time()})
+                            continue
+                    raise
+                land=reply.get('result',{}).get('submittedPosition')
                 if not land:raise RuntimeError('recovery command not accepted')
                 actual=list(land[:3]);b.submitted_position=actual;b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
                 expected_end=expected_landing_endpoint(chunk,getattr(movement_rpc,'last_solved_info',None))
                 if math.dist(actual,expected_end)>.1:
                     d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'cursor':b.cursor}
                     raise RuntimeError('partial recovery endpoint; retain owner')
-                suffix=remaining_return_suffix(chunks)
-                escape=dict(escape,origin=actual,points=points([actual])+suffix);b._escape_route=b.travel_return_route=escape
                 d['moves'].append({'phase':'recovery','origin':here,'points':chunk,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
                 cur_state=b.drain()
                 maybe_drink_emergency_potion(cur_state,'mid_retreat')
                 if combat_rot is not None:
                     combat_rot.update(cur_state)
                 if cur_state['self']['health']<=0 or cur_state['self'].get('ghost'):raise RuntimeError('corpse recovery required')
+                escape,suffix,detour_info=reconcile_retreat_escape_after_chunk(
+                    escape,
+                    chunks,
+                    actual,
+                    replan_fn=(None if P.get('return_only') else (lambda cur_act: _replan_retreat_from(cur_act, cur_state, force_repair=True))),
+                )
+                b._escape_route=b.travel_return_route=escape
+                if detour_info:
+                    d.setdefault('emergency_escape_replans',[]).append({**detour_info,'cursor':b.cursor,'epoch':time.time()})
                 if (combat_rot is not None and cur_state['self'].get('in_combat') is True
                     and math.dist(actual,escape['safe_anchor'])>.2
                     and combat_rot.needs_hamstring_chunk(cur_state,actual,estimated_position,b.stream_now())):
@@ -6492,7 +6685,7 @@ def main():
                     b._escape_route=b.travel_return_route=escape
                 def _rec_move_fl(phase_name,origin_pt,ch,act):
                     d['moves'].append({'phase':phase_name,'origin':origin_pt,'points':ch,'actual':act,'run':True,'cursor':b.cursor,'epoch':time.time()})
-                def _repair_escape_fl(st_r,cur_r):
+                def _repair_escape_fl(st_r,cur_r,*,force_repair=False):
                     nonlocal escape
                     if not escape or not escape.get('points'):
                         return
@@ -6515,6 +6708,7 @@ def main():
                             max_targets=12,
                             wall_budget=1.20 if in_c_r else 2.50,
                             query_timeout=0.45 if in_c_r else 0.80,
+                            force_repair=force_repair,
                         )
                         if info_r:
                             escape = rebound_r
@@ -7349,72 +7543,74 @@ def main():
         d['error']=repr(e);save(force=True)
     finally:
         try:
-            b._nav.close()
-        except Exception:
-            pass
-        try:
-            if surface_solver is not None:
-                surface_solver.surface.close()
-        except Exception:
-            pass
-        try:
-            if not d.get('settled_at'):
-                if escape:
-                    need_retreat=math.dist(b.submitted_position,escape['safe_anchor'])>.2
-                    if not need_retreat and not P.get('return_only') and resolve_guard_retreat_tail(P)[0]:
-                        st_fin=b.drain();me_fin=st_fin.get('self') or {}
-                        if (not me_fin.get('ghost') and (me_fin.get('health') or 0)>0
-                                and (me_fin.get('in_combat') is not False or active_attackers(st_fin,self_guid))
-                                and math.dist(b.submitted_position[:3],escape['origin'])<=.15):
-                            need_retreat=True
-                    if need_retreat:retreat()
-                if not escape or math.dist(b.submitted_position,escape['safe_anchor'])>=.2:
-                    raise RuntimeError('return_anchor_not_reached')
-                if not readiness(time.monotonic()+90):
-                    raise RuntimeError('return_anchor_readiness_unconfirmed')
-                if (P.get('auto_town_service') and P.get('town_service')
-                        and not P.get('return_only') and not P.get('survey_only')
-                        and not d.get('error') and not stop_requested['reason']):
-                    gray_prices=load_gray_prices(P.get('gray_price_file'))
-                    white_trash_prices=load_white_trash_prices(P.get('white_vendor_trash_file')) if P.get('white_vendor_trash_file') else None
-                    svc_res=run_town_service(
-                        b,P['town_service'],
-                        self_guid=self_guid,anchor=anchor,gray_prices=gray_prices,
-                        white_trash_prices=white_trash_prices,
-                        consumables_cfg=consumables_cfg,
-                        consumables_catalog=consumables_catalog,
-                        assess_path_fn=assess_path,
-                        record_move_fn=d['moves'].append,
-                        checkpoint_fn=save,
-                        force_resupply=(d.get('field_stop')=='consumables_exhausted'),
-                        arrow_target=400 if bow_pull and arrow_count(b.state, self_guid) < 100 else 0,
-                        bags_full=loot_bags_full,
-                        run_id=RUN,
+            try:
+                if not d.get('settled_at'):
+                    if escape:
+                        need_retreat=math.dist(b.submitted_position,escape['safe_anchor'])>.2
+                        if not need_retreat and not P.get('return_only') and resolve_guard_retreat_tail(P)[0]:
+                            st_fin=b.drain();me_fin=st_fin.get('self') or {}
+                            if (not me_fin.get('ghost') and (me_fin.get('health') or 0)>0
+                                    and (me_fin.get('in_combat') is not False or active_attackers(st_fin,self_guid))
+                                    and math.dist(b.submitted_position[:3],escape['origin'])<=.15):
+                                need_retreat=True
+                        if need_retreat:retreat()
+                    if not escape or math.dist(b.submitted_position,escape['safe_anchor'])>=.2:
+                        raise RuntimeError('return_anchor_not_reached')
+                    if not readiness(time.monotonic()+90):
+                        raise RuntimeError('return_anchor_readiness_unconfirmed')
+                    if (P.get('auto_town_service') and P.get('town_service')
+                            and not P.get('return_only') and not P.get('survey_only')
+                            and not d.get('error') and not stop_requested['reason']):
+                        gray_prices=load_gray_prices(P.get('gray_price_file'))
+                        white_trash_prices=load_white_trash_prices(P.get('white_vendor_trash_file')) if P.get('white_vendor_trash_file') else None
+                        svc_res=run_town_service(
+                            b,P['town_service'],
+                            self_guid=self_guid,anchor=anchor,gray_prices=gray_prices,
+                            white_trash_prices=white_trash_prices,
+                            consumables_cfg=consumables_cfg,
+                            consumables_catalog=consumables_catalog,
+                            assess_path_fn=assess_path,
+                            record_move_fn=d['moves'].append,
+                            checkpoint_fn=save,
+                            force_resupply=(d.get('field_stop')=='consumables_exhausted'),
+                            arrow_target=400 if bow_pull and arrow_count(b.state, self_guid) < 100 else 0,
+                            bags_full=loot_bags_full,
+                            run_id=RUN,
+                        )
+                        d['town_service']=svc_res
+                        save(force=True)
+                        if math.dist(b.submitted_position,escape['safe_anchor'])>=.2 or not readiness(time.monotonic()+90):
+                            raise RuntimeError('post_service_anchor_readiness_unconfirmed')
+                    safe65_events=[]
+                    confirm_anchor_safe65(
+                        b.drain,
+                        self_guid=self_guid,
+                        level_check=level_at_or_in_stage,
+                        duration_seconds=65.0,
+                        poll_interval=2.0,
+                        settle_budget_seconds=90.0,
+                        events_out=safe65_events,
                     )
-                    d['town_service']=svc_res
-                    save(force=True)
-                    if math.dist(b.submitted_position,escape['safe_anchor'])>=.2 or not readiness(time.monotonic()+90):
-                        raise RuntimeError('post_service_anchor_readiness_unconfirmed')
-                safe65_events=[]
-                confirm_anchor_safe65(
-                    b.drain,
-                    self_guid=self_guid,
-                    level_check=level_at_or_in_stage,
-                    duration_seconds=65.0,
-                    poll_interval=2.0,
-                    settle_budget_seconds=90.0,
-                    events_out=safe65_events,
-                )
-                if safe65_events:
-                    d['safe65_settle_events']=safe65_events
-                if bow_pull:
-                    d['ammo_return']={'entry':b.state['self'].get('ammo_id'),'count':arrow_count(b.state,self_guid)}
-                d['safe65']=True;d['final']=player_progress(b.state)
-        except Exception as e:d['return_error']=repr(e)
-        finish_session(b,report=d,hold_ownership=True,checkpoint=save,finish_budget_seconds=0);d['finished']=time.time();save(force=True)
-        try:
-            record_trial_report(d,stage_id=P.get('stage_id'),char_guid=self_guid)
-        except Exception as exc:
-            d['ledger_error']=repr(exc);save(force=True)
-        restore_signal_handlers(prev_signals)
+                    if safe65_events:
+                        d['safe65_settle_events']=safe65_events
+                    if bow_pull:
+                        d['ammo_return']={'entry':b.state['self'].get('ammo_id'),'count':arrow_count(b.state,self_guid)}
+                    d['safe65']=True;d['final']=player_progress(b.state)
+            except Exception as e:d['return_error']=repr(e)
+            finish_session(b,report=d,hold_ownership=True,checkpoint=save,finish_budget_seconds=0);d['finished']=time.time();save(force=True)
+            try:
+                record_trial_report(d,stage_id=P.get('stage_id'),char_guid=self_guid)
+            except Exception as exc:
+                d['ledger_error']=repr(exc);save(force=True)
+        finally:
+            try:
+                b._nav.close()
+            except Exception:
+                pass
+            try:
+                if surface_solver is not None:
+                    surface_solver.surface.close()
+            except Exception:
+                pass
+            restore_signal_handlers(prev_signals)
 if __name__=='__main__':main()
