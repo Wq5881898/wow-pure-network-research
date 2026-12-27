@@ -697,7 +697,7 @@ def summarize(obj):
         out['stack_count']=f.get('14',0)
         out['stack_transmitted']='14' in f
     if obj.get("type_id") in (3, 4):
-        for key, index in {"health": 0x18, "max_health": 0x20, "level": 0x36, "bytes0": 0x17}.items():
+        for key, index in {"health": 0x18, "max_health": 0x20, "level": 0x36, "faction": 0x37, "npc_flags": 0x52, "bytes0": 0x17}.items():
             out[key] = f.get(str(index), 0)
         # Same precedent as stack_transmitted/unit_flags_transmitted: a field
         # the server never sent reads as creation zero, which is not a

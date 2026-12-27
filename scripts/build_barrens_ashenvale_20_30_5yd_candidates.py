@@ -35,7 +35,8 @@ EXISTING_UPGRADES = [
         'out_stage': 'data/stages/21_22_barrens_south_5yd.json',
         'stage_id': '21_22_barrens_south_5yd',
         'entries': [3239, 3466],
-        'level_band': [20, 21],
+        'level_band': [18, 24],
+        'exclude_entries': [3235, 3236, 3237],
         'source': 'barrens',
         'raw_patrol': [
             [-2500.0, -1890.0, 92.00779],
@@ -60,7 +61,8 @@ EXISTING_UPGRADES = [
         'out_stage': 'data/stages/24_26_barrens_south_beasts_5yd.json',
         'stage_id': '24_26_barrens_south_beasts_5yd',
         'entries': [3238, 3249, 4128],
-        'level_band': [22, 24],
+        'level_band': [22, 27],
+        'exclude_entries': [3235, 3236, 3237, 3250, 3252, 3456, 5781],
         'source': 'barrens',
         'raw_patrol': [
             [-3585.0, -2275.0, 92.1394],
@@ -88,7 +90,8 @@ EXISTING_UPGRADES = [
         'out_stage': 'data/stages/27_30_ashenvale_splintertree_5yd.json',
         'stage_id': '27_30_ashenvale_splintertree_5yd',
         'entries': [3782, 3810, 3818, 3825],
-        'level_band': [25, 28],
+        'level_band': [25, 31],
+        'exclude_entries': [3820, 12896, 12897, 26520],
         'source': 'ashenvale',
         'max_z_dev': 0.75,
         # Dry flat SW/S forest valley loop anchored at original goal, avoiding the river (wd=0.0)
@@ -270,7 +273,10 @@ def build_bonus_taurajo_west(nav, spawns, factions, liquid_map, write_files=True
             'legs': legs_5,
             'base': {'route_id': stage_id, 'login_anchor': anchor, 'goal': entry, 'out': out_5, 'back': back_5},
             'entries': entries,
-            'level_band': [20, 21],
+            'use_entry_allowlist': False,
+            'prefer_near_level': True,
+            'exclude_entries': [3235, 3236, 3237],
+            'level_band': [18, 24],
             'area_inventory': {'spawns': targets},
             'spawn_memory_file': f'data/stages/{stage_id}_spawns.json',
             'patrol_draft_v1_meta': {'source': 'barrens', 'map': 'barrens', 'loop': True, 'waypoints': ev['points']},
@@ -405,7 +411,10 @@ def build_bonus_south_eastplain(nav, spawns, factions, liquid_map, write_files=T
             'legs': legs_5,
             'base': {'route_id': stage_id, 'login_anchor': anchor, 'goal': entry, 'out': out_5, 'back': back_5},
             'entries': entries,
-            'level_band': [22, 24],
+            'use_entry_allowlist': False,
+            'prefer_near_level': True,
+            'exclude_entries': [3235, 3236, 3237, 3250, 3252, 3456, 5781],
+            'level_band': [22, 28],
             'area_inventory': {'spawns': targets},
             'spawn_memory_file': f'data/stages/{stage_id}_spawns.json',
             'patrol_draft_v1_meta': {'source': 'barrens', 'map': 'barrens', 'loop': True, 'waypoints': ev['points']},
@@ -489,10 +498,14 @@ def main():
                     'legs': legs_5,
                     'base': base,
                     'entries': new_entries,
+                    'use_entry_allowlist': False,
+                    'prefer_near_level': True,
+                    'exclude_entries': list(cfg.get('exclude_entries') or []),
                     'level_band': cfg['level_band'],
                     'area_inventory': {'spawns': targets},
                     'patrol_draft_v1_meta': {'source': cfg['source'], 'map': cfg['source'], 'loop': True, 'waypoints': after['points']},
                 })
+                spec.setdefault('default_flags', {})['skip_gray_mobs'] = True
                 if orig.get('spawn_memory_file'):
                     sp_path = ROOT / f'data/stages/{sid}_spawns.json'
                     spawn_seed = {

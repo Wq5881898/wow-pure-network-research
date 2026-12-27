@@ -881,7 +881,7 @@ def select_visible_patrol_hints(
     rows = []
     for o in state.get('visible_objects', ()):
         if (
-            o.get('entry') not in P.get('entries', (3248, 4127))
+            not entry_allowed_by_config(o)
             or not o.get('movement')
             or occupied(o, self_guid)
             or o['guid'] in excluded
@@ -1045,7 +1045,7 @@ def count_visible_targets_in_rects(
     count = 0
     for o in state.get('visible_objects', ()):
         if (
-            o.get('entry') not in P.get('entries', (3248, 4127))
+            not entry_allowed_by_config(o)
             or not o.get('movement')
             or occupied(o, self_guid)
             or o['guid'] in excluded
@@ -1430,18 +1430,23 @@ def entry_allowed_by_config(o, plan=None, factions=None):
         return False
     if not cfg.get('use_entry_allowlist', True):
         if isinstance(o, dict):
+            meta = (cfg.get('_world_rows_by_entry') or {}).get(entry) or {}
             if o.get('type_id', 3) != 3:
                 return False
             if o.get('npc_flags', 0):
                 return False
             if o.get('unit_flags', 0) & 0x102:
                 return False
-            if o.get('type') == 8:
+            ctype = o.get('type') if o.get('type') is not None else o.get('creature_type')
+            if ctype is None:
+                ctype = meta.get('type')
+            if ctype == 8:
                 return False
             max_hp = o.get('max_health')
             if max_hp is not None and max_hp <= 15:
                 return False
-            if _is_friendly_horde_faction(o.get('faction'), factions=factions):
+            faction = o.get('faction') or meta.get('faction')
+            if _is_friendly_horde_faction(faction, factions=factions):
                 return False
         return True
     return entry in cfg.get('entries', (3248, 4127))
@@ -1453,9 +1458,12 @@ def candidate_identity(o, *, defending=False, player_level=None, blocker=False):
     hunt_delta=max_target_level_delta()
     defend_delta=max_defend_level_delta()
     failed = P.get('_failed_targets', FAILED_TARGETS)
+    rank = o.get('rank')
+    if rank is None:
+        rank = ((P.get('_world_rows_by_entry') or {}).get(o.get('entry')) or {}).get('rank', 0)
     if defending:
         lv=o.get('level',99)
-        return (o.get('rank',0)==0 and 1<=lv<=cur_lv+defend_delta
+        return (rank==0 and 1<=lv<=cur_lv+defend_delta
                 and o.get('entry') not in (P.get('exclude_entries') or ())
                 and o.get('health',0)>0 and o.get('guid') not in failed and not held(o,route))
     if P.get('no_flee_pursuit') and _unit_is_fleeing_or_low_hp(o):
@@ -1465,7 +1473,7 @@ def candidate_identity(o, *, defending=False, player_level=None, blocker=False):
     if o.get('level',99) > min(hi, cur_lv + hunt_delta):
         return False
     return ((entry_allowed_by_config(o) or jadefire_priority_caster(o) or (blocker and is_blocker_only_target(o)))
-            and o.get('entry') not in (P.get('exclude_entries') or ()) and o.get('rank',0)==0 and lo<=o['level']<=hi
+            and o.get('entry') not in (P.get('exclude_entries') or ()) and rank==0 and lo<=o['level']<=hi
             and o['health']>0 and o['guid'] not in failed and not held(o,route))
 
 def allowed(o,pos,here,*,defending=False,player_level=None,allow_outside_here=False,blocker=False):
@@ -4451,6 +4459,7 @@ def main():
     log=(C/f'{RUN}_console.log').open('x');os.dup2(log.fileno(),1);os.dup2(log.fileno(),2)
     P['_failed_targets'] = {**FAILED_TARGETS, **{guid: r['reason'] for guid, r in load_danger(danger_path).items()}}
     rows={r['entry']:r for r in world_rows}
+    P['_world_rows_by_entry']=rows
     hostile=hostile_entries_from_rows(world_rows)
     session.NAV=nav_bin;session.ensure_bridge_module=lambda:None
     session.folder=bridge
@@ -4468,7 +4477,7 @@ def main():
     bag_full_policy=resolve_bag_full_policy(P)
     resupply_cfg=consumables_cfg.get('resupply') or {}
     static_spawns=(P.get('area_inventory') or {}).get('spawns') or [r for r in world_rows if 'x' in r and r['entry'] in P.get('entries',(3248,4127)) and r.get('rank',0)==0 and inside([r['x'],r['y']])]
-    d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'bag_full_policy':bag_full_policy,'consumables_enabled':bool(consumables_cfg.get('enabled')),'food_resupply_enabled':bool(resupply_cfg.get('enabled')),'food_target_count':int(resupply_cfg.get('food_target_count',0)),'food_min_trigger_count':int(resupply_cfg.get('food_min_trigger_count',0)),'visible_patrol_hint':bool(P.get('visible_patrol_hint',True)),'patrol_heading_inertia':bool(P.get('patrol_heading_inertia',True)),'transient_range_short_cooldown':bool(P.get('transient_range_short_cooldown',True)),'in_session_resume':in_session_resume_enabled(P),'field_leash_resume':field_leash_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'max_target_level_delta':max_target_level_delta(P),'max_defend_level_delta':max_defend_level_delta(P),'multi_attacker_max_level_delta':multi_attacker_max_level_delta(P),'max_simultaneous_attackers':max_simultaneous_attackers(P),'multi_attacker_floor_ratio':multi_attacker_floor_ratio(P),'multi_attacker_engage_min_ratio':multi_attacker_engage_min_ratio(P),'single_attacker_engage_ratios':single_attacker_engage_ratios(P),'incoming_pending_timeout_seconds':incoming_pending_timeout_seconds(P),'incoming_reconcile_wait_seconds':incoming_reconcile_wait_seconds(P),'pre_pull_hp_ratio':target_engage_min_ratio(P.get('start_level',18),P.get('start_level',18),P),'checkpoint_interval_seconds':float(P.get('checkpoint_interval_seconds',60.0)),'report_save_interval_seconds':float(P.get('report_save_interval_seconds',30.0)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'search_move_hp_ratio':search_move_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
+    d={'run':RUN,'char_guid':self_guid,'stage_id':P.get('stage_id'),'started':time.time(),'area':P['area'],'bounds':P['bounds'],'trial_config':{'char_guid':self_guid,'stage_id':P.get('stage_id'),'start_level':P.get('start_level'),'stop_level':P.get('stop_level'),'use_entry_allowlist':bool(P.get('use_entry_allowlist',True)),'prefer_near_level':bool(P.get('prefer_near_level',False)),'level_band':P.get('level_band'),'exclude_entries':P.get('exclude_entries'),'engage_on_contact_trial':bool(P.get('engage_on_contact_trial')),'bounded_add_trial':bool(P.get('bounded_add_trial')),'skip_gray_mobs':bool(P.get('skip_gray_mobs')),'dynamic_patrol':bool(P.get('dynamic_patrol')),'warrior_combat':bool(P.get('warrior_combat')),'auto_loot':bool(P.get('auto_loot')),'auto_town_service':bool(P.get('auto_town_service')),'bag_full_policy':bag_full_policy,'consumables_enabled':bool(consumables_cfg.get('enabled')),'food_resupply_enabled':bool(resupply_cfg.get('enabled')),'food_target_count':int(resupply_cfg.get('food_target_count',0)),'food_min_trigger_count':int(resupply_cfg.get('food_min_trigger_count',0)),'visible_patrol_hint':bool(P.get('visible_patrol_hint',True)),'patrol_heading_inertia':bool(P.get('patrol_heading_inertia',True)),'transient_range_short_cooldown':bool(P.get('transient_range_short_cooldown',True)),'in_session_resume':in_session_resume_enabled(P),'field_leash_resume':field_leash_resume_enabled(P),'max_session_resumes':int(P.get('max_session_resumes',DEFAULT_MAX_SESSION_RESUMES)),'max_target_level_delta':max_target_level_delta(P),'max_defend_level_delta':max_defend_level_delta(P),'multi_attacker_max_level_delta':multi_attacker_max_level_delta(P),'max_simultaneous_attackers':max_simultaneous_attackers(P),'multi_attacker_floor_ratio':multi_attacker_floor_ratio(P),'multi_attacker_engage_min_ratio':multi_attacker_engage_min_ratio(P),'single_attacker_engage_ratios':single_attacker_engage_ratios(P),'incoming_pending_timeout_seconds':incoming_pending_timeout_seconds(P),'incoming_reconcile_wait_seconds':incoming_reconcile_wait_seconds(P),'pre_pull_hp_ratio':target_engage_min_ratio(P.get('start_level',18),P.get('start_level',18),P),'checkpoint_interval_seconds':float(P.get('checkpoint_interval_seconds',60.0)),'report_save_interval_seconds':float(P.get('report_save_interval_seconds',30.0)),'patrol_min_spots':int(P.get('patrol_min_spots',5)),'spot_radius':float(P.get('spot_radius',20.0)),'attack_radius':float(P.get('attack_radius',30.0)),'resident_nav':bool(use_resident_nav),'search_hp_ratio':search_hp_ratio(),'search_move_hp_ratio':search_move_hp_ratio(),'field_seconds':P.get('field_seconds'),'max_kills':P.get('max_kills'),'plan':str(PLAN),'spawn_memory_file':P.get('spawn_memory_file')},'static_spawns':static_spawns, 'moves':[],'locks':[],'units':[],'nav':[],'waits':[]};escape=None;deadline=None
     auto_loot_enabled=bool(P.get('auto_loot'))
     loot_bags_full=False
     loot_stats={'enabled':auto_loot_enabled,'policy':bag_full_policy,'attempts':0,'looted_corpses':0,'empty_corpses':0,'items_taken':0,'by_entry':{},'bags_full':False,'interrupted':0}
@@ -5704,7 +5713,7 @@ def main():
             s=b.drain();now=b.stream_now()
             observed=[]
             for obj in s['visible_objects']:
-                if obj.get('entry') not in P['entries'] or not obj.get('health') or not (obj.get('server_motion') or (obj.get('movement') or {}).get('position_xyzo')):continue
+                if not entry_allowed_by_config(obj) or not obj.get('health') or not (obj.get('server_motion') or (obj.get('movement') or {}).get('position_xyzo')):continue
                 pos,_=estimated_position(obj,now)
                 observed.append({'guid':obj['guid'],'entry':obj['entry'],'level':obj.get('level'),'rank':obj.get('rank',0),'position':pos,'distance':math.dist(pos,here),'lock_eligible':allowed(obj,pos,here,player_level=s['self'].get('level'))})
             d['survey']={'cursor':b.cursor,'actual':here,'observed':observed};d['field_stop']='survey terminal';d['kills']=0;save()
@@ -6851,7 +6860,7 @@ def main():
                             if (not healthy_search(s) or not escape or math.dist(escape['origin'],actual)>.15
                                 or not assess_path(s,actual,points([actual]))):break
                             now=b.stream_now()
-                            if any(o.get('entry') in P['entries'] and o.get('movement') and time.monotonic()>=retry_at.get(o['guid'],0)
+                            if any(entry_allowed_by_config(o) and o.get('movement') and time.monotonic()>=retry_at.get(o['guid'],0)
                                    and allowed(o,estimated_position(o,now)[0],actual,player_level=(s.get('self') or {}).get('level')) for o in s['visible_objects']):
                                 observed=True;break
                             time.sleep(2)
