@@ -485,9 +485,14 @@ def equip_guid_to_slot(backend, char_guid, item_guid, entry, slot, report_list, 
 
 def buy_food_at_vendor(backend, char_guid, vendor_entry, *, food_target_count, preferred_food_id, extra_purchases, report, save):
     state = safe(backend, char_guid)
-    matches = [o for o in state.get('visible_objects', []) if o.get('entry') == vendor_entry]
-    if len(matches) != 1:
-        raise RuntimeError(f'food vendor entry={vendor_entry} not unique in view: {len(matches)}')
+    matches = [
+        o for o in state.get('visible_objects', [])
+        if o.get('entry') == vendor_entry and o.get('type_id', 3) == 3
+    ]
+    if not matches:
+        raise RuntimeError(f'food vendor entry={vendor_entry} not visible')
+    here = list((backend.submitted_position or backend.observed_position)[:3])
+    matches.sort(key=lambda o: math.dist(here, ((o.get('movement') or {}).get('position_xyzo') or here)[:3]))
     vguid = str(matches[0]['guid'])
     baseline = backend.cursor
     reply = backend.rpc('bridge.vendor_inventory', {'guid': vguid})
