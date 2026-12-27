@@ -1725,6 +1725,76 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertTrue(rec['refuge_defense']['cleared_combat'])
         self.assertEqual(pos[0], anchor)
 
+    def test_guard_retreat_tail_accepts_surface_snapped_z_and_rejects_xy_drift(self):
+        anchor = [-3640.0, -2260.0, 91.9335]
+        mid = [-3649.84009, -2319.04004, 91.95937]
+        end = [-3660.0, -2440.0, 90.59795]
+        to_ref = [anchor, mid, end]
+        from_ref = [end, mid, anchor]
+        pos = [list(anchor)]
+        t = [100.0]
+        step_n = [0]
+        last_solved = [None]
+
+        def drain():
+            in_c = step_n[0] < 2
+            return {
+                'self': {'guid': '14', 'health': 588, 'max_health': 914, 'ghost': False, 'in_combat': in_c},
+                'visible_objects': [],
+                'event_log': [],
+            }
+
+        def follow(chunk):
+            step_n[0] += 1
+            raw_end = [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]
+            # Simulate real Barrens plain terrain Z snap (-0.2913 yd vs Detour MMAP Z) on mid-tail chunks
+            snapped = [raw_end[0], raw_end[1], raw_end[2] - 0.2913] if math.hypot(raw_end[0] - anchor[0], raw_end[1] - anchor[1]) > 1.0 else list(raw_end)
+            last_solved[0] = {'solved': True, 'had_fall': False, 'endpoint': list(snapped)}
+            t[0] += 3.0
+            return {'result': {'submittedPosition': snapped + [0.0]}}
+
+        rec = worker.retreat_through_guard_tail(
+            to_refuge=to_ref,
+            from_refuge=from_ref,
+            safe_anchor=anchor,
+            self_guid='14',
+            get_pos=lambda: pos[0],
+            set_pos=lambda land: pos.__setitem__(0, list(land[:3])),
+            drain_fn=drain,
+            follow_path_fn=follow,
+            get_last_solved_info_fn=lambda: last_solved[0],
+            clock=lambda: t[0],
+            sleep=lambda s: t.__setitem__(0, t[0] + s),
+        )
+        self.assertEqual(rec['status'], 'cleared_and_returned')
+        self.assertTrue(rec['cleared_combat'])
+        self.assertTrue(rec['returned_to_anchor'])
+        self.assertLessEqual(math.dist(pos[0], anchor), 0.01)
+
+        # Genuine XY drift must still fail hard and retain owner
+        pos2 = [list(anchor)]
+        def follow_xy_drift(chunk):
+            raw_end = [chunk[-1]['x'], chunk[-1]['y'], chunk[-1]['z']]
+            drifted = [raw_end[0] + 1.5, raw_end[1], raw_end[2]]
+            last_solved[0] = {'solved': True, 'had_fall': False, 'endpoint': list(drifted)}
+            return {'result': {'submittedPosition': drifted + [0.0]}}
+
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.retreat_through_guard_tail(
+                to_refuge=to_ref,
+                from_refuge=from_ref,
+                safe_anchor=anchor,
+                self_guid='14',
+                get_pos=lambda: pos2[0],
+                set_pos=lambda land: pos2.__setitem__(0, list(land[:3])),
+                drain_fn=lambda: {'self': {'guid': '14', 'health': 588, 'max_health': 914, 'ghost': False, 'in_combat': True}, 'visible_objects': [], 'event_log': []},
+                follow_path_fn=follow_xy_drift,
+                get_last_solved_info_fn=lambda: last_solved[0],
+                clock=lambda: 100.0,
+                sleep=lambda s: None,
+            )
+        self.assertIn('partial guard refuge endpoint', str(ctx.exception))
+
     def test_plus1_mob_clearance_and_no_voluntary_overlevel_pull(self):
         old_p = dict(worker.P)
         try:

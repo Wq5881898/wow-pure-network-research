@@ -1761,6 +1761,7 @@ def retreat_through_guard_tail(
     defend_fn=None,
     estimated_position_fn=estimated_position,
     stream_now_fn=None,
+    get_last_solved_info_fn=None,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
@@ -1777,6 +1778,11 @@ def retreat_through_guard_tail(
         'min_hp': None,
         'elapsed_s': 0.0,
     }
+
+    def _solved_info():
+        if get_last_solved_info_fn is not None:
+            return get_last_solved_info_fn()
+        return getattr(follow_path_fn, 'last_solved_info', None)
 
     def observe():
         st = drain_fn()
@@ -1800,6 +1806,7 @@ def retreat_through_guard_tail(
         return rec
 
     reached_end = False
+    last_out_solved = None
     chunks_out = return_chunks(
         points(to_refuge), here, refuge_end,
         max_segment=12, max_total=RETREAT_FAST_CHUNK_YARDS,
@@ -1822,10 +1829,18 @@ def retreat_through_guard_tail(
         traversed_out.append(list(actual))
         if record_move_fn is not None:
             record_move_fn('recovery_guard_tail', here, chunk, actual)
-        if math.dist(actual, xyz(chunk[-1])) > 0.15:
+        last_out_solved = _solved_info()
+        expected_end = expected_landing_endpoint(chunk, last_out_solved)
+        if math.dist(actual, expected_end) > 0.15:
             raise RuntimeError('partial guard refuge endpoint; retain owner')
         here = actual
-    if math.dist(here, refuge_end) <= 0.2:
+    if (
+        math.dist(here, refuge_end) <= 0.2
+        or (
+            math.hypot(here[0] - refuge_end[0], here[1] - refuge_end[1]) <= 0.2
+            and math.dist(here, expected_solved_endpoint(refuge_end, last_out_solved)) <= 0.2
+        )
+    ):
         reached_end = True
 
     # Wait boundedly inside guard cover for combat to clear (guards kill / visibility drop).
@@ -1885,7 +1900,8 @@ def retreat_through_guard_tail(
             rec['chunks_back'] += 1
             if record_move_fn is not None:
                 record_move_fn('recovery_guard_return', here, chunk, actual)
-            if math.dist(actual, xyz(chunk[-1])) > 0.15:
+            expected_end = expected_landing_endpoint(chunk, _solved_info())
+            if math.dist(actual, expected_end) > 0.15:
                 raise RuntimeError('partial guard refuge return endpoint; retain owner')
             here = actual
 
@@ -5072,6 +5088,7 @@ def main():
                         guarded=tail_opts['guarded'],
                         defend_fn=_defend_tail if tail_opts['allow_self_defense'] else None,
                         stream_now_fn=b.stream_now,
+                        get_last_solved_info_fn=lambda:getattr(movement_rpc,'last_solved_info',None),
                     )
                     d.setdefault('guard_refuge_retreats',[]).append({**tail_rec,'cursor':b.cursor,'epoch':time.time()})
                     act_now=list(b.submitted_position[:3])

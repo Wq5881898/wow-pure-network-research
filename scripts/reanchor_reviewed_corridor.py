@@ -35,17 +35,40 @@ def main():
     if result.exists() or db['online'] or db['flags'] & ~0x20 or db['health'] <= 0 or list_active_game_processes():
         p.error('existing report or unsafe ownership/character state')
     origin = db['position']
-    matches = [i for i, point in enumerate(route) if math.dist(point, origin) < .10]
-    if len(matches) != 1 or math.dist(route[-1], anchor) > .10 or db['map'] != spec.get('map', 1):
+    candidates = [('base.back', route, False)]
+    tail = spec.get('guard_retreat_tail') or {}
+    if isinstance(tail, dict) and tail.get('from_refuge'):
+        candidates.append(('guard_retreat_tail.from_refuge', tail['from_refuge'], True))
+    corridor_source = None
+    corridor_route = None
+    matches = []
+    for source_name, cand_route, allow_z_snap in candidates:
+        if math.dist(cand_route[-1], anchor) > .10:
+            continue
+        if allow_z_snap:
+            m = [
+                i for i, point in enumerate(cand_route)
+                if math.hypot(point[0] - origin[0], point[1] - origin[1]) < .15
+                and abs(point[2] - origin[2]) <= 1.5
+            ]
+        else:
+            m = [i for i, point in enumerate(cand_route) if math.dist(point, origin) < .10]
+        if len(m) == 1:
+            corridor_source = source_name
+            corridor_route = cand_route
+            matches = m
+            break
+    if len(matches) != 1 or db['map'] != spec.get('map', 1):
         p.error('persisted location is not uniquely on the reviewed corridor')
-    path = [origin, *route[matches[0] + 1:]]
+    path = [origin, *corridor_route[matches[0] + 1:]]
     hostile = hostile_entries_from_rows(load_world_rows(spec.get('world_rows_file')))
     os.environ.setdefault('AGENT_WOW_CLI', '/home/wowlab/wow-research/agent-wow-cli-local18')
     os.environ.setdefault('AGENT_WOW_LOCAL_REALM_ID', '1')
     os.environ.setdefault('AGENT_WOW_LOCAL_REALM_ADDRESS', '127.0.0.1:8085')
+    os.environ.setdefault('AGENT_WOW_MMAPS', '/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps')
     configure_session_env()
     backend = PureNetworkBackend(args.run_id, self_guid=args.char_guid)
-    report = {'db_before': db, 'moves': [], 'anchor': anchor, 'corridor_index': matches[0]}
+    report = {'db_before': db, 'moves': [], 'anchor': anchor, 'corridor_source': corridor_source, 'corridor_index': matches[0]}
 
     def save(*_):
         temp = result.with_suffix('.json.tmp')
