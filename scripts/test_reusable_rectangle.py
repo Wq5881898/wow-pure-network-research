@@ -3180,6 +3180,55 @@ class ReusableRectangleTests(unittest.TestCase):
                 self.assertTrue(worker.validate_escape_points(rebound['points'], pos, anchor), f'{label} invalid escape')
                 self.assertTrue(worker._retreat_prefix_walkable(bk, pos, rebound['points'], anchor), f'{label} prefix not walkable')
 
+            # 2b) r4_s5 Ashenvale north_bears slide landing [2128.7405, -1885.7957, 97.61892]:
+            #     Direct single-hop Detour paths to southern targets all cut WSW up a 55.3deg hillside;
+            #     straighten_escape(..., force_repair=True) MUST escape via a 2-hop NW gentle-slope local bypass
+            #     both with expanded north_bears bounds and base bounds, unmounted (7.0) and mounted (11.2).
+            r4_s5_pos = [2128.7405, -1885.7957, 97.61892]
+            exp_rects = [list(bounds)]
+            for z in ((spec.get('bounds_expansion') or {}).get('zones') or ()):
+                if isinstance(z.get('bounds'), (list, tuple)) and len(z['bounds']) == 4:
+                    exp_rects.append(list(z['bounds']))
+                for rect in (z.get('rects') or ()):
+                    exp_rects.append(list(rect))
+            self.assertGreaterEqual(len(exp_rects), 2)
+            for label, bnds, spd in (
+                ('r4_s5_north_bears_7yd', exp_rects, 7.0),
+                ('r4_s5_north_bears_11yd', exp_rects, 11.2),
+                ('r4_s5_base_bounds_7yd', bounds, 7.0),
+            ):
+                bk.run_speed = spd
+                r4_esc = {
+                    'origin': list(r4_s5_pos),
+                    'points': [dict(zip(('x', 'y', 'z'), r4_s5_pos)), dict(zip(('x', 'y', 'z'), anchor))],
+                    'safe_anchor': list(anchor),
+                    'source': 'broken_for_r4_s5_repair',
+                }
+                r4_reb, r4_info = worker.straighten_escape(
+                    escape=r4_esc,
+                    actual=r4_s5_pos,
+                    anchor=anchor,
+                    bounds=bnds,
+                    route_back=route_back,
+                    reviewed_returns=reviewed,
+                    state=st_idle,
+                    hostile=set(),
+                    self_guid='14',
+                    now=1000.0,
+                    backend=bk,
+                    emergency=False,
+                    use_emergency_nav=True,
+                    max_targets=12,
+                    wall_budget=4.0,
+                    query_timeout=0.8,
+                    force_repair=True,
+                )
+                self.assertIsNotNone(r4_info, f'{label} failed to replan verified route')
+                self.assertIn('local_bypass_', r4_info['source'], f'{label} expected 2-hop local bypass')
+                self.assertTrue(worker.validate_escape_points(r4_reb['points'], r4_s5_pos, anchor), f'{label} invalid escape')
+                self.assertTrue(worker._retreat_prefix_walkable(bk, r4_s5_pos, r4_reb['points'], anchor), f'{label} prefix not walkable')
+            bk.run_speed = 7.0
+
             # 3) r3_s2 sealed Kalidartree01.m2 hollow interior [2108.325, -2233.583, 123.37723]:
             #    Detour navmesh is a disconnected island; straighten_escape MUST fail closed (never fabricate wall-clip chord).
             trapped = [2108.325, -2233.583, 123.37723]
@@ -3217,6 +3266,90 @@ class ReusableRectangleTests(unittest.TestCase):
                 os.environ.pop('AGENT_WOW_NAV_CORRIDOR_AB', None)
             else:
                 os.environ['AGENT_WOW_NAV_CORRIDOR_AB'] = old_ab
+
+    def test_straighten_escape_local_gentle_bypass_when_direct_prefixes_climb_steep_slope(self):
+        """When all direct targets share a >50deg steep opening prefix, repair mode must try a 2-hop gentle radial bypass."""
+        act = [100.0, 100.0, 10.0]
+        anchor = [100.0, 0.0, 10.0]
+        bounds = [0.0, 200.0, -20.0, 200.0]
+
+        def _line_samples(a, b, step=4.0):
+            d = math.dist(a, b)
+            n = max(2, int(math.ceil(d / step)))
+            return [[a[k] + (b[k] - a[k]) * i / n for k in range(3)] for i in range(n + 1)]
+
+        class _SteepSouthNav:
+            persistent = True
+            def __init__(self):
+                self.direct_calls = 0
+                self.bypass_calls = 0
+            def ground_escape(self, x, y, z, timeout=0.12):
+                return [float(x), float(y), 10.0]
+            def query_escape(self, start, end, timeout=0.4):
+                # Direct queries from act toward southern targets all cut straight south up a steep ridge
+                if math.dist(start, act) < 0.1 and end[1] < 60.0:
+                    self.direct_calls += 1
+                    ridge = [100.0, 75.0, 20.0]
+                    return {'status': 'PASS', 'surface_samples': _line_samples(start, ridge) + _line_samples(ridge, end)[1:]}
+                # Local gentle exit heading east/northeast works cleanly; leg 2 from mid to target works cleanly
+                self.bypass_calls += 1
+                return {'status': 'PASS', 'surface_samples': _line_samples(start, end)}
+
+        class _SteepSouthSolver:
+            def solve_path(self, origin, pts, **_kw):
+                end = worker.xyz(pts[-1])
+                # Steep ridge lies directly south of act (y < origin[1] - 5, |x - 100| < 15)
+                if math.dist(origin, act) < 0.5 and end[1] < origin[1] - 5.0 and abs(end[0] - 100.0) < 15.0:
+                    return types.SimpleNamespace(
+                        points=list(pts),
+                        steep_steps=[{'index': 2, 'source': 'map', 'step_slope_deg': 55.3, 'surface_slope_deg': 55.3, 'dz': 0.70}],
+                    )
+                return types.SimpleNamespace(points=list(pts), steep_steps=[])
+
+        nav = _SteepSouthNav()
+        bk = types.SimpleNamespace(
+            _nav=nav,
+            surface_solver=_SteepSouthSolver(),
+            allow_swim=False,
+            run_speed=7.0,
+            _densify=session.PureNetworkBackend._densify,
+        )
+        # 6 far southern targets — without early same-direction break + 2-hop bypass, all 6 would fail _retreat_prefix_walkable
+        reviewed = [
+            {'node': [70.0 + 12.0 * i, 30.0 - 4.0 * i, 10.0], 'path': [[70.0 + 12.0 * i, 30.0 - 4.0 * i, 10.0], anchor], 'source': f'south_ret_{i}'}
+            for i in range(6)
+        ]
+        broken_esc = {
+            'origin': list(act),
+            'points': [dict(zip(('x', 'y', 'z'), act)), dict(zip(('x', 'y', 'z'), anchor))],
+            'safe_anchor': list(anchor),
+            'source': 'broken_for_repair',
+        }
+        rebound, info = worker.straighten_escape(
+            escape=broken_esc,
+            actual=act,
+            anchor=anchor,
+            bounds=bounds,
+            route_back=[[100.0, 40.0, 10.0], anchor],
+            reviewed_returns=reviewed,
+            state=None,
+            hostile=set(),
+            self_guid='14',
+            now=1000.0,
+            backend=bk,
+            emergency=False,
+            use_emergency_nav=True,
+            max_targets=12,
+            wall_budget=2.0,
+            query_timeout=0.5,
+            force_repair=True,
+        )
+        self.assertIsNotNone(info)
+        self.assertIn('local_bypass_', info['source'])
+        self.assertLessEqual(nav.direct_calls, 3, 'should break early after 3 same-direction steep prefix rejections')
+        self.assertGreaterEqual(nav.bypass_calls, 2)
+        self.assertTrue(worker.validate_escape_points(rebound['points'], act, anchor))
+        self.assertTrue(worker._retreat_prefix_walkable(bk, act, rebound['points'], anchor))
 
 
 if __name__ == '__main__':

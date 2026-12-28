@@ -2775,10 +2775,43 @@ def straighten_escape(
     repair_back_pad = 55.0
     if not base_valid and not in_escape_corridor([act], bounds, route_back):
         # If a steep-slope fall/slide displaced the character slightly past the normal
-        # 25yd bounds pad, allow just enough pad (capped at 60yd) for the repair route
-        # to re-enter the verified hunting bounds / back corridor.
-        repair_bounds_pad = 60.0
-        repair_back_pad = 85.0
+        # 25yd bounds pad (or into an expansion zone not listed in base bounds), allow
+        # enough pad (capped at 95yd) for a local gentle-exit sidestep to re-enter bounds.
+        out_dist = 0.0
+        if bounds:
+            b_rects = (
+                [bounds]
+                if len(bounds) == 4 and all(isinstance(v, (int, float)) for v in bounds)
+                else [r for r in bounds if isinstance(r, (list, tuple)) and len(r) == 4]
+            )
+            if b_rects:
+                out_dist = min(
+                    math.hypot(
+                        max(r[0] - act[0], 0.0, act[0] - r[1]),
+                        max(r[2] - act[1], 0.0, act[1] - r[3]),
+                    )
+                    for r in b_rects
+                )
+        repair_bounds_pad = min(95.0, max(60.0, out_dist + 35.0))
+        repair_back_pad = min(115.0, max(85.0, out_dist + 55.0))
+
+    def _prefix_unit_xy(pts):
+        for raw_p in pts[1:]:
+            p = xyz(raw_p)
+            dx, dy = p[0] - act[0], p[1] - act[1]
+            d = math.hypot(dx, dy)
+            if d >= 8.0:
+                return (dx / d, dy / d)
+        if len(pts) >= 2:
+            p = xyz(pts[-1])
+            dx, dy = p[0] - act[0], p[1] - act[1]
+            d = math.hypot(dx, dy)
+            if d > 1e-3:
+                return (dx / d, dy / d)
+        return None
+
+    prefix_rejected_dirs = []
+    prefix_rejected_targets = []
 
     for item in targets[:eff_max_targets]:
         if best_cand is not None and not item.get('in_corridor', True):
@@ -2849,6 +2882,16 @@ def straighten_escape(
         if not in_escape_corridor(cand, bounds, route_back, bounds_pad=repair_bounds_pad, back_pad=repair_back_pad):
             continue
         if not base_valid and not _retreat_prefix_walkable(backend, act, cand, anc):
+            prefix_rejected_targets.append(item)
+            pdir = _prefix_unit_xy(cand)
+            if pdir is not None:
+                prefix_rejected_dirs.append(pdir)
+            if (best_cand is None
+                    and len(prefix_rejected_dirs) >= 3
+                    and (wall_budget - (clock() - t0)) > 0.35):
+                u0 = prefix_rejected_dirs[0]
+                if all((u[0] * u0[0] + u[1] * u0[1]) >= 0.85 for u in prefix_rejected_dirs[-3:]):
+                    break
             continue
 
         cand_score, cand_detail = score_escape_candidate(
@@ -2864,6 +2907,117 @@ def straighten_escape(
                     and not cand_detail['crooked']
                     and not cand_detail['runs_into_attacker']
                     and cand_detail['detour_ratio'] <= 1.15):
+                break
+
+    if (best_cand is None
+            and not base_valid
+            and prefix_rejected_targets
+            and hasattr(nav, 'ground_escape' if fast_nav else 'ground')
+            and (wall_budget - (clock() - t0)) > 0.15):
+        # All direct single-hop Detour queries climbed a >50deg Recast slope rejected by
+        # _retreat_prefix_walkable. Probe local radial waypoints in gentle/perpendicular
+        # directions to exit steep terrain first, then connect to reachable corridor targets.
+        bx = sum(u[0] for u in prefix_rejected_dirs)
+        by = sum(u[1] for u in prefix_rejected_dirs)
+        bn = math.hypot(bx, by)
+        blocked_u = (bx / bn, by / bn) if bn > 1e-3 else None
+        radial_hints = []
+        for rad_r in (45.0, 30.0, 60.0):
+            ang_items = []
+            for deg in range(0, 360, 30):
+                rad = math.radians(deg)
+                ux, uy = math.cos(rad), math.sin(rad)
+                if blocked_u is not None and (ux * blocked_u[0] + uy * blocked_u[1]) > 0.85:
+                    continue
+                tx, ty = act[0] + rad_r * ux, act[1] + rad_r * uy
+                if not in_escape_corridor(
+                    [[tx, ty, act[2]]], bounds, route_back,
+                    bounds_pad=repair_bounds_pad, back_pad=repair_back_pad,
+                ):
+                    continue
+                align = abs(ux * blocked_u[0] + uy * blocked_u[1]) if blocked_u is not None else 0.0
+                ang_items.append((align, tx, ty, deg, rad_r))
+            ang_items.sort(key=lambda t: t[0])
+            radial_hints.extend(ang_items)
+
+        for _, tx, ty, _deg, _rad_r in radial_hints:
+            rem = wall_budget - (clock() - t0)
+            if rem <= 0.10:
+                break
+            try:
+                mid = _run_ground([tx, ty, act[2]], rem)
+            except PlanningYield:
+                if fast_nav:
+                    raise
+                return escape, None
+            except (NavCandidateUnavailable, RuntimeError):
+                continue
+            if mid is None or math.dist(act, mid) < 10.0:
+                continue
+            rem = wall_budget - (clock() - t0)
+            if rem <= 0.10:
+                break
+            queries_tried += 1
+            try:
+                r1 = _run_nav(nav_start, mid, rem)
+                c1 = _densify_nav_connector(backend, act, mid, r1)
+            except PlanningYield:
+                if fast_nav:
+                    raise
+                return escape, None
+            except (NavCandidateUnavailable, RuntimeError):
+                continue
+            if not c1 or not in_escape_corridor(
+                c1, bounds, route_back, bounds_pad=repair_bounds_pad, back_pad=repair_back_pad
+            ):
+                continue
+            if not _retreat_prefix_walkable(backend, act, c1, mid):
+                continue
+
+            leg2_targets = sorted(
+                prefix_rejected_targets,
+                key=lambda it: math.dist(mid, it['node']) + it['est_len'],
+            )[:3]
+            for item in leg2_targets:
+                rem = wall_budget - (clock() - t0)
+                if rem <= 0.08:
+                    break
+                node = item['node']
+                tail = item['tail']
+                queries_tried += 1
+                try:
+                    r2 = _run_nav(mid, node, rem)
+                    c2 = _densify_nav_connector(backend, mid, node, r2)
+                except PlanningYield:
+                    if fast_nav:
+                        raise
+                    return escape, None
+                except (NavCandidateUnavailable, RuntimeError):
+                    continue
+                conn = c1 + (c2[1:] if len(c2) > 1 and math.dist(xyz(c1[-1]), xyz(c2[0])) <= 0.1 else c2)
+                tail_pts = points(tail) if tail else []
+                if tail_pts and math.dist(xyz(conn[-1]), xyz(tail_pts[0])) <= 0.05:
+                    tail_pts = tail_pts[1:]
+                cand = conn + tail_pts
+                if not validate_escape_points(cand, act, anc):
+                    continue
+                if not in_escape_corridor(
+                    cand, bounds, route_back, bounds_pad=repair_bounds_pad, back_pad=repair_back_pad
+                ):
+                    continue
+                if not _retreat_prefix_walkable(backend, act, cand, anc):
+                    continue
+                cand_score, cand_detail = score_escape_candidate(
+                    cand, act, anc, state, hostile, self_guid, now, emergency=emergency
+                )
+                if best_score is None or cand_score < best_score:
+                    best_score = cand_score
+                    best_detail = cand_detail
+                    best_cand = cand
+                    best_target = {**item, 'source': f"local_bypass_{item['source']}"}
+                    if cand_detail['high_level_adds'] == 0 and cand_detail['new_hostile_adds'] == 0:
+                        break
+            if best_cand is not None and best_detail['high_level_adds'] == 0 and best_detail['new_hostile_adds'] == 0:
                 break
 
     if best_cand is None:
@@ -5227,7 +5381,7 @@ def main():
                 emergency=in_c_loc,
                 use_emergency_nav=True,
                 max_targets=12 if (not escape_valid or force_repair) else 8,
-                wall_budget=(1.20 if in_c_loc else 2.50) if (not escape_valid or force_repair) else (0.40 if in_c_loc else 0.80),
+                wall_budget=(1.60 if in_c_loc else 4.00) if (not escape_valid or force_repair) else (0.40 if in_c_loc else 0.80),
                 query_timeout=(0.45 if in_c_loc else 0.80) if (not escape_valid or force_repair) else (0.22 if in_c_loc else 0.40),
                 force_repair=force_repair,
             )
@@ -5249,7 +5403,22 @@ def main():
         if (not P.get('return_only')
                 and cur_state['self'].get('in_combat') is False
                 and not active_attackers(cur_state, self_guid)):
-            try_mount_corridor('return_retreat', path_distance=math.dist(b.submitted_position[:3], escape['safe_anchor']))
+            mount_ev = try_mount_corridor('return_retreat', path_distance=math.dist(b.submitted_position[:3], escape['safe_anchor']))
+            if mount_ev and mount_ev.get('status') == 'mounted':
+                here_mounted = list(b.submitted_position[:3])
+                if not _retreat_prefix_walkable(b, here_mounted, escape['points'], escape['safe_anchor']):
+                    try:
+                        cur_state = b.drain()
+                        rebound, info = _replan_retreat_from(here_mounted, cur_state, force_repair=True)
+                        if info:
+                            escape = rebound; b._escape_route = b.travel_return_route = escape
+                            d.setdefault('emergency_escape_replans', []).append({**info, 'trigger': 'post_mount_prefix_check', 'cursor': b.cursor, 'epoch': time.time()})
+                    except PlanningYield:
+                        cur_state = b.drain()
+                        if cur_state['self']['health'] <= 0 or cur_state['self'].get('ghost'):
+                            raise RuntimeError('corpse recovery required')
+                    except Exception as exc:
+                        d.setdefault('emergency_escape_replans', []).append({'status': 'post_mount_fallback_existing', 'reason': repr(exc), 'cursor': b.cursor, 'epoch': time.time()})
         last_valerr_replan_origin=None
         try:
             for _ in range(max_steps):
