@@ -2112,6 +2112,7 @@ def send_solved_follow_path(
         'had_fall': had_fall,
         'endpoint': solved_end,
         'points': solved_pts,
+        'states': list(solved.states),
         'swim_segments': list(solved.swim_segments),
         'fall_segments': list(solved.fall_segments),
         'door_blocks': list(solved.door_blocks),
@@ -2123,15 +2124,60 @@ def send_solved_follow_path(
     return last_reply, info
 
 
+def solved_water_z_bounds(
+    solved_info: dict[str, Any] | None,
+    *,
+    index: int | None = None,
+    total_points: int | None = None,
+) -> tuple[float, float]:
+    """Return allowed (min_dz, max_dz) for `(solved_z - raw_z)` on non-falling points.
+
+    - Dry ground/vmap points stay strictly within `[-1.5, +1.5]` yd (single-floor
+      anti-spoofing guard).
+    - Shallow wading (`state == 'wade'` or `summary.wade_points > 0`) snaps DOWN
+      from Detour's water-surface voxel Z to real `.map` riverbed `ground_z`, so
+      it allows `[-4.0, +1.5]` yd (never permitting upward hover spoofing).
+    - Deep swimming (`state == 'swim'`, `swim_segments`, or `water_surface`/`swim_legs`)
+      allows `[-4.0, +4.0]` yd between water surface and swim submersion depth.
+    """
+    if not isinstance(solved_info, dict):
+        return (-1.5, 1.5)
+    summary = solved_info.get('summary') or {}
+    swim_segs = solved_info.get('swim_segments') or ()
+    states = solved_info.get('states')
+    if isinstance(states, (list, tuple)) and states:
+        if total_points is None or len(states) == total_points:
+            idx = (len(states) - 1) if index is None else index
+            if 0 <= idx < len(states):
+                st = states[idx]
+                is_swim = (st == 'swim') or (idx < len(swim_segs) and bool(swim_segs[idx]))
+                if is_swim:
+                    return (-4.0, 4.0)
+                if st == 'wade':
+                    return (-4.0, 1.5)
+                return (-1.5, 1.5)
+    has_swim = bool(
+        any(swim_segs)
+        or int(summary.get('water_surface') or 0) > 0
+        or int(summary.get('swim_legs') or 0) > 0
+    )
+    if has_swim:
+        return (-4.0, 4.0)
+    if int(summary.get('wade_points') or 0) > 0:
+        return (-4.0, 1.5)
+    return (-1.5, 1.5)
+
+
 def expected_solved_endpoint(raw_end: Any, solved_info: dict[str, Any] | None = None) -> list[float]:
     """Return expected landing XYZ for a chunk submitted via `send_solved_follow_path`.
 
     - Fall / projectile / sliding segments (`had_fall=True`): use solver's predicted
       landing XYZ (projectile inertia can legitimately land yards past `raw_end`).
-    - Ground / vmap / swim surface-snapped segments (`solved=True`, `had_fall=False`):
-      Detour/MMAP voxel Z routinely sits 0.20~0.45 yd above real `.map`/`vmap` terrain.
+    - Ground / vmap / wade / swim surface-snapped segments (`solved=True`, `had_fall=False`):
       Accept `solved_info['endpoint']` when XY stays locked to `raw_end` (<= 0.15 yd)
-      and vertical snap is within single-floor tolerance (<= 1.5 yd).
+      and vertical snap is within `solved_water_z_bounds(solved_info)` (`[-1.5, +1.5]` yd
+      on dry ground/vmap, `[-4.0, +1.5]` yd when wading onto riverbed, `[-4.0, +4.0]` yd
+      when swimming).
     - Otherwise fall back strictly to `raw_end` so bogus XY drift or floor jumps fail.
     """
     if isinstance(raw_end, dict):
@@ -2144,10 +2190,12 @@ def expected_solved_endpoint(raw_end: Any, solved_info: dict[str, Any] | None = 
             ep3 = [float(ep[0]), float(ep[1]), float(ep[2])]
             if solved_info.get('had_fall'):
                 return ep3
+            min_dz, max_dz = solved_water_z_bounds(solved_info)
+            dz = ep3[2] - raw[2]
             if (
                 solved_info.get('solved')
                 and math.hypot(ep3[0] - raw[0], ep3[1] - raw[1]) <= 0.15
-                and abs(ep3[2] - raw[2]) <= 1.5
+                and min_dz <= dz <= max_dz
             ):
                 return ep3
     return raw

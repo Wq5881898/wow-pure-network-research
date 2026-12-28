@@ -35,6 +35,7 @@ from agent_wow_surface import (
     expected_solved_endpoint,
     gravity_enabled_by_env,
     send_solved_follow_path,
+    solved_water_z_bounds,
 )
 
 
@@ -49,9 +50,11 @@ def submitted_path_points(chunk, solved_info=None):
     Uses `solved_info['points']` when `send_solved_follow_path` solved the chunk:
     - Fall/projectile segments (`had_fall=True`): accept non-empty finite solved
       points consistent with `solved_info['endpoint']`.
-    - Ground/vmap/swim surface-snapped segments (`had_fall=False`): require 1-to-1
-      length with `chunk`, every point XY-locked (<= 0.15 yd), and vertical snap
-      within single-floor tolerance (<= 1.5 yd).
+    - Ground/vmap/wade/swim surface-snapped segments (`had_fall=False`): require
+      1-to-1 length with `chunk`, every point XY-locked (<= 0.15 yd), and vertical
+      snap within `solved_water_z_bounds` (`[-1.5, +1.5]` yd on dry ground/vmap,
+      `[-4.0, +1.5]` yd when wading down to riverbed `ground_z`, `[-4.0, +4.0]` yd
+      when swimming).
     Otherwise falls back strictly to `chunk` so stale or bogus solver output never
     weakens `accepted_prefix` or `bind_reverse` invariants.
     """
@@ -82,11 +85,14 @@ def submitted_path_points(chunk, solved_info=None):
         return normalized
     if len(normalized) != len(chunk):
         return chunk
-    for sp, rp in zip(normalized, chunk):
+    total_pts = len(normalized)
+    for idx, (sp, rp) in enumerate(zip(normalized, chunk)):
         r3 = xyz(rp)
         if math.hypot(sp['x'] - float(r3[0]), sp['y'] - float(r3[1])) > 0.15:
             return chunk
-        if abs(sp['z'] - float(r3[2])) > 1.5:
+        min_dz, max_dz = solved_water_z_bounds(solved_info, index=idx, total_points=total_pts)
+        dz = sp['z'] - float(r3[2])
+        if dz < min_dz or dz > max_dz:
             return chunk
     return normalized
 

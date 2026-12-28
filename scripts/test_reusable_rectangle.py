@@ -3456,6 +3456,148 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertTrue(gate['contact']['recent_same_guid_melee'])
         self.assertEqual(gate['contact']['melee_sequence'], 50)
 
+    def test_submitted_path_points_wading_and_swim_preserves_riverbed_without_weakening_guards(self):
+        # Reproduce Dustwallow WP[11]->WP[12] shallow-wading ditch where Detour navmesh
+        # water polygons sit at/above liquid_z (31.05) while real .map riverbed ground_z
+        # drops to 29.29..28.85 (|dz| = 1.76..2.20 yd, > 1.5 yd dry-floor cap).
+        anchor = [-3482.164, -3094.371, 28.963]
+        raw_chunk = [
+            {'x': -3482.164, 'y': -3094.371, 'z': 28.963},
+            {'x': -3485.000, 'y': -3094.800, 'z': 31.050},  # Detour water-surface poly
+            {'x': -3488.500, 'y': -3095.200, 'z': 31.050},  # Detour water-surface poly
+            {'x': -3491.870, 'y': -3095.600, 'z': 31.050},  # Detour water-surface poly
+        ]
+        riverbed_pts = [
+            {'x': -3482.164, 'y': -3094.371, 'z': 28.963},  # bank (dz = 0.00)
+            {'x': -3485.000, 'y': -3094.800, 'z': 29.290},  # wade (dz = -1.76)
+            {'x': -3488.500, 'y': -3095.200, 'z': 28.850},  # wade (dz = -2.20)
+            {'x': -3491.870, 'y': -3095.600, 'z': 29.020},  # wade (dz = -2.03)
+        ]
+        actual = [-3491.870, -3095.600, 29.020]
+        reply = {'result': {'submittedPosition': [*actual, 0.0]}}
+        base_escape = {
+            'origin': list(anchor),
+            'points': [{'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}],
+            'safe_anchor': list(anchor),
+        }
+
+        # 1. Wading with per-point states + summary.wade_points keeps real riverbed path
+        #    and commits without triggering RuntimeError('landing is not on submitted path').
+        wade_info_with_states = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': list(actual),
+            'points': riverbed_pts,
+            'states': ['ground', 'wade', 'wade', 'wade'],
+            'swim_segments': [False, False, False, False],
+            'summary': {'wade_points': 3, 'water_surface': 0, 'swim_legs': 0},
+        }
+        committed_pts = worker.submitted_path_points(raw_chunk, wade_info_with_states)
+        self.assertEqual(committed_pts, riverbed_pts)
+        rebound, committed = worker.commit_accepted_move(
+            base_escape, raw_chunk, reply, actual, solved_info=wade_info_with_states,
+        )
+        self.assertEqual(committed, riverbed_pts)
+        self.assertEqual(rebound['origin'], actual)
+        self.assertEqual(worker.expected_landing_endpoint(raw_chunk, wade_info_with_states), actual)
+
+        # 2. Legacy/minimal solved_info carrying only summary.wade_points (no states) also works.
+        wade_info_summary_only = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': list(actual),
+            'points': riverbed_pts,
+            'swim_segments': [False, False, False, False],
+            'summary': {'wade_points': 3},
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, wade_info_summary_only), riverbed_pts)
+        self.assertEqual(worker.expected_landing_endpoint(raw_chunk, wade_info_summary_only), actual)
+
+        # 3. Deep swim chunk (swim_segments True) allows real swim-depth Z snap (|dz| <= 4.0 yd).
+        swim_pts = [
+            {'x': -3482.164, 'y': -3094.371, 'z': 28.963},
+            {'x': -3485.000, 'y': -3094.800, 'z': 28.950},  # dz = -2.10
+            {'x': -3488.500, 'y': -3095.200, 'z': 28.650},  # dz = -2.40
+            {'x': -3491.870, 'y': -3095.600, 'z': 33.450},  # rising from seafloor to swim depth (+2.40)
+        ]
+        swim_info = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': [-3491.870, -3095.600, 33.450],
+            'points': swim_pts,
+            'states': ['ground', 'swim', 'swim', 'swim'],
+            'swim_segments': [False, True, True, True],
+            'summary': {'wade_points': 0, 'water_surface': 3, 'swim_legs': 3},
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, swim_info), swim_pts)
+        self.assertEqual(worker.expected_landing_endpoint(raw_chunk, swim_info), [-3491.870, -3095.600, 33.450])
+
+        # 4. Anti-spoofing invariants remain strictly enforced:
+        # 4a. Dry ground floor jump (|dz| > 1.5 yd, no wade/swim) MUST fall back to raw_chunk.
+        dry_floor_jump = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': list(actual),
+            'points': riverbed_pts,
+            'swim_segments': [False, False, False, False],
+            'summary': {'wade_points': 0, 'water_surface': 0, 'swim_legs': 0},
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, dry_floor_jump), raw_chunk)
+        self.assertEqual(worker.expected_landing_endpoint(raw_chunk, dry_floor_jump), [raw_chunk[-1]['x'], raw_chunk[-1]['y'], raw_chunk[-1]['z']])
+
+        # 4b. Pure wading MUST reject upward hover spoofing (+2.0 yd > +1.5 yd).
+        wade_hover_spoof = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': [-3491.870, -3095.600, 33.050],
+            'points': [dict(p, z=p['z'] + 2.0) if i > 0 else dict(p) for i, p in enumerate(raw_chunk)],
+            'states': ['ground', 'wade', 'wade', 'wade'],
+            'swim_segments': [False, False, False, False],
+            'summary': {'wade_points': 3},
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, wade_hover_spoof), raw_chunk)
+        self.assertEqual(worker.expected_landing_endpoint(raw_chunk, wade_hover_spoof), [raw_chunk[-1]['x'], raw_chunk[-1]['y'], raw_chunk[-1]['z']])
+
+        # 4c. Mixed chunk: dry point (state='ground') with >1.5 yd jump MUST still be rejected.
+        mixed_dry_spoof = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': list(actual),
+            'points': [dict(riverbed_pts[0], z=riverbed_pts[0]['z'] - 2.0), *riverbed_pts[1:]],
+            'states': ['ground', 'wade', 'wade', 'wade'],
+            'swim_segments': [False, False, False, False],
+            'summary': {'wade_points': 3},
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, mixed_dry_spoof), raw_chunk)
+
+        # 4d. Excessive drop (> 4.0 yd) or XY drift (> 0.15 yd) even in wade/swim MUST be rejected.
+        wade_abyss_spoof = {
+            'solved': True,
+            'had_fall': False,
+            'endpoint': [-3491.870, -3095.600, 26.500],
+            'points': [*riverbed_pts[:-1], {'x': -3491.870, 'y': -3095.600, 'z': 26.500}],
+            'states': ['ground', 'wade', 'wade', 'wade'],
+            'swim_segments': [False, False, False, False],
+            'summary': {'wade_points': 3},
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, wade_abyss_spoof), raw_chunk)
+        self.assertEqual(worker.expected_landing_endpoint(raw_chunk, wade_abyss_spoof), [raw_chunk[-1]['x'], raw_chunk[-1]['y'], raw_chunk[-1]['z']])
+
+        wade_xy_spoof = {
+            **wade_info_with_states,
+            'points': [dict(p, x=p['x'] + 0.5) for p in riverbed_pts],
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, wade_xy_spoof), raw_chunk)
+
+        # 4e. Fall/projectile anti-spoofing (endpoint mismatch > 0.15 yd) remains intact.
+        fall_mismatch = {
+            'solved': True,
+            'had_fall': True,
+            'endpoint': [-3491.870, -3095.600, 25.000],
+            'points': riverbed_pts,
+        }
+        self.assertEqual(worker.submitted_path_points(raw_chunk, fall_mismatch), raw_chunk)
+
 
 if __name__ == '__main__':
     unittest.main()
