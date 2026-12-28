@@ -4277,13 +4277,72 @@ def patrol_candidates(here,attempted,alternate=False):
         if math.dist(here,edge['path'][0])<=.15:
             yield edge
 
-def bounded_contact(attempt,record,retries):
+def predict_approach_lead_point(target, here, now_ms, *, inside_fn, run_speed=7.0, max_lead_yards=10.0, max_lead_ms=2500.0):
+    """Predict a bounded short-horizon intercept point along a moving target's active linear spline.
+
+    Falls back to the current estimated position if the target is stationary,
+    unsupported, nearly finished with its spline, or if the predicted point
+    leaves the hunting bounds.
+    """
+    cur_pos, src = estimated_position(target, now_ms)
+    if src != 'linear receive-time estimate':
+        return cur_pos
+    motion = target.get('server_motion') or {}
+    dur = float(motion.get('duration_ms') or 0.0)
+    elapsed = max(0.0, float(now_ms) - float(motion.get('received_monotonic_ms') or now_ms))
+    rem_ms = max(0.0, dur - elapsed)
+    if rem_ms < 150.0:
+        return cur_pos
+    dist = math.dist(here[:3], cur_pos)
+    travel_ms = (dist / max(1.0, float(run_speed))) * 1000.0
+    lead_ms = min(rem_ms, travel_ms, float(max_lead_ms))
+    if lead_ms < 150.0:
+        return cur_pos
+    lead_pos, _ = estimated_position(target, now_ms + lead_ms)
+    shift = math.dist(cur_pos, lead_pos)
+    if shift > 0.5 and shift <= float(max_lead_yards) and inside_fn(lead_pos):
+        return lead_pos
+    return cur_pos
+
+
+def should_early_start_attack(plan_cfg, target, state, *, self_guid, distance, mounted=False):
+    """Decide whether CMSG_ATTACKSWING (bridge.start_attack) may be dispatched early before closing in.
+
+    Verified against AzerothCore source:
+    - CombatHandler.cpp::HandleAttackSwingOpcode has no distance limit and calls Player::Attack(victim, true).
+    - Unit.cpp::Unit::Attack sets UNIT_STATE_MELEE_ATTACKING (rejects mounted/dead/evading) without pulling neutral mobs early.
+    - PlayerUpdates.cpp::Player::Update polls IsWithinMeleeRange every 100ms while moving and executes the first swing immediately upon entering melee reach.
+    """
+    if not plan_cfg or not plan_cfg.get('engage_on_contact_trial'):
+        return False
+    if not plan_cfg.get('early_attack_on_approach', True):
+        return False
+    if mounted or not target or not state:
+        return False
+    me = state.get('self') or {}
+    if me.get('ghost') or (me.get('health') or 0) <= 0 or me.get('in_combat') is not False:
+        return False
+    if (target.get('health') or 0) <= 0 or occupied(target, self_guid):
+        return False
+    if active_attackers(state, self_guid) or directed_attacker_ids(state, self_guid):
+        return False
+    max_dist = float(plan_cfg.get('early_attack_max_distance', 35.0))
+    return float(distance) <= max_dist
+
+
+def bounded_contact(attempt,record,retries,on_abort=None):
     """Each attempt consumes fresh state; only explicit safe misses retry."""
     for index in range(retries+1):
         result=attempt(index)
         record.append(dict(result,attempt=index))
-        if result['branch']!='retry_contact':return result
-    return dict(result,branch='reapproach_limit')
+        if result['branch']!='retry_contact':
+            if result['branch']!='ready' and on_abort is not None:
+                on_abort(result)
+            return result
+    final=dict(result,branch='reapproach_limit')
+    if on_abort is not None:
+        on_abort(final)
+    return final
 
 
 class DispatchStop(Exception):
@@ -5264,9 +5323,11 @@ def main():
             if state['self']['in_combat'] is not False or active_attackers(state,self_guid) or (jadefire_aggressive_pack() and directed_attacker_ids(state,self_guid)):
                 if is_field and jadefire_aggressive_pack():
                     return stopped('jadefire_pack_handoff',actual=actual)
-                if phase=='approach' and P.get('reviewed_contact') and target:
+                if phase=='approach' and (P.get('reviewed_contact') or P.get('engage_on_contact_trial')) and target:
                     aa={a['guid'] for a in active_attackers(state,self_guid)}
-                    if aa=={target['guid']}:return 'incoming'
+                    da=directed_attacker_ids(state,self_guid)
+                    if aa=={target['guid']} or (state['self']['in_combat'] is True and da=={target['guid']}):
+                        return 'incoming'
                 if phase=='approach' and math.dist(actual,xyz(ps[-1]))<=.15:return True
                 if _mounted_ride_through_ok(state):
                     d.setdefault('mount_ride_throughs',[]).append({'origin':here,'actual':actual,'hp':state['self'].get('health'),'cursor':b.cursor,'epoch':time.time()})
@@ -5901,7 +5962,7 @@ def main():
                 row['arrows_after'] = arrow_count(last_state, self_guid)
                 save()
 
-    def attempt_contact(guid,index,*,blocker=False,melee_fallback=None):
+    def attempt_contact(guid,index,*,blocker=False,melee_fallback=None,early_attack_state=None):
         nonlocal escape
         state=b.drain();here=list(b.submitted_position[:3]);me=state['self'];aa={a['guid'] for a in active_attackers(state,self_guid)}
         live=next((v for v in state['visible_objects'] if v['guid']==guid),None)
@@ -5938,7 +5999,7 @@ def main():
                 outcome=(end('neighbor_risk_rejected',blockers=firing_risks) if route_choice=='skip'
                          else pull_with_bow(guid,here,end))
                 if aggressive and bow_declined_before_shot(outcome['branch']):
-                    return attempt_contact(guid,index,blocker=blocker,melee_fallback=outcome['branch'])
+                    return attempt_contact(guid,index,blocker=blocker,melee_fallback=outcome['branch'],early_attack_state=early_attack_state)
                 return outcome
         direct_approach=priority_caster or aggressive
         if distance>5 and P.get('intercept') and not blocker and not direct_approach:
@@ -5988,29 +6049,41 @@ def main():
                     return not reviewed_exit_risks(s,origin,ps,v,hostile,b.stream_now(),set(),anchor)
                 if P.get('short_step_approach'):
                     b._nav.reset()
-                    grounded=surface(b,here,ref)
-                    seen_steps=set()
                     step_state=b.drain()
-                    standoff=1.5 if P.get('engage_on_contact_trial') else 2.5
+                    moving_target=(ref_source=='linear receive-time estimate')
+                    use_lead=(not aggressive and P.get('engage_on_contact_trial') and P.get('early_attack_on_approach', True) and moving_target)
+                    lead_ref=predict_approach_lead_point(live,here,b.stream_now(),inside_fn=inside) if use_lead else ref
+                    aim_candidates=[lead_ref,ref] if lead_ref!=ref else [ref]
+                    seen_steps=set()
+                    standoff=0.0 if (P.get('engage_on_contact_trial') and moving_target and P.get('early_attack_on_approach', True)) else (1.5 if P.get('engage_on_contact_trial') else 2.5)
                     step_limits=(35,) if direct_approach else (((35,25,18,12,8,4) if float(P.get('max_reapproach_len', 0))>=35 else (25,18,12,8,4)) if P.get('engage_on_contact_trial') else (12,8,4))
-                    for limit in step_limits:
-                        maximum=min(limit,math.hypot(ref[0]-here[0],ref[1]-here[1])-standoff) if P.get('cycle_patrol') and not direct_approach else limit
-                        ps=melee_surface_prefix(grounded,here,ref,maximum) if direct_approach else surface_prefix(grounded,here,maximum)
-                        if not ps:continue
-                        dest=xyz(ps[-1])
-                        if tuple(dest) in seen_steps:continue
-                        seen_steps.add(tuple(dest))
-                        if not field_path(here,ps):continue
-                        reviewed=None
-                        if aggressive:
-                            if not healthy_search(step_state):break
-                            reviewed=plan_pack(step_state,here,ps,forward_risks(step_state,here,ps),live)
-                            if reviewed is None:continue
-                        elif not assess_path(step_state,here,ps,live):continue
-                        if ps:
-                            plan={'approach':ps,'escape':escape,'keep_bound_escape':True,'reviewed_pack':reviewed}
-                            detail['short_step']=dest
-                            break
+                    for aim_ref in aim_candidates:
+                        try:
+                            grounded=surface(b,here,aim_ref)
+                        except (RuntimeError,ValueError):
+                            if aim_ref!=ref:continue
+                            raise
+                        for limit in step_limits:
+                            maximum=min(limit,max(0.5,math.hypot(aim_ref[0]-here[0],aim_ref[1]-here[1])-standoff)) if P.get('cycle_patrol') and not direct_approach else limit
+                            ps=melee_surface_prefix(grounded,here,aim_ref,maximum) if direct_approach else surface_prefix(grounded,here,maximum)
+                            if not ps:continue
+                            dest=xyz(ps[-1])
+                            if tuple(dest) in seen_steps:continue
+                            seen_steps.add(tuple(dest))
+                            if not field_path(here,ps):continue
+                            reviewed=None
+                            if aggressive:
+                                if not healthy_search(step_state):break
+                                reviewed=plan_pack(step_state,here,ps,forward_risks(step_state,here,ps),live)
+                                if reviewed is None:continue
+                            elif not assess_path(step_state,here,ps,live):continue
+                            if ps:
+                                plan={'approach':ps,'escape':escape,'keep_bound_escape':True,'reviewed_pack':reviewed}
+                                detail['short_step']=dest
+                                if aim_ref!=ref:
+                                    detail['approach_lead_target']=aim_ref
+                                break
+                        if plan:break
                     if not plan:
                         if distance<=5:plan=None
                         else:return end('short_step_live_risk' if seen_steps else 'no_short_step')
@@ -6045,6 +6118,24 @@ def main():
                 if (index or direct_approach) and length>max_reapproach_len:return end('reapproach_path_not_short',length=length)
                 if plan.get('reviewed_pack') is not None:
                     detail['planned_pack']=sorted(plan['reviewed_pack'])
+                if (early_attack_state is not None and not early_attack_state.get('active')
+                        and not aggressive
+                        and should_early_start_attack(P,live,state,self_guid=self_guid,distance=distance)):
+                    dest_pt=xyz(ps[-1])
+                    dest_neighbors=([] if P.get('continuous_grind')
+                                    else list(melee_neighbors(state,dict(live,position=ref),dest_pt,b.stream_now(),aa,state.get('transport_poll',{}).get('caught_up'))))
+                    if not dest_neighbors:
+                        atk_reply=b.rpc('bridge.start_attack',{'guid':guid})
+                        if 'error' not in (atk_reply or {}):
+                            early_attack_state['active']=True
+                            early_attack_state['guid']=guid
+                            detail['early_attack_dispatched']=True
+                            d.setdefault('early_attack_dispatches',[]).append({
+                                'guid':guid,'entry':live.get('entry'),'hostile':live.get('entry') in hostile,
+                                'distance3d':round(distance,2),'attempt':index,'cursor':b.cursor,'epoch':time.time(),
+                            })
+                        else:
+                            detail['early_attack_error']=atk_reply
                 moved=move(ps,'approach',live,blocker=blocker,approach_pack=plan.get('reviewed_pack'))
                 if not moved:return end('approach_move_rejected',movement=d.get('movement_stop'))
                 if moved=='incoming':
@@ -6060,12 +6151,16 @@ def main():
                             if (not gate.get('ready') or contact.get('target_guid')!=guid or not contact.get('fresh')
                                 or contact.get('distance',math.inf)>5
                                 or not 0<=b.stream_now()-contact.get('monotonic_ms',-math.inf)<=500):
+                                if time.monotonic()<until and (not contact.get('fresh') or contact.get('distance',math.inf)>5):
+                                    time.sleep(.08);continue
                                 return end('incoming_fresh_contact_rejected',gate=gate)
                             s=b.state;v=next((x for x in s['visible_objects'] if x['guid']==guid),None)
                             aa={a['guid'] for a in active_attackers(s,self_guid)}
                             status,evidence=incoming_contact_status(s,here,v,aa,escape,hostile,b.stream_now(),anchor)
                             if status!='contact':return end('incoming_recheck_rejected',reason=status,incoming=evidence)
                             return end('ready',contact=contact,handoff='selected_attacker_at_accepted_landing')
+                        if status=='incoming target not closing' and time.monotonic()-started<0.8 and (evidence or {}).get('distance',999)<=8.0 and time.monotonic()<until:
+                            time.sleep(.08);continue
                         if status!='wait' or time.monotonic()>=until:
                             return end('incoming_contact_rejected',reason=status if status!='wait' else 'stationary wait expired')
                         time.sleep(.08)
@@ -7437,7 +7532,27 @@ def main():
                     b.target=None;continue
             d['locks'].append({'guid':o['guid'],'level':o['level'],'entry':o['entry'],'origin':here,'target':pos,'distance3d':gap,'source':source,'cursor':b.cursor})
             if not P.get('progression'):excluded.add(o['guid'])
-            result=incoming[1] if incoming else bounded_contact(lambda i:attempt_contact(o['guid'],i,blocker=isolated_blocker),d['contact_attempts'],P.get('reapproaches',0))
+            early_attack_state={'active':False,'guid':None}
+            def _stop_early_attack(abort_res=None):
+                if early_attack_state.get('active'):
+                    try:
+                        b.rpc('bridge.stop_attack',{})
+                    except OSError:
+                        pass
+                    d.setdefault('early_attack_aborts',[]).append({
+                        'guid':early_attack_state.get('guid'),
+                        'branch':(abort_res or {}).get('branch') if isinstance(abort_res,dict) else str(abort_res),
+                        'cursor':b.cursor,'epoch':time.time(),
+                    })
+                    early_attack_state['active']=False
+                    early_attack_state['guid']=None
+            try:
+                result=incoming[1] if incoming else bounded_contact(
+                    lambda i:attempt_contact(o['guid'],i,blocker=isolated_blocker,early_attack_state=early_attack_state),
+                    d['contact_attempts'],P.get('reapproaches',0),on_abort=_stop_early_attack)
+            except Exception:
+                _stop_early_attack('exception')
+                raise
             if result['branch']!='ready':
                 d['last_contact_stop']=result['branch'];save()
                 d.setdefault('pauses',[]).append({'reason':result['branch'],'guid':o['guid'],'epoch':time.time(),'origin':list(b.submitted_position[:3])})
@@ -7462,6 +7577,7 @@ def main():
             if stale_budget.guid is not None and not stale_budget.allow(
                     o['guid'],directed_attacker_ids(b.state,self_guid),contact,
                     contact.get('melee_sequence'),time.monotonic()):
+                _stop_early_attack('stale_budget')
                 d.setdefault('stale_recheck_actions',[]).append({'guid':stale_budget.guid,'action':'recovery_no_new_contact','cursor':b.cursor})
                 d['field_stop']='combat_recovery_retreat'
                 if maybe_resume_via_anchor(d['field_stop']):continue

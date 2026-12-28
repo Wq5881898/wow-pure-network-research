@@ -3351,6 +3351,111 @@ class ReusableRectangleTests(unittest.TestCase):
         self.assertTrue(worker.validate_escape_points(rebound['points'], act, anchor))
         self.assertTrue(worker._retreat_prefix_walkable(bk, act, rebound['points'], anchor))
 
+    def test_early_attack_on_approach_gating_and_abort_cleanup(self):
+        cfg = {'engage_on_contact_trial': True}
+        state = {
+            'self': {'guid': '14', 'health': 900, 'max_health': 1000, 'in_combat': False, 'ghost': False},
+            'visible_objects': [],
+            'event_log': [],
+        }
+        neutral_mob = {
+            'guid': 'mob_n1', 'entry': 4142, 'health': 600, 'in_combat': False, 'target_guid': None,
+        }
+        # Eligible neutral mob within approach range -> allow early bridge.start_attack
+        self.assertTrue(worker.should_early_start_attack(cfg, neutral_mob, state, self_guid='14', distance=18.5))
+        # Mounted player (AzerothCore Unit::Attack rejects IsMounted()) -> reject
+        self.assertFalse(worker.should_early_start_attack(cfg, neutral_mob, state, self_guid='14', distance=18.5, mounted=True))
+        # Explicitly disabled or non-engage_on_contact_trial -> reject
+        self.assertFalse(worker.should_early_start_attack({'engage_on_contact_trial': False}, neutral_mob, state, self_guid='14', distance=12.0))
+        self.assertFalse(worker.should_early_start_attack({'engage_on_contact_trial': True, 'early_attack_on_approach': False}, neutral_mob, state, self_guid='14', distance=12.0))
+        # Distance beyond early_attack_max_distance -> reject
+        self.assertFalse(worker.should_early_start_attack(cfg, neutral_mob, state, self_guid='14', distance=42.0))
+        # Already in combat -> reject
+        st_combat = {'self': dict(state['self'], in_combat=True), 'visible_objects': [], 'event_log': []}
+        self.assertFalse(worker.should_early_start_attack(cfg, neutral_mob, st_combat, self_guid='14', distance=12.0))
+        # Target occupied by another player -> reject
+        occ_mob = dict(neutral_mob, in_combat=True, target_guid='99')
+        self.assertFalse(worker.should_early_start_attack(cfg, occ_mob, state, self_guid='14', distance=12.0))
+
+        # bounded_contact calls on_abort on reapproach_limit and terminal failure, but not on ready
+        aborted = []
+        rec1 = []
+        res1 = worker.bounded_contact(lambda i: {'branch': 'retry_contact'}, rec1, 2, on_abort=lambda r: aborted.append(r['branch']))
+        self.assertEqual(res1['branch'], 'reapproach_limit')
+        self.assertEqual(len(rec1), 3)
+        self.assertEqual(aborted, ['reapproach_limit'])
+
+        aborted2 = []
+        rec2 = []
+        res2 = worker.bounded_contact(
+            lambda i: {'branch': 'retry_contact'} if i == 0 else {'branch': 'ready'},
+            rec2, 2, on_abort=lambda r: aborted2.append(r['branch']),
+        )
+        self.assertEqual(res2['branch'], 'ready')
+        self.assertEqual(aborted2, [])
+
+        aborted3 = []
+        res3 = worker.bounded_contact(
+            lambda i: {'branch': 'approach_move_rejected'}, [], 2, on_abort=lambda r: aborted3.append(r['branch']),
+        )
+        self.assertEqual(res3['branch'], 'approach_move_rejected')
+        self.assertEqual(aborted3, ['approach_move_rejected'])
+
+    def test_predict_approach_lead_point_and_contact_gate_player_first_swing(self):
+        # Wandering neutral mob moving along +X at 2.5 yd/s (10 yd over 4000ms)
+        mob = {
+            'guid': 'mob_roam',
+            'movement': {'position_xyzo': [100.0, 0.0, 10.0, 0.0]},
+            'server_motion': {
+                'path_kind': 'linear',
+                'spline_flags': 0,
+                'received_monotonic_ms': 1000.0,
+                'duration_ms': 4000.0,
+                'start_xyz': [100.0, 0.0, 10.0],
+                'path_xyz': [[100.0, 0.0, 10.0], [110.0, 0.0, 10.0]],
+            },
+        }
+        here = [86.0, 0.0, 10.0]  # 14yd away -> ~2s run -> lead ~5yd ahead to x=105
+        lead = worker.predict_approach_lead_point(mob, here, 1000.0, inside_fn=lambda p: p[0] <= 120.0)
+        self.assertGreater(lead[0], 103.5)
+        self.assertLessEqual(lead[0], 106.5)
+        # If lead point exits hunting bounds, fall back to current position
+        lead_oob = worker.predict_approach_lead_point(mob, here, 1000.0, inside_fn=lambda p: p[0] <= 102.0)
+        self.assertAlmostEqual(lead_oob[0], 100.0, places=3)
+
+        # Contact gate accepts freshly landed player->mob early swing as fresh melee proof when distance <= 5
+        bk = session.PureNetworkBackend('early_swing_test', self_guid='14')
+        bk.submitted_position = [101.0, 0.0, 10.0]
+        bk.packets = [{'sequence': 50, 'monotonic_ms': 9900.0}]
+        bk.stream_now = lambda: 10000.0
+        mob_in_combat = {
+            'guid': 'mob_roam', 'type_id': 3, 'health': 480, 'max_health': 500,
+            'in_combat': True, 'target_guid': '14',
+            'movement': {'position_xyzo': [104.0, 0.0, 10.0, 0.0]},
+            'server_motion': {
+                'path_kind': 'linear', 'spline_flags': 0,
+                'received_monotonic_ms': 1000.0, 'duration_ms': 2000.0,
+                'start_xyz': [100.0, 0.0, 10.0], 'path_xyz': [[100.0, 0.0, 10.0], [104.0, 0.0, 10.0]],
+            },
+        }
+        st_hit = {
+            'self': {'guid': '14', 'health': 900, 'max_health': 1000, 'in_combat': True, 'ghost': False},
+            'visible_objects': [mob_in_combat],
+            'event_log': [
+                {'sequence': 49, 'kind': 'attack_start', 'attack': {'attacker_guid': 'mob_roam', 'target_guid': '14'}},
+                {'sequence': 50, 'kind': 'attacker_state', 'attack': {'attacker_guid': '14', 'target_guid': 'mob_roam'}},
+            ],
+            'transport_poll': {'caught_up': True, 'polled_at_monotonic': 0.0},
+            'errors': [],
+        }
+        bk.target = mob_in_combat
+        bk.drain = lambda: st_hit
+        gate = bk._contact_gate(seconds=0, min_health_ratio=0.0)
+        self.assertTrue(gate['ready'])
+        self.assertTrue(gate['contact']['fresh'])
+        self.assertTrue(gate['contact']['recent_same_guid_melee'])
+        self.assertEqual(gate['contact']['melee_sequence'], 50)
+
 
 if __name__ == '__main__':
     unittest.main()
