@@ -28,6 +28,9 @@
 
 ## 复用入口与低 Token 约定
 
+- **运动基础与实机反馈**：新号/新阶段沿用 [317 共用运动接续与实践交接](docs/317_共用运动接续与实践交接.md) 和 `scripts/agent_wow_movement_progress.py`；截停、已走前缀、剩余折线和提交路径校验不得按角色另写。实践遇到通用缺口，留本次提交与实际落点证据，回修共享模块并补跨调用方回归；阶段只保留路线与行为策略。
+- **通用引擎/物理交互改动留档与二次确认纪律**：凡在练级/排障中修改了任何通用引擎或物理交互模块（如 `probes/AgentWowNav/`、`scripts/agent_wow_surface.py`、`scripts/agent_wow_accepted_escape.py`、`scripts/agent_wow_movement_progress.py`、`scripts/agent_wow_rectangle_worker.py` 通用运动/截停/撤离逻辑），**必须明确告知用户、保留清晰 commit 记录并在 `docs/` 写入专门交接文档**（列出精确 commit、改动的共享文件、实机触发原件与待全局审视点），交由专门负责通用物理引擎的 Agent 通盘审视并二次确认。
+
 - **3D 路线编辑器**：先读 [使用、资产与维护交接](docs/3D路线编辑器.md) 的相关小节与「维护速查与回归」，以文档和当前源码为准，无需恢复历史对话。需要改变既有默认交互、地图范围或存储行为时先确认，并同步更新文档。
 - **阶段目录与跨级复用**：先用 `python -X utf8 scripts/leveling_catalog.py <LEVEL>` 查 `data/leveling_stages.json`（验收口径见 `docs/238_跨角色升级复用与路线资产.md`）。优先复用共用模块与已验证阶段资产，同猎区跨级用 `--start-level/--stop-level/--stage-id` 覆盖，不为同类角色复制一次性 `.cache` worker 或冗余 stage JSON。
 - **固定练级与诊断入口**：
