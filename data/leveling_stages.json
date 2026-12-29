@@ -235,17 +235,27 @@
     },
     {
       "from": 36,
-      "to": 40,
-      "status": "trial",
-      "note": "尘泥沼泽蕨墙村南干地/浅水 5yd 单向闭环猎区（36_40_dustwallow_brackenwall_5yd，锚点 [-3140.57007,-2941.83008,33.94416]，532.77yd 往返零阻挡零水域走廊 +13.12yd 余量、60% 骑狼往返 mount_spell_id=580；47 段 Detour 闭环 3018.1yd / 648 点覆盖全部 22 个已审 Lv37-38 纯近战野兽刷点 4343/4347/4412，0 深水、0 法系/精英/卫兵；开放池 use_entry_allowlist=false、prefer_near_level=true、max_target_level_delta=2、max_defend_level_delta=5、early_attack_on_approach=true；配 4884 Zulrg 修卖与 4879 Ogg'marr 自动补给 3771/4599 食物；全套巡逻/往返走廊及陶拉祖→蕨墙村中继已提交 :8817 并校验 match=True）",
+      "to": 39,
+      "status": "verified",
+      "note": "尘泥沼泽蕨墙村人工单向环路（36_40_dustwallow_brackenwall_manual，32 稀疏航点 880.3yd 单向闭环，覆盖 22 个 Lv37-38 纯近战野兽 4343/4347/4412，362yd 西南短走廊 :8817 match=True；配防水中截停 + 第二层 nav.cpp 跨 Tile 接缝修复，r4 2 段 250 杀 0 灰，野外 27.9k / 墙钟 25.9k XP/h）",
       "evidence": [
         "scripts/leveling_chain.py",
-        "tools/build_36_40_dustwallow_brackenwall_5yd.py",
-        "data/stages/36_40_dustwallow_brackenwall_5yd.json",
-        "data/stages/36_40_dustwallow_brackenwall_5yd_spawns.json",
-        "data/stages/36_barrens_taurajo_to_brackenwall_relay.json",
-        "data/stages/37_40_dustwallow_brackenwall.json",
-        "data/stages/37_40_dustwallow_brackenwall_spawns.json"
+        "tools/build_36_40_dustwallow_brackenwall_manual.py",
+        "data/stages/36_40_dustwallow_brackenwall_manual.json",
+        "data/stages/36_40_dustwallow_brackenwall_manual_spawns.json",
+        "data/stages/36_barrens_taurajo_to_brackenwall_relay.json"
+      ]
+    },
+    {
+      "from": 39,
+      "to": 41,
+      "status": "verified",
+      "note": "尘泥沼泽 39-41 软泥怪人工单向环路（39_41_dustwallow_ooze_manual，42 稀疏航点 950.3yd 单向闭环，覆盖 32 个 Lv39-41 纯近战刷点：Acidic/Bubbling Swamp Ooze 4393/4394 + Drywallow Daggermaw 4345 + 稀有 14235，0 施法/0 精英；1735.3yd 骑乘往返走廊 :8817 match=True；复用蕨墙村 4884/4879 修卖补给；过水直穿 nav_rejected=0，实机首圈野外 33,170.2 XP/h / 2.21 KPM；新号升至 39 级即可直接切入）",
+      "evidence": [
+        "scripts/leveling_chain.py",
+        "tools/build_39_41_dustwallow_ooze_manual.py",
+        "data/stages/39_41_dustwallow_ooze_manual.json",
+        "data/stages/39_41_dustwallow_ooze_manual_spawns.json"
       ]
     },
     {
