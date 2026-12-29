@@ -137,7 +137,7 @@ class SpawnPatrolMemory:
                  spot_radius=20.0, attack_radius=30.0,
                  respawn_estimate_seconds=240.0, visit_cooldown_seconds=25.0,
                  frontier_points=None, expand_when_cooling=True,
-                 active_rects=None):
+                 active_rects=None, liquid=None, max_arrival_water_depth=0.3):
         self.bounds = [float(v) for v in bounds]
         self.active_rects = [list(self.bounds)]
         if active_rects:
@@ -154,6 +154,8 @@ class SpawnPatrolMemory:
         self.respawn_estimate_seconds = float(respawn_estimate_seconds)
         self.visit_cooldown_seconds = float(visit_cooldown_seconds)
         self.expand_when_cooling = bool(expand_when_cooling)
+        self.liquid = liquid
+        self.max_arrival_water_depth = float(max_arrival_water_depth)
 
         self.spots = []
         self.tour = []
@@ -387,15 +389,40 @@ class SpawnPatrolMemory:
         coords = [self._spot_by_id(sid)['nav_pos'] for sid in self.tour]
         return _tour_length(coords, list(range(len(coords))))
 
+    def _water_depth_at(self, pt):
+        if self.liquid is None:
+            return 0.0
+        sample = self.liquid.terrain_sample(float(pt[0]), float(pt[1]))
+        if not sample:
+            return 0.0
+        return max(0.0, float(sample.get('water_depth') or 0.0))
+
+    def _point_arrived(self, here, target, radius):
+        """True when `here` is within `radius` of `target` without stranding in deeper water."""
+        dist = _dist2d(here, target)
+        if dist > radius:
+            return False
+        if self.liquid is None:
+            return True
+        here_depth = self._water_depth_at(here)
+        if here_depth <= 0.0:
+            return True
+        dest_depth = self._water_depth_at(target)
+        if dest_depth <= 0.0:
+            return dist <= 1.5
+        if here_depth > self.max_arrival_water_depth and dest_depth < here_depth:
+            return dist <= 1.5
+        return True
+
     def mark_nearby_visited(self, here, now):
         """Mark memorized spots and frontier points already swept from `here`."""
         for spot in self._active_spots():
-            if (_dist2d(here, spot['pos']) <= self.arrival_radius
-                    or _dist2d(here, spot['nav_pos']) <= self.arrival_radius):
+            if (self._point_arrived(here, spot['pos'], self.arrival_radius)
+                    or self._point_arrived(here, spot['nav_pos'], self.arrival_radius)):
                 spot['last_visited_at'] = float(now)
                 self.last_spot_id = spot['id']
         for fp in self.frontiers:
-            if self.inside(fp['pos']) and _dist2d(here, fp['pos']) <= self.frontier_arrival_radius:
+            if self.inside(fp['pos']) and self._point_arrived(here, fp['pos'], self.frontier_arrival_radius):
                 fp['visited'] = True
                 fp['last_visited_at'] = float(now)
 
@@ -476,7 +503,7 @@ class SpawnPatrolMemory:
                 spot = self._spot_by_id(sid)
                 key = f'spot:{sid}'
                 if (spot and self.inside(spot['nav_pos']) and not self._is_blocked(key, now)
-                        and _dist2d(here, spot['nav_pos']) > self.arrival_radius):
+                        and not self._point_arrived(here, spot['nav_pos'], self.arrival_radius)):
                     return dict(kind='patrol', key=key, spot_id=sid, point=list(spot['nav_pos']),
                                 spot_center=list(spot['pos']), mode='patrol', arrival_radius=self.arrival_radius)
                 self.sweep_cursor = (self.sweep_cursor + 1) % len(self.sweep_ids)
@@ -532,7 +559,7 @@ class SpawnPatrolMemory:
                 if any(_in_rect(s['nav_pos'], r) for r in self._recent_expand_rects)
                 and self._spot_due(s, now)
                 and not self._is_blocked(f"spot:{s['id']}", now)
-                and _dist2d(here, s['nav_pos']) > self.arrival_radius
+                and not self._point_arrived(here, s['nav_pos'], self.arrival_radius)
             ]
             if new_due:
                 chosen = min(
@@ -567,7 +594,7 @@ class SpawnPatrolMemory:
             s for s in tour_spots
             if self._spot_due(s, now)
             and not self._is_blocked(f"spot:{s['id']}", now)
-            and _dist2d(here, s['nav_pos']) > self.arrival_radius
+            and not self._point_arrived(here, s['nav_pos'], self.arrival_radius)
         ]
         if due_spots:
             # Follow the planned tour starting from the spot closest to `here`,
@@ -623,7 +650,7 @@ class SpawnPatrolMemory:
         fallback = [
             s for s in tour_spots
             if not self._is_blocked(f"spot:{s['id']}", now)
-            and _dist2d(here, s['nav_pos']) > self.arrival_radius
+            and not self._point_arrived(here, s['nav_pos'], self.arrival_radius)
         ]
         if fallback:
             stale = [
@@ -656,7 +683,7 @@ class SpawnPatrolMemory:
                 fp for fp in self.frontiers
                 if self.inside(fp['pos'])
                 and not self._is_blocked(f"frontier:{fp['id']}", now)
-                and _dist2d(here, fp['pos']) > self.frontier_arrival_radius
+                and not self._point_arrived(here, fp['pos'], self.frontier_arrival_radius)
             ]
             if avail:
                 fp = min(avail, key=lambda f: (f.get('last_visited_at') or -math.inf, _dist2d(here, f['pos'])))
@@ -692,7 +719,7 @@ class SpawnPatrolMemory:
         }
 
     @classmethod
-    def from_dict(cls, data, *, frontier_points=None):
+    def from_dict(cls, data, *, frontier_points=None, liquid=None):
         mem = cls(
             data['bounds'],
             min_patrol_spots=data.get('min_patrol_spots', 5),
@@ -701,6 +728,7 @@ class SpawnPatrolMemory:
             attack_radius=data.get('attack_radius', 30.0),
             respawn_estimate_seconds=data.get('respawn_estimate_seconds', 240.0),
             frontier_points=frontier_points,
+            liquid=liquid,
         )
         for s in data.get('spots', []):
             # Reset run-local timestamps on reload so spots start ready for patrol.

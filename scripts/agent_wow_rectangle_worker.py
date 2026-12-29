@@ -1302,15 +1302,43 @@ def select_safe_blocker_to_engage(
         'in_attack_range': dist <= attack_r,
     }
 
-def trim_path_to_radius(ps, dest, radius):
-    """Trim a surface path once it enters `radius` of `dest`, preserving forward progress."""
+def _point_water_depth(liquid, x, y):
+    if liquid is None:
+        return 0.0
+    sample = liquid.terrain_sample(float(x), float(y))
+    if not sample:
+        return 0.0
+    return max(0.0, float(sample.get('water_depth') or 0.0))
+
+
+def trim_path_to_radius(ps, dest, radius, *, liquid=None, max_water_depth=0.3, dry_shore_margin=1.5):
+    """Trim a surface path once it enters `radius` of `dest`, preserving forward progress.
+
+    When `liquid` is provided and `dest` is on dry ground (or shallower than a
+    candidate early-stop point in water), never truncate inside water or right on
+    the wet shoreline lip where Detour water polygons can reject the next surface
+    walk; keep advancing onto solid dry shore or all the way to `dest`.
+    """
     if not ps or radius<=0:
         return ps
+    dest_depth = _point_water_depth(liquid, dest[0], dest[1]) if liquid is not None else 0.0
+    last_wet_pt = None
     trimmed=[]
     for p in ps:
         trimmed.append(p)
+        p_depth = _point_water_depth(liquid, p['x'], p['y']) if liquid is not None else 0.0
+        if p_depth > 0.0:
+            last_wet_pt = (p['x'], p['y'])
         if math.hypot(p['x']-dest[0],p['y']-dest[1])<=radius and len(trimmed)>=2:
             if math.hypot(trimmed[-1]['x']-trimmed[0]['x'],trimmed[-1]['y']-trimmed[0]['y'])>=1.0:
+                if liquid is not None:
+                    if dest_depth <= 0.0:
+                        if p_depth > 0.0:
+                            continue
+                        if last_wet_pt is not None and math.hypot(p['x']-last_wet_pt[0], p['y']-last_wet_pt[1]) < dry_shore_margin:
+                            continue
+                    elif p_depth > max_water_depth and dest_depth < p_depth:
+                        continue
                 return trimmed
     return ps
 
@@ -6344,6 +6372,7 @@ def main():
                     visit_cooldown_seconds=float(P.get('visit_cooldown_seconds',25.0)),
                     frontier_points=frontiers,
                 )
+            spawn_patrol.liquid=liquid
             d['spawn_patrol']=spawn_patrol.to_dict()
         P['_active_bounds_rects']=None
         bexp=None
@@ -6572,7 +6601,7 @@ def main():
                         spawn_patrol.mark_blocked(dest['key'],now_mono,ttl=30.0)
                         d['patrol_attempts'].append({'edge':dest['key'],'kind':dest['kind'],'mode':dest['mode'],'origin':here,'target':target_pt,'status':'nav_rejected','reason':str(exc),'cursor':b.cursor})
                         continue
-                ps=trim_path_to_radius(ps,target_pt,(10.0 if step_via else dest['arrival_radius']*0.85))
+                ps=trim_path_to_radius(ps,target_pt,(10.0 if step_via else dest['arrival_radius']*0.85),liquid=liquid)
                 if ps and not field_path(here,ps) and not step_via:
                     try:
                         stone,stone_ps=find_in_bounds_stepping_stone(
@@ -6592,7 +6621,7 @@ def main():
                             step_via_streak.update(key=None,count=0,origins=[])
                             continue
                         target_pt=stone;step_via=True
-                        ps=trim_path_to_radius(stone_ps,target_pt,10.0)
+                        ps=trim_path_to_radius(stone_ps,target_pt,10.0,liquid=liquid)
                 st=b.drain()
                 if not healthy_search(st):
                     return False

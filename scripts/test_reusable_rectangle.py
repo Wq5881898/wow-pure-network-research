@@ -3598,6 +3598,161 @@ class ReusableRectangleTests(unittest.TestCase):
         }
         self.assertEqual(worker.submitted_path_points(raw_chunk, fall_mismatch), raw_chunk)
 
+    def test_trim_path_to_radius_never_strands_in_water_and_preserves_dry_truncation(self):
+        import os
+        from agent_wow_liquid import OutdoorLiquidMap
+        from agent_wow_spawn_patrol import SpawnPatrolMemory
+
+        class FakeLiquid:
+            def __init__(self, depth_fn):
+                self._depth_fn = depth_fn
+
+            def terrain_sample(self, x, y):
+                return {'water_depth': float(self._depth_fn(x, y))}
+
+        # 1. Pure dry path keeps exact original early-arrival truncation (both liquid=None and dry liquid).
+        dry_dest = [20.0, 0.0, 30.0]
+        dry_path = [{'x': float(i), 'y': 0.0, 'z': 30.0} for i in range(21)]
+        dry_liquid = FakeLiquid(lambda x, y: 0.0)
+        trimmed_no_liq = worker.trim_path_to_radius(dry_path, dry_dest, 10.0)
+        trimmed_dry_liq = worker.trim_path_to_radius(dry_path, dry_dest, 10.0, liquid=dry_liquid)
+        self.assertEqual(trimmed_no_liq, dry_path[:11])
+        self.assertEqual(trimmed_dry_liq, dry_path[:11])
+
+        # 2. Pond crossing to dry bank whose shore extends >= 1.5 yd before dest:
+        #    water in x=[3..12], dry shore from x=13..20, dest at x=20, radius=12.75.
+        #    Must NOT stop in water (x=8..12) or right on shoreline lip (x=13, 1 yd from wet);
+        #    must stop safely inland on dry ground (x=14, 2 yd from last wet point x=12).
+        pond_early_shore = FakeLiquid(lambda x, y: 1.5 if 3.0 <= x <= 12.0 else 0.0)
+        trimmed_shore = worker.trim_path_to_radius(dry_path, dry_dest, 12.75, liquid=pond_early_shore)
+        self.assertEqual(trimmed_shore[-1]['x'], 14.0)
+        self.assertEqual(pond_early_shore.terrain_sample(trimmed_shore[-1]['x'], 0.0)['water_depth'], 0.0)
+
+        # 3. Deep-water destination (e.g. WP05 depth=1.64 or WP31 depth=1.38) approached from
+        #    dry shore or shallower water MUST NOT push deeper into water.
+        deep_dest_liquid = FakeLiquid(lambda x, y: 0.0 if x <= 11.0 else (1.1 if x <= 16.0 else 1.6))
+        trimmed_dry_to_deep = worker.trim_path_to_radius(dry_path, dry_dest, 10.0, liquid=deep_dest_liquid)
+        self.assertEqual(trimmed_dry_to_deep[-1]['x'], 10.0)
+        trimmed_shallow_to_deep = worker.trim_path_to_radius(dry_path, dry_dest, 6.0, liquid=deep_dest_liquid)
+        self.assertEqual(trimmed_shallow_to_deep[-1]['x'], 14.0)
+
+        # 4. Real Dustwallow WP24 -> new WP25 ([-3413.493,-3214.158] -> [-3401.682,-3200.444]) reproduction:
+        #    without liquid guard it stopped mid-pond (depth ~1.56 yd); with liquid guard it advances
+        #    onto the dry east bank (depth == 0.0) where spot:27 -> spot:28 passes.
+        wp24 = [-3413.493, -3214.158, 30.34277]
+        wp25 = [-3401.682, -3200.444, 30.47256]
+        wp26 = [-3414.802, -3158.41, 39.80511]
+        pond_path = [
+            {
+                'x': wp24[0] + (wp25[0] - wp24[0]) * (i / 36.0),
+                'y': wp24[1] + (wp25[1] - wp24[1]) * (i / 36.0),
+                'z': 30.65,
+            }
+            for i in range(37)
+        ]
+        maps_dir = Path(os.environ.get('AGENT_WOW_MAPS', '/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/maps'))
+        if (maps_dir / '0013838.map').is_file():
+            real_liquid = OutdoorLiquidMap(maps_dir, 1)
+        else:
+            # Fallback synthetic profile matching the real Dustwallow pond depths along WP24 -> WP25.
+            def _pond_depth(x, y):
+                d_dest = math.hypot(x - wp25[0], y - wp25[1])
+                if d_dest <= 0.6 or d_dest >= 17.5:
+                    return 0.0
+                if d_dest <= 2.0:
+                    return 0.25
+                return 1.6
+            real_liquid = FakeLiquid(_pond_depth)
+
+        legacy_trimmed = worker.trim_path_to_radius(pond_path, wp25, 12.75)
+        legacy_depth = (real_liquid.terrain_sample(legacy_trimmed[-1]['x'], legacy_trimmed[-1]['y']) or {}).get('water_depth', 0.0)
+        self.assertGreater(legacy_depth, 1.0)
+
+        fixed_trimmed = worker.trim_path_to_radius(pond_path, wp25, 12.75, liquid=real_liquid)
+        fixed_end = fixed_trimmed[-1]
+        fixed_depth = (real_liquid.terrain_sample(fixed_end['x'], fixed_end['y']) or {}).get('water_depth', 0.0)
+        self.assertEqual(fixed_depth, 0.0)
+        self.assertLessEqual(math.hypot(fixed_end['x'] - wp25[0], fixed_end['y'] - wp25[1]), 0.5)
+
+        # 5. SpawnPatrolMemory with liquid must NOT mark dry spot:27 arrived/visited while standing
+        #    in the pond after combat (e.g. [-3407.211, -3210.1387], dist=11.1 yd <= 15.0 yd).
+        patrol_data = {
+            'bounds': [-3605, -3320, -3295, -2925],
+            'min_patrol_spots': 2,
+            'spot_radius': 20.0,
+            'attack_radius': 30.0,
+            'sweep_ids': [26, 27, 28],
+            'spots': [
+                {'id': 26, 'pos': wp24, 'nav_pos': wp24},
+                {'id': 27, 'pos': wp25, 'nav_pos': wp25},
+                {'id': 28, 'pos': wp26, 'nav_pos': wp26},
+            ],
+        }
+        mem = SpawnPatrolMemory.from_dict(patrol_data, liquid=real_liquid)
+        mem.sweep_cursor = 1  # pointing at spot:27
+        pond_here = [-3407.211, -3210.1387, 28.815897]
+        self.assertGreater((real_liquid.terrain_sample(pond_here[0], pond_here[1]) or {}).get('water_depth', 0.0), 1.0)
+        dest_from_pond = mem.next_destination(pond_here, now=100.0)
+        self.assertIsNotNone(dest_from_pond)
+        self.assertEqual(dest_from_pond['key'], 'spot:27')
+        self.assertIsNone(mem._spot_by_id(27)['last_visited_at'])
+
+        # Once on the dry east bank at WP25, spot:27 IS marked visited and sweep advances to spot:28.
+        dest_from_bank = mem.next_destination(wp25, now=105.0)
+        self.assertIsNotNone(dest_from_bank)
+        self.assertEqual(dest_from_bank['key'], 'spot:28')
+        self.assertEqual(mem._spot_by_id(27)['last_visited_at'], 105.0)
+
+        # 6. When resident Detour nav + maps/mmaps are present (WSL), verify the real WP24 -> WP25
+        #    trimmed landing point routes directly to spot:28 with 100% PASS.
+        resident_nav = ROOT / '.cache/region_nav_resident'
+        mmaps_dir = Path(os.environ.get('AGENT_WOW_MMAPS', '/mnt/c/Azerothcore/azerothcore-wotlk/build/bin/Debug/data/mmaps'))
+        if resident_nav.is_file() and mmaps_dir.is_dir() and (maps_dir / '0013838.map').is_file():
+            old_ab = os.environ.get('AGENT_WOW_NAV_CORRIDOR_AB')
+            old_flags = os.environ.get('AGENT_WOW_NAV_INCLUDE_FLAGS')
+            os.environ['AGENT_WOW_NAV_CORRIDOR_AB'] = '1'
+            os.environ['AGENT_WOW_NAV_INCLUDE_FLAGS'] = '13'
+            from agent_wow_direct_escape import surface as nav_surface
+            import agent_wow_session as sess
+            densify_cls = next(
+                getattr(sess, n) for n in dir(sess) if hasattr(getattr(sess, n), '_densify')
+            )
+            fake_backend = type('FakeNavBackend', (), {
+                '_densify': staticmethod(densify_cls._densify),
+                'cursor': 0,
+                'drain': lambda self: {
+                    'connected': True,
+                    'transport_poll': {'caught_up': True},
+                    'errors': [],
+                    'visible_objects': [],
+                    'self': {'guid': '14', 'health': 1600, 'max_health': 1600, 'in_combat': False, 'ghost': False},
+                },
+            })()
+            fake_backend._nav = worker.ObservedNav(
+                fake_backend, resident_nav, mmaps_dir, lambda *a: None, persistent=True, map_id=1
+            )
+            try:
+                fake_backend._nav.reset()
+                real_ps = nav_surface(fake_backend, wp24, wp25)
+                real_trimmed = worker.trim_path_to_radius(real_ps, wp25, 12.75, liquid=real_liquid)
+                land = real_trimmed[-1]
+                land_sample = real_liquid.terrain_sample(land['x'], land['y']) or {}
+                self.assertEqual(land_sample.get('water_depth', 0.0), 0.0)
+                land_z = land_sample.get('ground_z', land['z'])
+                fake_backend._nav.reset()
+                next_ps = nav_surface(fake_backend, [land['x'], land['y'], land_z], wp26)
+                self.assertGreater(len(next_ps), 10)
+            finally:
+                fake_backend._nav.close()
+                if old_ab is None:
+                    os.environ.pop('AGENT_WOW_NAV_CORRIDOR_AB', None)
+                else:
+                    os.environ['AGENT_WOW_NAV_CORRIDOR_AB'] = old_ab
+                if old_flags is None:
+                    os.environ.pop('AGENT_WOW_NAV_INCLUDE_FLAGS', None)
+                else:
+                    os.environ['AGENT_WOW_NAV_INCLUDE_FLAGS'] = old_flags
+
 
 if __name__ == '__main__':
     unittest.main()
