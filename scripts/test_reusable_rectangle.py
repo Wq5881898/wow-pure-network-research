@@ -4049,6 +4049,92 @@ class ReusableRectangleTests(unittest.TestCase):
             )
         self.assertLessEqual(stall_calls[0], worker.MAX_CONSECUTIVE_PARTIAL_RETREAT_STALLS)
 
+    def test_tanaris_manual_high_prepull_and_hard_fight_incoming_decisions(self):
+        """Tanaris manual stages enforce high pre-pull HP (0.82/0.78) and stand-and-fight 1v1/1v2 instead of self_hp_not_above_enemy retreats."""
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+
+        for rel in (
+            'data/stages/40_43_tanaris_manual.json',
+            'data/stages/43_46_tanaris_manual.json',
+            'data/stages/47_49_tanaris_manual.json',
+        ):
+            spec = json.loads((ROOT / rel).read_text(encoding='utf-8'))
+            self.assertEqual(spec['pre_pull_hp_ratio'], 0.82)
+            self.assertEqual(spec['search_hp_ratio'], 0.82)
+            self.assertEqual(spec['search_move_hp_ratio'], 0.78)
+            self.assertEqual(spec['consumables']['eat_below_hp_ratio'], 0.78)
+            self.assertEqual(spec['consumables']['stop_hp_ratio'], 0.90)
+            self.assertEqual(spec['max_simultaneous_attackers'], 2)
+            self.assertEqual(spec['multi_attacker_floor_ratio'], 0.25)
+            self.assertEqual(spec['multi_attacker_engage_min_ratio'], 0.48)
+            self.assertEqual(spec['multi_attacker_max_level_delta'], 5)
+            self.assertEqual(spec['max_defend_level_delta'], 5)
+
+        worker.configure('fixture_tanaris_hard_fight', ROOT / 'data/stages/40_43_tanaris_manual.json', char_guid='14')
+        self.assertEqual(worker.search_hp_ratio(), 0.82)
+        self.assertEqual(worker.search_move_hp_ratio(), 0.78)
+        self.assertEqual(worker.target_engage_min_ratio(40, 42), 0.82)
+        self.assertEqual(worker.target_engage_min_ratio(40, 43), 0.82)
+
+        here = [-7123.0, -3610.0, 8.0]
+        escape = {'origin': list(here), 'points': [dict(zip('xyz', here))]}
+
+        def make_state(self_hp, attackers):
+            vis = []
+            evs = []
+            for idx, (guid, entry, lv, hp) in enumerate(attackers, 1):
+                vis.append({
+                    'guid': guid,
+                    'type_id': 3,
+                    'entry': entry,
+                    'level': lv,
+                    'rank': 0,
+                    'health': hp,
+                    'max_health': hp,
+                    'movement': {'position_xyzo': [here[0] + 2.0, here[1], here[2], 0.0]},
+                    'server_motion': {'end': [here[0] + 2.0, here[1], here[2]], 'start': [here[0] + 2.0, here[1], here[2]], 'start_ms': 0, 'duration_ms': 0},
+                })
+                evs.append({'sequence': idx, 'kind': 'attack_start', 'attack': {'attacker_guid': guid, 'target_guid': '14'}})
+            return {
+                'self': {'guid': '14', 'level': 40, 'health': self_hp, 'max_health': 1909, 'in_combat': True, 'ghost': False},
+                'visible_objects': vis,
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'event_log': evs,
+            }
+
+        # Exact r3_s1 Event 1 & 3: 1229/1909 (64.4%) vs Lv43 Glasshide Basilisk (2060 HP) -> engage!
+        dec, det = worker.evaluate_recovery_incoming(
+            make_state(1229, [('b1', 5419, 43, 2060)]), here, escape, 680, lambda s, g: True, 0
+        )
+        self.assertEqual((dec, det['reason']), ('engage', 'healthy_single_near_level_attacker'))
+
+        # Exact r3_s1 Event 2: 966/1909 (50.6%) vs Lv41 Scorpid Hunter (1903 HP) -> engage!
+        dec, det = worker.evaluate_recovery_incoming(
+            make_state(966, [('s1', 5422, 41, 1903)]), here, escape, 680, lambda s, g: True, 0
+        )
+        self.assertEqual((dec, det['reason']), ('engage', 'healthy_single_near_level_attacker'))
+
+        # 1v2 ADD at 50.0% HP (955/1909) vs Lv43 Basilisk + Lv42 Hyena -> stand and fight!
+        dec, det = worker.evaluate_recovery_incoming(
+            make_state(955, [('b1', 5419, 43, 2060), ('h1', 5425, 42, 1980)]), here, escape, 680, lambda s, g: True, 0
+        )
+        self.assertEqual((dec, det['reason']), ('engage', 'healthy_two_ordinary_attackers'))
+
+        # 1v3 ADD (exceeds max_simultaneous_attackers=2) -> retreat!
+        dec, det = worker.evaluate_recovery_incoming(
+            make_state(1600, [('b1', 5419, 43, 2060), ('h1', 5425, 42, 1980), ('r1', 5428, 41, 1900)]),
+            here, escape, 680, lambda s, g: True, 0
+        )
+        self.assertEqual(dec, 'retreat')
+
+        # Below combat_floor (650 <= 680) -> still retreat safely!
+        dec, det = worker.evaluate_recovery_incoming(
+            make_state(650, [('s1', 5422, 41, 1903)]), here, escape, 680, lambda s, g: True, 0
+        )
+        self.assertEqual((dec, det['reason']), ('retreat', 'unsafe_recovery_state'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -24,8 +24,8 @@ from agent_wow_accepted_escape import (
     SEGMENT_MATCH_TOL,
     accepted_prefix,
     bind_reverse,
-    remaining_polyline_after_landing,
 )
+from agent_wow_movement_progress import commit_accepted_move, movement_progress, submitted_path_points
 from agent_wow_direct_escape import build,xyz,shape,surface
 from agent_wow_field_guard import assess
 from efficiency_session import player_progress
@@ -40,7 +40,6 @@ from agent_wow_surface import (
     expected_solved_endpoint,
     gravity_enabled_by_env,
     send_solved_follow_path,
-    solved_water_z_bounds,
 )
 
 
@@ -49,64 +48,6 @@ def expected_landing_endpoint(chunk, solved_info=None):
     return expected_solved_endpoint(xyz(chunk[-1]), solved_info)
 
 
-def submitted_path_points(chunk, solved_info=None):
-    """Return the actual polyline submitted to bridge.follow_path for escape binding.
-
-    Uses `solved_info['points']` when `send_solved_follow_path` solved the chunk:
-    - Fall/projectile segments (`had_fall=True`): accept non-empty finite solved
-      points consistent with `solved_info['endpoint']`.
-    - Ground/vmap/wade/swim surface-snapped segments (`had_fall=False`): require
-      1-to-1 length with `chunk`, every point XY-locked (<= 0.15 yd), and vertical
-      snap within `solved_water_z_bounds` (`[-1.5, +1.5]` yd on dry ground/vmap,
-      `[-4.0, +1.5]` yd when wading down to riverbed `ground_z`, `[-4.0, +4.0]` yd
-      when swimming).
-    Otherwise falls back strictly to `chunk` so stale or bogus solver output never
-    weakens `accepted_prefix` or `bind_reverse` invariants.
-    """
-    if not chunk or not isinstance(solved_info, dict) or not solved_info.get('solved'):
-        return chunk
-    solved_pts = solved_info.get('points')
-    if not isinstance(solved_pts, (list, tuple)) or not solved_pts:
-        return chunk
-    normalized = []
-    for pt in solved_pts:
-        try:
-            p3 = xyz(pt)
-            x, y, z = float(p3[0]), float(p3[1]), float(p3[2])
-        except (KeyError, IndexError, TypeError, ValueError):
-            return chunk
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
-            return chunk
-        normalized.append({'x': x, 'y': y, 'z': z})
-    if solved_info.get('had_fall'):
-        ep = solved_info.get('endpoint')
-        if isinstance(ep, (list, tuple)) and len(ep) >= 3:
-            try:
-                ep3 = [float(ep[0]), float(ep[1]), float(ep[2])]
-            except (TypeError, ValueError):
-                return chunk
-            if not all(map(math.isfinite, ep3)) or math.dist(xyz(normalized[-1]), ep3) > 0.15:
-                return chunk
-        return normalized
-    if len(normalized) != len(chunk):
-        return chunk
-    total_pts = len(normalized)
-    for idx, (sp, rp) in enumerate(zip(normalized, chunk)):
-        r3 = xyz(rp)
-        if math.hypot(sp['x'] - float(r3[0]), sp['y'] - float(r3[1])) > 0.15:
-            return chunk
-        min_dz, max_dz = solved_water_z_bounds(solved_info, index=idx, total_points=total_pts)
-        dz = sp['z'] - float(r3[2])
-        if dz < min_dz or dz > max_dz:
-            return chunk
-    return normalized
-
-
-def commit_accepted_move(escape, chunk, reply, actual, solved_info=None):
-    """Validate an accepted move against its actual submitted polyline and rebind escape."""
-    committed = submitted_path_points(chunk, solved_info)
-    rebound = bind_reverse(escape, accepted_prefix(committed, escape['origin'], [reply]), actual)
-    return rebound, committed
 from agent_wow_target_loop import (
     FAILURE_BLACKLIST_SECONDS, POSTKILL_DWELL_SECONDS, active_objective_counts, choose_from_scan,
     note_failure, occupied, patrol_objective_scores)
@@ -628,6 +569,8 @@ def search_move_hp_ratio(spec=None):
     base=search_hp_ratio(cfg)
     if cfg.get('strict_field_recovery'):
         return base
+    if 'search_move_hp_ratio' in cfg and cfg['search_move_hp_ratio'] is not None:
+        return min(base, max(0.0, float(cfg['search_move_hp_ratio'])))
     cons_cfg=resolve_consumables_config(cfg.get('consumables'))
     if cons_cfg.get('enabled'):
         eat_ratio=float(cons_cfg.get('eat_below_hp_ratio', 0.72))
@@ -2738,9 +2681,10 @@ def reconcile_partial_retreat_chunk(
     act = list(actual[:3])
     anchor = escape['safe_anchor']
     committed = submitted_path_points(chunk, solved_info)
-    rem_chunk = remaining_polyline_after_landing(committed, here, act, segment_tol=segment_tol)
-    if rem_chunk is None:
+    progress = movement_progress(committed, here, act, segment_tol=segment_tol)
+    if progress is None:
         return None, None, None
+    rem_chunk = progress.remaining
 
     moved_dist = math.dist(here, act)
     if math.dist(act, anchor[:3]) <= 0.15:
@@ -2840,11 +2784,11 @@ def recalibrate_retreat_escape(
         )
 
     if escape and escape.get('points') and escape.get('origin') is not None:
-        tail = remaining_polyline_after_landing(
+        progress = movement_progress(
             escape['points'], escape['origin'], act, segment_tol=segment_tol,
         )
-        if tail is not None:
-            cand_pts = points([act]) + tail
+        if progress is not None:
+            cand_pts = points([act]) + progress.remaining
             if validate_escape_points(cand_pts, act, anc):
                 return (
                     dict(

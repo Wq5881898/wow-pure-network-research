@@ -116,7 +116,14 @@ def main():
     try:
         spawns = query_map_spawns(1)
         factions = load_faction_table()
-        reclaim_pt, min_hostile_yd = pick_safe_reclaim(corpse_pos, goal, spawns, factions, liquid_map, solver)
+        # First check if a clean point directly on back_5 is within 31yd of corpse_pos with 0 hostile blockers.
+        direct_back_idx = None
+        for i in range(len(back_5) - 1, -1, -1):
+            if math.dist(back_5[i], corpse_pos) <= 31.0:
+                aud_i = audit_corridor(back_5[i:], spawns, factions, player_level=40)
+                if aud_i['hostile_blockers'] == 0:
+                    direct_back_idx = i
+                    break
 
         with ResidentNav(1) as nav:
             # Ghost prefix: smooth flat path from graveyard around east wall -> join_pt
@@ -135,16 +142,30 @@ def main():
             for i in range(1, len(g_to_join) - 1):
                 g_to_join[i] = snap_z(g_to_join[i], liquid_map, solver)
 
-            # Retreat from reclaim_pt to goal via Detour (check if south detour is cleaner)
-            rec_to_goal = resample_path_5yd(nav.safe_hop(reclaim_pt, goal))
-            rec_to_goal[0] = reclaim_pt
-            rec_to_goal[-1] = goal
-            for i in range(1, len(rec_to_goal) - 1):
-                rec_to_goal[i] = snap_z(rec_to_goal[i], liquid_map, solver)
-
-            goal_to_rec = list(reversed(rec_to_goal))
-            prefix_path = g_to_join + out_5[gate_idx + 1:] + goal_to_rec[1:]
-            retreat_path = rec_to_goal + back_5[1:]
+            if direct_back_idx is not None:
+                reclaim_pt = back_5[direct_back_idx]
+                min_hostile_yd = round(min(
+                    (math.hypot(reclaim_pt[0] - s['x'], reclaim_pt[1] - s['y'])
+                     for s in spawns
+                     if factions.get(s['faction']) and s.get('type') != 8
+                     and (factions[s['faction']][5] & 5 or 2 in factions[s['faction']][6:10])),
+                    default=999.0,
+                ), 1)
+                out_reclaim_idx = min(range(len(out_5)), key=lambda i: math.dist(out_5[i], reclaim_pt))
+                prefix_path = g_to_join + out_5[gate_idx + 1:out_reclaim_idx + 1]
+                prefix_path[-1] = reclaim_pt
+                retreat_path = back_5[direct_back_idx:]
+            else:
+                reclaim_pt, min_hostile_yd = pick_safe_reclaim(corpse_pos, goal, spawns, factions, liquid_map, solver)
+                # Retreat from reclaim_pt to goal via Detour
+                rec_to_goal = resample_path_5yd(nav.safe_hop(reclaim_pt, goal))
+                rec_to_goal[0] = reclaim_pt
+                rec_to_goal[-1] = goal
+                for i in range(1, len(rec_to_goal) - 1):
+                    rec_to_goal[i] = snap_z(rec_to_goal[i], liquid_map, solver)
+                goal_to_rec = list(reversed(rec_to_goal))
+                prefix_path = g_to_join + out_5[gate_idx + 1:] + goal_to_rec[1:]
+                retreat_path = rec_to_goal + back_5[1:]
             # corpse_recovery_run reverses tail_path to walk from reclaim_pt -> anchor
             tail_path = list(reversed(retreat_path))
             road_path = [reclaim_pt]
