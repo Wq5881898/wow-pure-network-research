@@ -4135,6 +4135,182 @@ class ReusableRectangleTests(unittest.TestCase):
         )
         self.assertEqual((dec, det['reason']), ('retreat', 'unsafe_recovery_state'))
 
+    def test_slowed_stand_and_fight_blocks_retreat_on_ordinary_mobs_but_retreats_on_elite_or_overlevel(self):
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure('fixture_slow_stand', ROOT / 'data/stages/43_46_tanaris_manual.json', char_guid='14')
+
+        here = [-8200.0, -4050.0, 10.5]
+        escape = {'origin': list(here), 'points': [dict(zip('xyz', here))]}
+        proof = types.SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
+        proof_low = types.SimpleNamespace(terminal='alive', recovery_required=True, reasons=('actual100',))
+
+        def mk_state(self_hp, mobs, *, run_speed=7.0, rooted=False):
+            vis = []
+            evs = []
+            for idx, (guid, entry, lv, hp, rank) in enumerate(mobs, 1):
+                vis.append({
+                    'guid': guid, 'type_id': 3, 'entry': entry, 'level': lv, 'rank': rank,
+                    'health': hp, 'max_health': 2200, 'health_transmitted': True,
+                    'in_combat': True, 'target_guid': '14',
+                    'movement': {'position_xyzo': [here[0] + 2.5, here[1], here[2], 0.0]},
+                })
+                evs.append({'sequence': idx, 'kind': 'attack_start', 'attack': {'attacker_guid': guid, 'target_guid': '14'}})
+            return {
+                'self': {
+                    'guid': '14', 'level': 43, 'health': self_hp, 'max_health': 2131,
+                    'in_combat': True, 'ghost': False, 'run_speed': run_speed, 'rooted': rooted,
+                },
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': vis,
+                'event_log': evs,
+            }
+
+        three_ordinary = [('m1', 5426, 44, 1900, 0), ('m2', 5426, 45, 2100, 0), ('m3', 5423, 44, 2000, 0)]
+        # 1) Normal speed (7.0) vs 3 ordinary mobs -> still triggers refresh_multi_attacker_retreat
+        st_fast = mk_state(1500, three_ordinary, run_speed=7.0)
+        stopped_fast, _ = worker.evaluate_refresh_guard(
+            st_fast, 'm1', proof, 1000, 9999.0, 100.0, 760, True, lambda s, g: False, 10,
+        )
+        self.assertIsNotNone(stopped_fast)
+        self.assertEqual(stopped_fast[0], 'refresh_multi_attacker_retreat')
+
+        # 2) Slowed run_speed (< 6.5) vs 3 ordinary mobs -> PROHIBITS retreat, fires stand-and-fight!
+        stand_events = []
+        st_slow = mk_state(1500, three_ordinary, run_speed=4.2)
+        stopped_slow, _ = worker.evaluate_refresh_guard(
+            st_slow, 'm1', proof, 1000, 9999.0, 100.0, 760, True, lambda s, g: False, 11,
+            on_stand_and_fight=stand_events.append,
+        )
+        self.assertIsNone(stopped_slow)
+        self.assertEqual(len(stand_events), 1)
+        self.assertTrue(stand_events[0]['stand_and_fight_slowed'])
+        self.assertEqual(stand_events[0]['reason'], 'run_speed_slowed')
+
+        # 3) Known slow aura (7992 Slowing Poison / 3604 Tendon Rip / 1604 Dazed) even if run_speed missing -> stand and fight at low HP too!
+        st_aura = mk_state(500, three_ordinary, run_speed=7.0)
+        auras_7992 = {0: {'spell': 7992, 'expires': 999999.0}}
+        stand_aura_events = []
+        stopped_aura, _ = worker.evaluate_refresh_guard(
+            st_aura, 'm1', proof_low, 1000, 9999.0, 100.0, 760, True, lambda s, g: False, 12,
+            active_auras=auras_7992, on_stand_and_fight=stand_aura_events.append,
+        )
+        self.assertIsNone(stopped_aura)
+        self.assertTrue(any(e.get('reason') == 'slow_aura' for e in stand_aura_events))
+
+        # 4) classify_non_dead_post_fight & evaluate_recovery_incoming & should_handoff_post_kill_attacker also stay in fight when slowed
+        act = worker.classify_non_dead_post_fight(
+            st_slow, self_guid='14', progression=True, healthy=False,
+            add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: False,
+        )
+        self.assertEqual(act, 'combat_handoff')
+        dec, det = worker.evaluate_recovery_incoming(st_slow, here, escape, 760, lambda s, g: False, 1000)
+        self.assertEqual((dec, det['reason']), ('engage', 'stand_and_fight_slowed'))
+        can_ho, low_ho = worker.should_handoff_post_kill_attacker(
+            st_aura, self_guid='14', encounter_fn=lambda s, g: False, base_floor=760, active_auras=auras_7992,
+        )
+        self.assertEqual((can_ho, low_ho), (True, True))
+
+        # 5) Elite attacker or over-level attacker (> self + max_defend_level_delta=4 -> Lv48) MUST STILL RETREAT even when slowed!
+        st_elite = mk_state(1500, [('m1', 5426, 44, 1900, 0), ('e1', 5426, 44, 5000, 1)], run_speed=4.2)
+        stopped_elite, _ = worker.evaluate_refresh_guard(
+            st_elite, 'm1', proof, 1000, 9999.0, 100.0, 760, True, lambda s, g: False, 13,
+        )
+        self.assertIsNotNone(stopped_elite)
+        self.assertEqual(stopped_elite[0], 'refresh_multi_attacker_retreat')
+
+        st_over = mk_state(1500, [('m1', 5426, 48, 2600, 0), ('m2', 5426, 44, 1900, 0)], run_speed=4.2)
+        stopped_over, _ = worker.evaluate_refresh_guard(
+            st_over, 'm1', proof, 1000, 9999.0, 100.0, 760, True, lambda s, g: False, 14,
+        )
+        self.assertIsNotNone(stopped_over)
+        self.assertEqual(stopped_over[0], 'refresh_multi_attacker_retreat')
+
+    def test_recovery_temporary_cc_face_rejected_waits_for_cc_and_syncs_unroot_vertical_z(self):
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure('fixture_r12_cc', ROOT / 'data/stages/40_43_tanaris_manual.json', char_guid='14')
+
+        # Exact r12_s1 (02:08:05-02:08:11) coordinates & Lv42 5419 Glasshide Basilisk
+        here_pre = [-7227.0776, -3454.1267, 19.85497]
+        here_unroot = [-7227.0776, -3454.1267, 18.729204]  # 1.126yd vertical settle on 0x0EA unroot
+        escape = {'origin': list(here_pre), 'points': [dict(zip('xyz', here_pre)), {'x': -7220.0, 'y': -3460.0, 'z': 15.0}]}
+
+        def mk_basilisk_state(hp, *, stunned=False, rooted=False, mobs=None):
+            mob_list = mobs if mobs is not None else [('b1', 5419, 42, 2000, 0)]
+            vis = [
+                {
+                    'guid': g, 'type_id': 3, 'entry': ent, 'level': lv, 'rank': r,
+                    'health': mhp, 'max_health': 2100, 'health_transmitted': True,
+                    'in_combat': True, 'target_guid': '14',
+                    'movement': {'position_xyzo': [-7227.92, -3455.68, 20.31, 0.0]},
+                }
+                for g, ent, lv, mhp, r in mob_list
+            ]
+            evs = [
+                {'sequence': idx, 'kind': 'attack_start', 'attack': {'attacker_guid': g, 'target_guid': '14'}}
+                for idx, (g, _ent, _lv, _mhp, _r) in enumerate(mob_list, 1)
+            ]
+            return {
+                'self': {
+                    'guid': '14', 'level': 42, 'health': hp, 'max_health': 2075,
+                    'in_combat': True, 'ghost': False, 'run_speed': 7.0,
+                    'stunned': stunned, 'crowd_controlled': stunned,
+                    'rooted': rooted, 'movement_blocked': bool(stunned or rooted),
+                },
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': vis,
+                'event_log': evs,
+            }
+
+        # 1) While stunned by Crystal Flash (5106) at 1939/2075 HP after face_rejected -> wait patiently up to 8s!
+        st_stun = mk_basilisk_state(1939, stunned=True, rooted=True)
+        act_wait, det_wait = worker.evaluate_reconcile_incoming_action(
+            st_stun, here_pre, escape,
+            self_guid='14', health_floor=420, encounter_fn=lambda s, g: True, now_ms=1000,
+            cc_wait_elapsed=4.5, cc_wait_budget=8.0, recent_face_rejected=True,
+        )
+        self.assertEqual(act_wait, 'wait')
+        self.assertTrue(det_wait.get('cc_wait'))
+        self.assertEqual(det_wait.get('reason'), 'temporary_cc_wait')
+
+        # 2) When Crystal Flash breaks (unroot drops Z by 1.126yd) at 1897/2075 HP -> NO unsafe_recovery_state!
+        synced_esc, was_synced = worker.sync_escape_vertical_origin(escape, here_unroot)
+        self.assertTrue(was_synced)
+        self.assertAlmostEqual(synced_esc['origin'][2], here_unroot[2], places=4)
+
+        st_free = mk_basilisk_state(1897, stunned=False, rooted=False)
+        dec_free, det_free = worker.evaluate_recovery_incoming(
+            st_free, here_unroot, escape, 420, lambda s, g: True, 1000,
+        )
+        self.assertEqual(dec_free, 'engage')
+        act_contact, det_contact = worker.evaluate_reconcile_incoming_action(
+            st_free, here_unroot, synced_esc,
+            self_guid='14', health_floor=420, encounter_fn=lambda s, g: True, now_ms=1000,
+            cc_wait_elapsed=0.5, cc_wait_budget=8.0, recent_face_rejected=True,
+        )
+        self.assertEqual(act_contact, 'contact')
+        self.assertEqual(det_contact['unit']['guid'], 'b1')
+
+        # 3) Safety invariant: if an elite appears or HP drops below health_floor while stunned -> MUST retreat, not wait!
+        st_low = mk_basilisk_state(380, stunned=True, rooted=False)
+        act_low, _ = worker.evaluate_reconcile_incoming_action(
+            st_low, here_pre, escape,
+            self_guid='14', health_floor=420, encounter_fn=lambda s, g: True, now_ms=1000,
+            cc_wait_elapsed=1.0, cc_wait_budget=8.0, recent_face_rejected=True,
+        )
+        self.assertEqual(act_low, 'retreat')
+
+        st_elite = mk_basilisk_state(1939, stunned=True, rooted=False, mobs=[('e1', 5419, 42, 5000, 1)])
+        act_el, _ = worker.evaluate_reconcile_incoming_action(
+            st_elite, here_pre, escape,
+            self_guid='14', health_floor=420, encounter_fn=lambda s, g: True, now_ms=1000,
+            cc_wait_elapsed=1.0, cc_wait_budget=8.0, recent_face_rejected=True,
+        )
+        self.assertEqual(act_el, 'retreat')
+
 
 if __name__ == '__main__':
     unittest.main()

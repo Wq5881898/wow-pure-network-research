@@ -535,6 +535,80 @@ def _pick_corpse_reclaim_point(corpse_pos, retreat_path, spec):
     return [float(best[0]), float(best[1]), float(best[2])]
 
 
+def _build_corpse_retreat_via_base_back(
+    start_pos,
+    anchor,
+    base_back,
+    *,
+    map_id=1,
+    query_fn=_query_detour_surface_path,
+    min_anchor_clearance=65.0,
+    min_start_distance=55.0,
+):
+    """Connect `start_pos` onto a stage's pre-verified `base.back` corridor (e.g. Gadgetzan east gate).
+
+    Strictly Detour-only (never uses Spirit Healer). Excludes in-town tail points within
+    `min_anchor_clearance` yards of `anchor` when `start_pos` is outside town so Detour
+    cannot cut across city walls (e.g. Gadgetzan north wall).
+    """
+    if not (isinstance(base_back, list) and len(base_back) >= 2):
+        return None
+    anc = [float(anchor[0]), float(anchor[1]), float(anchor[2])]
+    start = [float(start_pos[0]), float(start_pos[1]), float(start_pos[2])]
+    if math.dist(start, anc) <= float(min_start_distance):
+        return None
+    back_pts = []
+    for p in base_back:
+        if isinstance(p, (list, tuple)) and len(p) >= 3:
+            back_pts.append([float(p[0]), float(p[1]), float(p[2])])
+        elif isinstance(p, dict) and all(k in p for k in ('x', 'y', 'z')):
+            back_pts.append([float(p['x']), float(p['y']), float(p['z'])])
+    if len(back_pts) < 2 or math.dist(back_pts[-1], anc) > 1.0:
+        return None
+
+    outside_indices = [
+        i for i, pt in enumerate(back_pts)
+        if math.dist(pt, anc) >= float(min_anchor_clearance)
+    ]
+    eligible = outside_indices if outside_indices else list(range(len(back_pts) - 1))
+    ranked = sorted(eligible, key=lambda i: math.dist(start, back_pts[i]))
+    candidates = []
+    for idx in ranked:
+        pt = back_pts[idx]
+        if any(math.dist(pt, back_pts[prev]) < 15.0 for prev in candidates):
+            continue
+        candidates.append(idx)
+        if len(candidates) >= 6:
+            break
+
+    for idx in candidates:
+        join_pt = back_pts[idx]
+        if math.dist(start, join_pt) <= 0.15:
+            connector = [start, join_pt]
+        else:
+            try:
+                connector = query_fn(start, join_pt, map_id=map_id)
+            except Exception:
+                continue
+            if not connector or len(connector) < 2:
+                continue
+            if math.dist(connector[0][:3], start) > 1.0 or math.dist(connector[-1][:3], join_pt) > 1.0:
+                continue
+        raw_stitched = [list(map(float, p[:3])) for p in connector[:-1]] + back_pts[idx:]
+        stitched = []
+        for pt in raw_stitched:
+            if not stitched or math.dist(stitched[-1], pt) > 1e-4:
+                stitched.append(pt)
+        if len(stitched) >= 2 and math.dist(stitched[-1], anc) <= 1.0:
+            return stitched, {
+                'join_index': idx,
+                'join_point': join_pt,
+                'connector_points': len(connector),
+                'corridor_points': len(back_pts) - idx,
+            }
+    return None
+
+
 def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=None, spec=None,
                            reclaim_via=None, ghost_via=()):
     """Run Detour-only corpse recovery via scripts/corpse_recovery_run.py (never uses Spirit Healer)."""
@@ -559,6 +633,9 @@ def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=No
         return {'ok': False, 'run_id': recovery_run_id, 'error': f"corpse_map_mismatch:{corpse.get('map')}!={map_id}"}
 
     corpse_pos = corpse['position']
+    base_back = base.get('back') if isinstance(base.get('back'), list) else None
+    retreat_corridor_source = 'direct_detour'
+    corridor_join_info = None
     if (reclaim_via is None and stage_spec.get('jadefire_continuous') is True
             and stage_spec.get('stage_id') == '54_56_felwood_jadefire_run'
             and map_id == 1 and math.dist(anchor, [6547.33, -1046.21, 444.035]) <= .15):
@@ -570,10 +647,30 @@ def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=No
                 reclaim_via = [north, [6475, -955, 432.275], [6499, -994, 431.23257],
                                [6508, -1012, 426.69489], [6510.01123, -1032.63782, 431.38745]]
     if reclaim_via is None:
-        retreat_from_corpse = _query_detour_surface_path(corpse_pos, anchor, map_id=map_id)
+        via_back_corpse = (
+            _build_corpse_retreat_via_base_back(
+                corpse_pos, anchor, base_back, map_id=map_id, query_fn=_query_detour_surface_path,
+            )
+            if base_back else None
+        )
+        if via_back_corpse is not None:
+            retreat_from_corpse, _ = via_back_corpse
+        else:
+            retreat_from_corpse = _query_detour_surface_path(corpse_pos, anchor, map_id=map_id)
         reclaim_pt = _pick_corpse_reclaim_point(corpse_pos, retreat_from_corpse, stage_spec)
-        retreat_path = _query_detour_surface_path(reclaim_pt, anchor, map_id=map_id)
+        via_back_reclaim = (
+            _build_corpse_retreat_via_base_back(
+                reclaim_pt, anchor, base_back, map_id=map_id, query_fn=_query_detour_surface_path,
+            )
+            if base_back else None
+        )
+        if via_back_reclaim is not None:
+            retreat_path, corridor_join_info = via_back_reclaim
+            retreat_corridor_source = 'stage_base_back'
+        else:
+            retreat_path = _query_detour_surface_path(reclaim_pt, anchor, map_id=map_id)
     else:
+        retreat_corridor_source = 'reviewed_reclaim_via'
         reclaim_pt, *stops = reclaim_via
         if math.dist(corpse_pos, reclaim_pt) > 36:
             return {'ok': False, 'run_id': recovery_run_id, 'error': 'reviewed_reclaim_outside_buffered_range'}
@@ -631,6 +728,8 @@ def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=No
         'returncode': proc.returncode,
         'report_path': str(report_path),
         'corridors': {'prefix': prefix_rel, 'road': road_rel, 'tail': tail_rel},
+        'retreat_corridor_source': retreat_corridor_source,
+        'corridor_join': corridor_join_info,
         'status': report.get('status'),
         'revived': report.get('revived'),
         'corpse': report.get('corpse') or corpse,

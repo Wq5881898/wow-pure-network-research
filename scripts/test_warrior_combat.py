@@ -963,6 +963,103 @@ class WarriorCombatRotationTests(unittest.TestCase):
         self.assertEqual([p['spell'] for _, p in b.calls], [HAMSTRING])
         self.assertEqual(dispatched6[0]['reason'], 'offensive_hamstring')
 
+    def test_stand_and_fight_slowed_pops_all_learned_cooldowns_and_never_casts_unlearned(self):
+        from warrior_combat import (
+            BLOOD_FURY, BLOODRAGE, CLEAVE_RANKS, DEMORALIZING_SHOUT_RANKS,
+            RETALIATION, SWEEPING_STRIKES, THUNDER_CLAP_RANKS, WHIRLWIND,
+        )
+        clock = FakeClock(500.0)
+        b = FakeBackend()
+        # Ora's actual Lv 43 learned spells from DB character_spell + SMSG_INITIAL_SPELLS
+        learned = {
+            2457, 2687, 7384, 8205, 11549, 11554, 11565, 11572, 11608,
+            12328, 12664, 1680, 20230, 20572, 20660, 34428,
+        }
+        rot = WarriorCombat(b, clock=clock, learned_spells=learned, self_guid='14')
+        rot.shapeshift = 17  # Battle Stance
+        rot.retaliation_ready_at = 0.0
+
+        def multi_state(rage=400, self_hp=900, max_hp=2131, seq=1):
+            return {
+                'self': {
+                    'guid': '14', 'health': self_hp, 'max_health': max_hp,
+                    'in_combat': True, 'ghost': False, 'powers': [0, rage],
+                    'run_speed': 4.2,
+                },
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [
+                    {'guid': 'm1', 'type_id': 3, 'entry': 5426, 'level': 44, 'rank': 0, 'health': 2100, 'max_health': 2100, 'in_combat': True, 'target_guid': '14'},
+                    {'guid': 'm2', 'type_id': 3, 'entry': 5426, 'level': 44, 'rank': 0, 'health': 2100, 'max_health': 2100, 'in_combat': True, 'target_guid': '14'},
+                    {'guid': 'm3', 'type_id': 3, 'entry': 5423, 'level': 43, 'rank': 0, 'health': 2000, 'max_health': 2000, 'in_combat': True, 'target_guid': '14'},
+                ],
+                'event_log': [
+                    {'sequence': 1, 'kind': 'attack_start', 'attack': {'attacker_guid': 'm1', 'target_guid': '14'}},
+                    {'sequence': 2, 'kind': 'attack_start', 'attack': {'attacker_guid': 'm2', 'target_guid': '14'}},
+                    {'sequence': 3, 'kind': 'attack_start', 'attack': {'attacker_guid': 'm3', 'target_guid': '14'}},
+                ],
+            }
+
+        # Tick 1: Off-GCD Blood Fury (20572) + Bloodrage (2687, even at <70% HP!) + GCD Retaliation (20230)
+        st = multi_state(rage=250, self_hp=900)
+        d1 = rot.tick_combat(st, st['visible_objects'][0], 2.5, stand_and_fight=True)
+        spells1 = [r['spell'] for r in d1]
+        self.assertIn(BLOOD_FURY, spells1)
+        self.assertIn(BLOODRAGE, spells1)
+        self.assertIn(RETALIATION, spells1)
+        self.assertNotIn(WHIRLWIND, spells1)  # Battle Stance never casts Whirlwind
+        # Simulate SMSG_SPELL_GO cooldown confirmation for Blood Fury & Bloodrage
+        rot.blood_fury_cd_until = clock() + 120.0
+        rot.bloodrage_cd_until = clock() + 60.0
+
+        # Tick 2 (after GCD): Sweeping Strikes (12328)
+        clock.advance(2.0)
+        b.calls.clear()
+        st2 = multi_state(rage=450, self_hp=850)
+        d2 = rot.tick_combat(st2, st2['visible_objects'][0], 2.5, stand_and_fight=True)
+        self.assertEqual([r['spell'] for r in d2], [SWEEPING_STRIKES])
+
+        # Tick 3 (after GCD): Demoralizing Shout Rank 3 (11554)
+        clock.advance(2.0)
+        b.calls.clear()
+        st3 = multi_state(rage=400, self_hp=800)
+        d3 = rot.tick_combat(st3, st3['visible_objects'][0], 2.5, stand_and_fight=True)
+        self.assertEqual([r['spell'] for r in d3], [11554])
+        self.assertIn(11554, DEMORALIZING_SHOUT_RANKS)
+        # Simulate server applying 30s Demoralizing Shout debuff on m1
+        rot.auras['m1'] = {0: {'spell': 11554, 'caster': '14', 'expires': clock() + 30.0}}
+
+        # Tick 4 (after GCD + 12s post-Retaliation): Thunder Clap Rank 4 (8205) + Cleave queued on subsequent swing
+        clock.advance(12.5)
+        b.calls.clear()
+        st4 = multi_state(rage=400, self_hp=750)
+        d4 = rot.tick_combat(st4, st4['visible_objects'][0], 2.5, stand_and_fight=True)
+        self.assertEqual([r['spell'] for r in d4], [8205])
+        self.assertIn(8205, THUNDER_CLAP_RANKS)
+
+        # Tick 5 (during GCD, after pending_rage_spend settles): Cleave Rank 3 (11608) queued off-GCD instead of Heroic Strike
+        clock.advance(0.9)
+        b.calls.clear()
+        st5 = multi_state(rage=400, self_hp=700)
+        d5 = rot.tick_combat(st5, st5['visible_objects'][0], 2.5, stand_and_fight=True)
+        self.assertEqual([r['spell'] for r in d5], [11608])
+        self.assertIn(11608, CLEAVE_RANKS)
+
+        # Berserker Stance (19) with Whirlwind (1680) learned casts Whirlwind in multi stand-and-fight
+        rot_z = WarriorCombat(b, clock=clock, learned_spells={1680, 11608}, self_guid='14')
+        rot_z.shapeshift = 19
+        b.calls.clear()
+        dz = rot_z.tick_combat(multi_state(rage=350, self_hp=900), multi_state()['visible_objects'][0], 2.5, stand_and_fight=True)
+        self.assertIn(WHIRLWIND, [r['spell'] for r in dz])
+
+        # Unlearned skills must NEVER be cast even in stand_and_fight mode
+        rot_min = WarriorCombat(b, clock=clock, learned_spells={2457, 11565}, self_guid='14')
+        rot_min.shapeshift = 17
+        b.calls.clear()
+        dmin = rot_min.tick_combat(multi_state(rage=500, self_hp=800), multi_state()['visible_objects'][0], 2.5, stand_and_fight=True)
+        for r in dmin:
+            self.assertIn(r['spell'], rot_min.learned_spells)
+
 
 if __name__ == '__main__':
     unittest.main()

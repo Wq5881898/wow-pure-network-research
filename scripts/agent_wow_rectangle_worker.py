@@ -33,13 +33,14 @@ from agent_wow_neighbor_policy import REVIEWED_NEUTRAL_BEASTS, evaluate
 from agent_wow_surface_plan import hostile_entries_from_rows, load_world_rows
 from agent_wow_run_ledger import record_trial_report
 from agent_wow_bow_pull import SHOOT, bow_assist_blockers, bow_declined_before_shot, choose_pull_route, settled_bow_gap, shot_evidence
-from agent_wow_liquid import OutdoorLiquidMap, swim_segments
+from agent_wow_liquid import OutdoorLiquidMap, arrival_depth_ok, outdoor_depth, swim_segments
 from agent_wow_surface import (
     check_line_of_sight,
     create_default_motion_solver,
     expected_solved_endpoint,
     gravity_enabled_by_env,
     send_solved_follow_path,
+    unsafe_ground_transition,
 )
 
 
@@ -1250,15 +1251,6 @@ def select_safe_blocker_to_engage(
         'in_attack_range': dist <= attack_r,
     }
 
-def _point_water_depth(liquid, x, y):
-    if liquid is None:
-        return 0.0
-    sample = liquid.terrain_sample(float(x), float(y))
-    if not sample:
-        return 0.0
-    return max(0.0, float(sample.get('water_depth') or 0.0))
-
-
 def trim_path_to_radius(ps, dest, radius, *, liquid=None, max_water_depth=0.3, dry_shore_margin=1.5):
     """Trim a surface path once it enters `radius` of `dest`, preserving forward progress.
 
@@ -1269,23 +1261,22 @@ def trim_path_to_radius(ps, dest, radius, *, liquid=None, max_water_depth=0.3, d
     """
     if not ps or radius<=0:
         return ps
-    dest_depth = _point_water_depth(liquid, dest[0], dest[1]) if liquid is not None else 0.0
+    dest_depth = outdoor_depth(liquid, dest[0], dest[1]) if liquid is not None else 0.0
+    if dest_depth is None:
+        return ps
     last_wet_pt = None
     trimmed=[]
     for p in ps:
         trimmed.append(p)
-        p_depth = _point_water_depth(liquid, p['x'], p['y']) if liquid is not None else 0.0
-        if p_depth > 0.0:
+        p_depth = outdoor_depth(liquid, p['x'], p['y']) if liquid is not None else 0.0
+        if p_depth is None or p_depth > 0.0:
             last_wet_pt = (p['x'], p['y'])
         if math.hypot(p['x']-dest[0],p['y']-dest[1])<=radius and len(trimmed)>=2:
             if math.hypot(trimmed[-1]['x']-trimmed[0]['x'],trimmed[-1]['y']-trimmed[0]['y'])>=1.0:
                 if liquid is not None:
-                    if dest_depth <= 0.0:
-                        if p_depth > 0.0:
-                            continue
-                        if last_wet_pt is not None and math.hypot(p['x']-last_wet_pt[0], p['y']-last_wet_pt[1]) < dry_shore_margin:
-                            continue
-                    elif p_depth > max_water_depth and dest_depth < p_depth:
+                    if not arrival_depth_ok(p_depth, dest_depth, max_water_depth):
+                        continue
+                    if dest_depth <= 0.0 and last_wet_pt is not None and math.hypot(p['x']-last_wet_pt[0], p['y']-last_wet_pt[1]) < dry_shore_margin:
                         continue
                 return trimmed
     return ps
@@ -1907,16 +1898,23 @@ def post_kill_anti_burst_floor(max_hp, base_floor=None):
     return floor
 
 
-def should_handoff_post_kill_attacker(state, *, self_guid, encounter_fn, base_floor):
+def should_handoff_post_kill_attacker(state, *, self_guid, encounter_fn, base_floor, active_auras=None):
     """Decide whether to immediately hand off to remaining in-combat attacker(s) after a kill.
 
     Normal case: HP > base_floor and encounter is eligible.
     1v2->1v1 low-HP finish case: if only 1 legal ordinary mob remains (rank==0, <= self+max_defend_level_delta),
     keep fighting as long as HP is above the anti-burst floor max(220, 0.15*max_hp) OR above the mob's HP.
+    Slowed/snared stand-and-fight case: if slowed/snared and all attackers are killable ordinary mobs,
+    never turn our back to flee — continue fighting.
     """
     me = (state or {}).get('self') or {}
     if me.get('ghost') or (me.get('health') or 0) <= 0:
         return False, False
+    stand_slow, _ = should_stand_and_fight_slowed(
+        state, self_guid=self_guid, active_auras=active_auras,
+    )
+    if stand_slow:
+        return True, True
     if not encounter_fn(state, None):
         return False, False
     self_hp = int(me.get('health') or 0)
@@ -2577,12 +2575,8 @@ def _retreat_prefix_walkable(backend, origin, cand, anchor):
         return False
     if not solved.points:
         return False
-    for st in (getattr(solved, 'steep_steps', None) or ()):
-        if (st.get('source') in ('map', 'vmap')
-                and float(st.get('step_slope_deg') or 0.0) > 50.0
-                and float(st.get('surface_slope_deg') or 0.0) > 50.0
-                and float(st.get('dz') or 0.0) > 0.25):
-            return False
+    if unsafe_ground_transition(origin, solved):
+        return False
     end = xyz(solved.points[-1])
     goal = xyz(ch0[-1])
     if math.dist(origin[:3], goal) >= 5.0 and math.dist(origin[:3], end) < 2.0:
@@ -4183,7 +4177,183 @@ def single_attacker_engage_min_ratio(player_lv, attacker_lv, spec=None):
             return ratios[key]
     return min(0.85, 0.55 + 0.05 * max(0, delta))
 
-def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms, *, allow_outside_bounds=False, post_kill_handoff=False):
+SLOW_RUN_SPEED_THRESHOLD = 6.5
+# Verified in Spell.dbc: 1604=Dazed, 3604=Tendon Rip, 7992=Slowing Poison
+KNOWN_SLOW_AURA_SPELLS = frozenset({1604, 3604, 7992})
+DEFAULT_CC_WAIT_BUDGET_SECONDS = 8.0
+VERTICAL_SETTLE_ESCAPE_MAX_DZ = 3.0
+
+
+def self_slowed_snared(
+    state,
+    *,
+    self_guid=None,
+    active_auras=None,
+    speed_threshold=SLOW_RUN_SPEED_THRESHOLD,
+    now=None,
+):
+    """Detect inescapable slowed/snared/rooted state from verified bridge state['self'] fields and active auras."""
+    me = (state or {}).get('self') or {}
+    run_sp = me.get('run_speed')
+    if run_sp is None:
+        mv_speeds = (me.get('movement') or {}).get('speeds') or []
+        if len(mv_speeds) >= 2:
+            run_sp = mv_speeds[1]
+    if isinstance(run_sp, (int, float)) and math.isfinite(run_sp) and 0.0 < float(run_sp) < float(speed_threshold):
+        return True, {
+            'reason': 'run_speed_slowed',
+            'run_speed': round(float(run_sp), 3),
+            'speed_threshold': float(speed_threshold),
+        }
+    if me.get('rooted') is True:
+        return True, {'reason': 'rooted', 'run_speed': run_sp}
+
+    matched_auras = set()
+    aura_sources = []
+    if active_auras is not None:
+        aura_sources.append(active_auras)
+    if me.get('auras') is not None:
+        aura_sources.append(me.get('auras'))
+    for src in aura_sources:
+        items = src.values() if isinstance(src, dict) else (src if isinstance(src, (list, tuple, set, frozenset)) else ())
+        for entry in items:
+            if isinstance(entry, int):
+                sid = entry
+                expires = None
+            elif isinstance(entry, dict):
+                sid = entry.get('spell')
+                expires = entry.get('expires')
+            else:
+                continue
+            if not isinstance(sid, int) or sid not in KNOWN_SLOW_AURA_SPELLS:
+                continue
+            if now is not None and isinstance(expires, (int, float)) and expires <= now:
+                continue
+            matched_auras.add(int(sid))
+    if matched_auras:
+        return True, {
+            'reason': 'slow_aura',
+            'slow_auras': sorted(matched_auras),
+            'run_speed': run_sp,
+        }
+    return False, {'reason': 'not_slowed', 'run_speed': run_sp}
+
+
+def all_attackers_killable_ordinary(state, *, self_guid=None, defend_delta=None):
+    """True iff at least one directed attacker exists and ALL attackers are rank-0 ordinary mobs <= self + defend_delta."""
+    guid = str(self_guid or current_char_guid())
+    me = (state or {}).get('self') or {}
+    self_lv = int(me.get('level') or 0)
+    delta = max_defend_level_delta() if defend_delta is None else int(defend_delta)
+    att_ids = directed_attacker_ids(state, guid)
+    if not att_ids:
+        return False, {'reason': 'no_attackers'}
+    units_by_guid = {o['guid']: o for o in (state or {}).get('visible_objects', ())}
+    max_lv = 0
+    for aid in att_ids:
+        u = units_by_guid.get(aid)
+        if not u or (u.get('health') or 0) <= 0:
+            return False, {'reason': 'unresolved_attacker', 'guid': aid}
+        if int(u.get('rank') or 0) > 0:
+            return False, {'reason': 'elite_attacker', 'guid': aid, 'rank': u.get('rank')}
+        u_lv = u.get('level')
+        if not isinstance(u_lv, (int, float)) or not (1 <= int(u_lv) <= self_lv + delta):
+            return False, {'reason': 'over_level_attacker', 'guid': aid, 'level': u_lv, 'max_level': self_lv + delta}
+        max_lv = max(max_lv, int(u_lv))
+    return True, {
+        'attacker_count': len(att_ids),
+        'max_attacker_level': max_lv,
+        'directed_attackers': sorted(att_ids),
+    }
+
+
+def should_stand_and_fight_slowed(
+    state,
+    *,
+    self_guid=None,
+    active_auras=None,
+    defend_delta=None,
+    speed_threshold=SLOW_RUN_SPEED_THRESHOLD,
+    now=None,
+):
+    """Prohibit fleeing when slowed/snared against exclusively killable ordinary mobs; stand and fight instead."""
+    if not state or state.get('errors') or not (state.get('transport_poll') or {}).get('caught_up'):
+        return False, {'reason': 'unsafe_transport_or_errors'}
+    me = state.get('self') or {}
+    if me.get('ghost') or (me.get('health') or 0) <= 0 or not level_in_stage(me.get('level', 0)):
+        return False, {'reason': 'self_not_fightable'}
+    slowed, slow_info = self_slowed_snared(
+        state, self_guid=self_guid, active_auras=active_auras, speed_threshold=speed_threshold, now=now,
+    )
+    if not slowed:
+        return False, slow_info
+    killable, att_info = all_attackers_killable_ordinary(
+        state, self_guid=self_guid, defend_delta=defend_delta,
+    )
+    if not killable:
+        return False, {**slow_info, **att_info}
+    return True, {'stand_and_fight_slowed': True, **slow_info, **att_info}
+
+
+def is_temporary_cc_state(state):
+    """True when verified bridge control flags indicate temporary stun/CC/root/movement block."""
+    me = (state or {}).get('self') or {}
+    return bool(
+        me.get('stunned')
+        or me.get('crowd_controlled')
+        or me.get('rooted')
+        or me.get('movement_blocked')
+        or me.get('client_control_disabled')
+    )
+
+
+def cc_wait_eligible(state, *, self_guid=None, health_floor=0, defend_delta=None, max_attackers=None):
+    """True when HP is healthy and attackers are legal ordinary mobs within cap, safe to wait out temporary CC."""
+    if not state or state.get('errors') or not (state.get('transport_poll') or {}).get('caught_up'):
+        return False, {'reason': 'unsafe_transport_or_errors'}
+    me = state.get('self') or {}
+    hp = int(me.get('health') or 0)
+    if me.get('ghost') or hp <= int(health_floor) or not level_in_stage(me.get('level', 0)):
+        return False, {'reason': 'self_hp_or_state_unsafe', 'self_hp': hp, 'health_floor': int(health_floor)}
+    guid = str(self_guid or current_char_guid())
+    max_att = max_simultaneous_attackers() if max_attackers is None else int(max_attackers)
+    att_ids = directed_attacker_ids(state, guid)
+    if not (1 <= len(att_ids) <= max_att):
+        return False, {'reason': 'attacker_count_out_of_range', 'attacker_count': len(att_ids), 'max_attackers': max_att}
+    killable, att_info = all_attackers_killable_ordinary(state, self_guid=guid, defend_delta=defend_delta)
+    if not killable:
+        return False, att_info
+    return True, {'self_hp': hp, 'health_floor': int(health_floor), **att_info}
+
+
+def _escape_origin_matches(escape, here, *, max_dz=VERTICAL_SETTLE_ESCAPE_MAX_DZ):
+    if not escape or escape.get('origin') is None or not here or len(here) < 3:
+        return False
+    orig = escape['origin'][:3]
+    if math.dist(orig, here[:3]) <= 0.15:
+        return True
+    return (
+        math.hypot(orig[0] - here[0], orig[1] - here[1]) <= 0.15
+        and abs(orig[2] - here[2]) <= float(max_dz)
+    )
+
+
+def sync_escape_vertical_origin(escape, here, *, max_dz=VERTICAL_SETTLE_ESCAPE_MAX_DZ):
+    """Sync escape origin Z after in-place vertical ground settling (e.g. unroot fall)."""
+    if not escape or not escape.get('origin') or not escape.get('points') or not here or len(here) < 3:
+        return escape, False
+    orig = escape['origin'][:3]
+    if math.dist(orig, here[:3]) <= 0.15:
+        return escape, False
+    if math.hypot(orig[0] - here[0], orig[1] - here[1]) <= 0.15 and abs(orig[2] - here[2]) <= float(max_dz):
+        pts = list(escape['points'])
+        first = dict(pts[0], x=float(here[0]), y=float(here[1]), z=float(here[2])) if isinstance(pts[0], dict) else list(here[:3])
+        synced = dict(escape, origin=list(here[:3]), points=[first] + pts[1:])
+        return synced, True
+    return escape, False
+
+
+def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms, *, allow_outside_bounds=False, post_kill_handoff=False, active_auras=None):
     self_guid=current_char_guid()
     me=state['self']; ids=directed_attacker_ids(state,self_guid)
     if jadefire_aggressive_pack() and len(ids)>=4:
@@ -4191,18 +4361,21 @@ def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, 
     poll=state.get('transport_poll') or {}
     here_ok = True if allow_outside_bounds else inside(here)
     committed=jadefire_committed_pack(state,now=now_ms)
-    if committed:
+    stand_slow, stand_info = should_stand_and_fight_slowed(
+        state, self_guid=self_guid, active_auras=active_auras,
+    )
+    if committed or stand_slow:
         health_floor=0
     if (not level_in_stage(me.get('level',0)) or me.get('ghost') or me.get('health',0)<=health_floor
         or state.get('errors') or not poll.get('caught_up') or not here_ok
-        or not escape or math.dist(escape['origin'],here[:3])>.15):
+        or not _escape_origin_matches(escape, here)):
         return 'retreat',{'reason':'unsafe_recovery_state','self_hp':me.get('health'),'health_floor':health_floor}
     if not ids:
         return 'pending',{'reason':'combat_without_directed_attacker','self_hp':me.get('health'),'in_combat':me.get('in_combat')}
     attackers=active_attackers(state,self_guid)
     if len(attackers)!=len(ids):
         return 'retreat',{'reason':'unknown_attacker_health','self_hp':me.get('health'),'directed_ids':sorted(ids),'resolved_ids':sorted(u['guid'] for u in attackers)}
-    if not encounter_fn(state,None):
+    if not encounter_fn(state,None) and not stand_slow:
         return 'retreat',{'reason':'encounter_ineligible','self_hp':me.get('health'),'directed_ids':sorted(ids)}
     attacker_rows=[]
     for u in attackers:
@@ -4216,6 +4389,8 @@ def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, 
     detail={'self_hp':self_hp,'max_hp':max_hp,'enemy_hp':enemy_hp,'attackers':attacker_rows}
     if committed:
         return 'engage',{**detail,'reason':'jadefire_hold_confirmed_pack'}
+    if stand_slow:
+        return 'engage',{**detail,**stand_info,'slow_reason':stand_info.get('reason'),'reason':'stand_and_fight_slowed'}
     if self_hp>enemy_hp:
         return 'engage',{**detail,'reason':'self_hp_above_enemy'}
     if len(attackers)==1:
@@ -4364,12 +4539,18 @@ def evaluate_reconcile_incoming_action(
     stepped_in=False, non_closing_seconds=0.0,
     post_kill_handoff=False,
     hostile=None,
+    active_auras=None,
+    cc_wait_elapsed=0.0,
+    cc_wait_budget=DEFAULT_CC_WAIT_BUDGET_SECONDS,
+    recent_face_rejected=False,
 ):
     """Pure per-tick policy for `reconcile_incoming`.
 
     Eliminates false panic-fleeing on non-whitelist/ordinary incoming mobs, 100%-HP
-    pending `in_combat` before `SMSG_ATTACKSTART`, fleeing low-HP mobs, and
-    melee-desync/ranged attackers while strictly preserving all elite/rare/over-level/3+-attacker/low-HP retreats.
+    pending `in_combat` before `SMSG_ATTACKSTART`, fleeing low-HP mobs, temporary
+    CC/stun `face_rejected`, and melee-desync/ranged attackers while strictly
+    preserving all elite/rare/over-level/3+-attacker/low-HP retreats (unless slowed
+    against exclusively killable ordinary mobs).
     """
     me = (state or {}).get('self') or {}
     ids = directed_attacker_ids(state, self_guid)
@@ -4382,6 +4563,7 @@ def evaluate_reconcile_incoming_action(
         state, here, escape, health_floor, encounter_fn, now_ms,
         allow_outside_bounds=allow_outside_bounds,
         post_kill_handoff=post_kill_handoff,
+        active_auras=active_auras,
     )
     if decision == 'retreat':
         return 'retreat', detail
@@ -4394,6 +4576,20 @@ def evaluate_reconcile_incoming_action(
         if flee_ok:
             return 'pending', {**detail, 'fleeing_wait': True, 'fleeing_guids': flee_info['fleeing_guids'], 'pending_timeout': timeout}
         return 'pending', detail
+    cc_active = is_temporary_cc_state(state)
+    if (cc_active or recent_face_rejected) and float(cc_wait_elapsed) < float(cc_wait_budget):
+        cc_ok, cc_info = cc_wait_eligible(state, self_guid=self_guid, health_floor=health_floor)
+        if cc_ok and (cc_active or float(cc_wait_elapsed) < 0.4):
+            return 'wait', {
+                **detail,
+                'reason': 'temporary_cc_wait',
+                'cc_wait': True,
+                'cc_active': cc_active,
+                'recent_face_rejected': bool(recent_face_rejected),
+                'cc_wait_elapsed': round(float(cc_wait_elapsed), 3),
+                'cc_wait_budget': float(cc_wait_budget),
+                'cc_info': cc_info,
+            }
     melee_candidates = []
     closing_candidates = []
     reviewed_pack = jadefire_aggressive_pack() and jadefire_pack_units(state,ids,now=now_ms) is not None
@@ -4661,7 +4857,7 @@ def should_continue_in_combat_past_soft_stop(
     return True
 
 
-def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadline, mono_now, health_floor, progression, encounter_fn, cursor, *, on_commit=None, execute_hp=DEFAULT_EXECUTE_HP, execute_ratio=DEFAULT_EXECUTE_RATIO, deadline_grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS):
+def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadline, mono_now, health_floor, progression, encounter_fn, cursor, *, on_commit=None, execute_hp=DEFAULT_EXECUTE_HP, execute_ratio=DEFAULT_EXECUTE_RATIO, deadline_grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS, active_auras=None, on_stand_and_fight=None):
     if jadefire_aggressive_pack():
         ids=directed_attacker_ids(state,current_char_guid())
         if len(ids)>=4:
@@ -4701,7 +4897,10 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
         }), None
     eff_floor, multi_attackers = effective_combat_floor(state, health_floor, self_guid=self_guid)
     jadefire_committed=jadefire_committed_pack(state,now=stream_now_ms)
-    if jadefire_committed:
+    stand_slow, stand_detail = should_stand_and_fight_slowed(
+        state, self_guid=self_guid, active_auras=active_auras,
+    )
+    if jadefire_committed or stand_slow:
         eff_floor=0
     if multi_attackers:
         att_ids = directed_attacker_ids(state, self_guid)
@@ -4714,24 +4913,29 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
         # Stand and fight up to `max_simultaneous_attackers` ordinary fightable mobs
         # (lv <= self+multi_attacker_max_level_delta, rank 0) down to eff_floor; only early-abort
         # when exceeding max_attackers, encountering elites, or exceeding multi defend level delta.
+        # If slowed/snared against exclusively killable ordinary mobs, do NOT turn back to run.
         multi_defend_delta = multi_attacker_max_level_delta()
         overwhelming = len(att_ids) > max_att or any_elite or max_att_lv > self_lv + multi_defend_delta
         if overwhelming and t_max > 0 and t_hp > t_max * MULTI_ATTACKER_ABORT_TARGET_RATIO:
-            return ('refresh_multi_attacker_retreat', {
-                'stage': 'refresh',
-                'guid': target_guid,
-                'cursor': cursor,
-                'health': me.get('health'),
-                'max_health': me.get('max_health'),
-                'target_health': t_hp,
-                'target_max_health': t_max,
-                'max_attacker_level': max_att_lv,
-                'any_elite': any_elite,
-                'directed_attackers': sorted(att_ids),
-                'health_floor': eff_floor,
-            }), None
+            if stand_slow:
+                if on_stand_and_fight is not None:
+                    on_stand_and_fight({**stand_detail, 'trigger': 'overwhelming', 'cursor': cursor})
+            else:
+                return ('refresh_multi_attacker_retreat', {
+                    'stage': 'refresh',
+                    'guid': target_guid,
+                    'cursor': cursor,
+                    'health': me.get('health'),
+                    'max_health': me.get('max_health'),
+                    'target_health': t_hp,
+                    'target_max_health': t_max,
+                    'max_attacker_level': max_att_lv,
+                    'any_elite': any_elite,
+                    'directed_attackers': sorted(att_ids),
+                    'health_floor': eff_floor,
+                }), None
     committed = None
-    if proof_state.recovery_required and not (jadefire_committed and set(proof_state.reasons) <= {'actual100'}):
+    if proof_state.recovery_required and not ((jadefire_committed or stand_slow) and set(proof_state.reasons) <= {'actual100'}):
         override, commit_detail = should_override_low_hp_stop(
             state, living_target, proof_state, eff_floor,
             execute_hp=execute_hp, execute_ratio=execute_ratio,
@@ -4752,6 +4956,9 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
                 'directed_attackers': sorted(directed_attacker_ids(state, self_guid)),
                 'commit_check': commit_detail,
             }), None
+    elif proof_state.recovery_required and stand_slow and set(proof_state.reasons) <= {'actual100'}:
+        if on_stand_and_fight is not None:
+            on_stand_and_fight({**stand_detail, 'trigger': 'low_hp_actual100', 'cursor': cursor})
     if me['health'] <= eff_floor:
         if committed is None:
             override, commit_detail = commit_to_kill_allowed(
@@ -4773,6 +4980,9 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
                     'multi_attackers': multi_attackers,
                     'commit_check': commit_detail,
                 }), None
+    elif stand_slow and me['health'] <= int(health_floor):
+        if on_stand_and_fight is not None:
+            on_stand_and_fight({**stand_detail, 'trigger': 'low_health', 'cursor': cursor})
     in_active_combat = (
         me.get('in_combat') is True
         or target_guid in directed_attacker_ids(state, self_guid)
@@ -4804,7 +5014,7 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             'level': me.get('level'),
         }), None
     if progression:
-        if not encounter_fn(state, target_guid):
+        if not encounter_fn(state, target_guid) and not stand_slow:
             return ('refresh_encounter_ineligible', {
                 'stage': 'refresh',
                 'guid': target_guid,
@@ -5062,25 +5272,30 @@ def classify_non_dead_post_fight(
     add_trial,
     engage_on_contact,
     encounter_fn,
+    active_auras=None,
 ):
     """Decide next action when a fight ends with terminal != 'dead'.
 
     Never fall through to bare segment exit ('stop') while an active attacker
     is already targeting the character (even if in_combat is still False for the
     first 100ms before the mob swings). Either hand off directly into combat if
-    the encounter is eligible, or trigger combat_recovery_retreat (which uses
-    in-field leash when enabled) instead of blindly running back to camp.
+    the encounter is eligible (or slowed stand-and-fight applies), or trigger
+    combat_recovery_retreat (which uses in-field leash when enabled) instead of
+    blindly running back to camp.
     """
     me = (state or {}).get('self') or {}
     in_combat = me.get('in_combat')
     directed = directed_attacker_ids(state, self_guid)
     live_attackers = active_attackers(state, self_guid)
+    stand_slow, _ = should_stand_and_fight_slowed(
+        state, self_guid=self_guid, active_auras=active_auras,
+    )
     if in_combat is not False:
-        if (add_trial or engage_on_contact) and encounter_fn(state, None) and not me.get('ghost'):
+        if (add_trial or engage_on_contact) and (encounter_fn(state, None) or stand_slow) and not me.get('ghost'):
             return 'combat_handoff'
         return 'combat_recovery_retreat'
     if live_attackers or directed:
-        if (add_trial or engage_on_contact) and encounter_fn(state, None):
+        if (add_trial or engage_on_contact) and (encounter_fn(state, None) or stand_slow):
             return 'pre_combat_attacker_handoff'
         return 'combat_recovery_retreat'
     if progression and healthy:
@@ -5230,11 +5445,13 @@ def main():
     movement_rpc.last_solved_info=None
 
     add_trial=P.get('bounded_add_trial',False)
+    def _self_active_auras():
+        return (combat_rot.auras.get(self_guid) if combat_rot is not None else None)
     def encounter(state,guid):
         if jadefire_aggressive_pack():
             ids=directed_attacker_ids(state,self_guid) | ({guid} if guid else set())
             return jadefire_pack_units(state,ids,now=b.stream_now()) is not None
-        return (
+        ok = (
             bounded_encounter(
                 state,self_guid,guid,
                 max_level_delta=max_defend_level_delta(),
@@ -5243,6 +5460,11 @@ def main():
             )
             if add_trial else not (directed_attacker_ids(state,self_guid)-{guid})
         )
+        if not ok and (guid is None or guid in directed_attacker_ids(state,self_guid)):
+            stand_slow,_=should_stand_and_fight_slowed(state,self_guid=self_guid,active_auras=_self_active_auras())
+            if stand_slow:
+                return True
+        return ok
     def incoming_check(state,guid):
         return guid in directed_attacker_ids(state,self_guid) and encounter(state,guid)
     def neighbor_blockers(state,target,here,now,attackers,caught_up):
@@ -5921,11 +6143,14 @@ def main():
                         escape=dict(escape,origin=act_now,points=points([act_now]+back_tail[idx_near+1:]))
                         b._escape_route=b.travel_return_route=escape
     def wait_recovery(limit, *, target_ratio=1.0, allow_incoming=False, allow_stop_level=False, anchor_combat_wait_seconds=0.0, allow_outside_bounds=False, allow_walk_regen=False):
+        nonlocal escape
         if P.get('strict_field_recovery'):
             target_ratio=max(target_ratio,search_hp_ratio())
             allow_walk_regen=False
         pending_since=None
         anchor_combat_since=None
+        cc_wait_since=None
+        cc_wait_budget_s=float(P.get('cc_wait_budget_seconds',DEFAULT_CC_WAIT_BUDGET_SECONDS))
         cons_sess=consumables_ctrl.new_recovery_session(target_hp_ratio=target_ratio, allow_walk_regen=allow_walk_regen) if consumables_ctrl is not None else None
         last_state=None
         try:
@@ -5933,6 +6158,9 @@ def main():
                 if not allow_stop_level and stop_requested['reason']:
                     return 'stop_requested',{'reason':stop_requested['reason'],'health':(b.state or {}).get('self',{}).get('health')}
                 s=b.drain();last_state=s;m=s['self'];cur_here=list(b.submitted_position[:3])
+                escape,esc_synced=sync_escape_vertical_origin(escape,cur_here)
+                if esc_synced:
+                    b._escape_route=b.travel_return_route=escape
                 lv_ok=level_at_or_in_stage(m.get('level',0)) if allow_stop_level else level_in_stage(m.get('level',0))
                 if m['health']<=0 or m.get('ghost') or not lv_ok or s.get('errors') or not s.get('transport_poll',{}).get('caught_up'):
                     return 'unsafe',{'health':m.get('health'),'max_health':m.get('max_health'),'in_combat':m.get('in_combat'),'level':m.get('level')}
@@ -5948,7 +6176,13 @@ def main():
                             if time.monotonic()-anchor_combat_since<anchor_combat_wait_seconds:
                                 time.sleep(.25);continue
                         return 'unsafe',{'health':m.get('health'),'in_combat':m.get('in_combat'),'attackers':sorted(directed_attacker_ids(s,self_guid))}
-                    decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds)
+                    if is_temporary_cc_state(s) and cc_wait_eligible(s,self_guid=self_guid,health_floor=combat_floor())[0]:
+                        if cc_wait_since is None:
+                            cc_wait_since=time.monotonic()
+                        if time.monotonic()-cc_wait_since<cc_wait_budget_s:
+                            time.sleep(.15);continue
+                    cc_wait_since=None
+                    decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds,active_auras=_self_active_auras())
                     if decision=='pending':
                         if pending_since is None:pending_since=time.monotonic()
                         flee_ok,_=fleeing_return_wait_eligible(s,cur_here,self_guid=self_guid,hostile=hostile)
@@ -6690,6 +6924,7 @@ def main():
         recovery_incoming_handoff=False
         patrol_incoming_handoff=False
         post_kill_low_hp_handoff=False
+        recent_face_rejected_until=0.0
         session_resumes=0
         resumes_without_kill=0
         last_resume_mode=None
@@ -7021,26 +7256,34 @@ def main():
                                                  'origin':here,'cursor':b.cursor})
                     return 'batch_continue'
             return False
-        def reconcile_incoming(state,here,*,require_hp_advantage=False,post_kill_handoff=False,patrol_handoff=False):
+        def reconcile_incoming(state,here,*,require_hp_advantage=False,post_kill_handoff=False,patrol_handoff=False,recent_face_rejected=False):
             nonlocal escape
             t_rec_start=time.monotonic()
             wait_budget_s=incoming_reconcile_wait_seconds()
             if patrol_handoff or jadefire_aggressive_pack():
                 wait_budget_s=max(wait_budget_s,8.0)
+            cc_wait_budget_s=float(P.get('cc_wait_budget_seconds',DEFAULT_CC_WAIT_BUDGET_SECONDS))
+            if recent_face_rejected or is_temporary_cc_state(state):
+                wait_budget_s=max(wait_budget_s,cc_wait_budget_s+1.5)
             pending_timeout_s=incoming_pending_timeout_seconds()
             flee_wait_budget_s=max(wait_budget_s,float(P.get('fleeing_wait_budget_seconds',DEFAULT_FLEEING_WAIT_BUDGET_SECONDS)))
             until=min(deadline+REFRESH_DEADLINE_GRACE_SECONDS,t_rec_start+wait_budget_s)
             pending_since=None
+            cc_wait_since=None
             stepped_in=False
             prev_min_dist=None
             non_closing_since=None
             while True:
                 here=list(b.submitted_position[:3])
+                escape,esc_synced=sync_escape_vertical_origin(escape,here)
+                if esc_synced:
+                    b._escape_route=b.travel_return_route=escape
                 if observe_three(state,'reconcile'):return None
                 if triple_tick(state):return None
                 allow_outside=not inside(here)
                 now_mono=time.monotonic()
                 elapsed_pending=(now_mono-pending_since) if pending_since is not None else 0.0
+                elapsed_cc=(now_mono-cc_wait_since) if cc_wait_since is not None else 0.0
                 non_closing_s=(now_mono-non_closing_since) if non_closing_since is not None else 0.0
                 rec_floor=combat_floor()
                 if post_kill_handoff:
@@ -7059,9 +7302,22 @@ def main():
                     stepped_in=stepped_in,non_closing_seconds=non_closing_s,
                     post_kill_handoff=post_kill_handoff,
                     hostile=hostile,
+                    active_auras=_self_active_auras(),
+                    cc_wait_elapsed=elapsed_cc,
+                    cc_wait_budget=cc_wait_budget_s,
+                    recent_face_rejected=recent_face_rejected,
                 )
                 if detail.get('fleeing_wait'):
                     until=max(until,min(deadline+REFRESH_DEADLINE_GRACE_SECONDS,t_rec_start+flee_wait_budget_s))
+                if detail.get('cc_wait'):
+                    if cc_wait_since is None:
+                        cc_wait_since=now_mono
+                    until=max(until,min(deadline+REFRESH_DEADLINE_GRACE_SECONDS,t_rec_start+cc_wait_budget_s+1.5))
+                    if now_mono>=until:
+                        return None
+                    time.sleep(.15);state=b.drain();continue
+                else:
+                    cc_wait_since=None
                 if action=='cleared':
                     return None
                 if stale_budget.guid is not None and action!='contact':
@@ -7611,14 +7867,17 @@ def main():
                         break
                 if (add_trial or P.get('engage_on_contact_trial')) and (me['in_combat'] is not False or directed_attacker_ids(state,self_guid)):
                     incoming=reconcile_incoming(state,here,require_hp_advantage=req_hp_adv,
-                                                post_kill_handoff=active_post_kill_handoff,patrol_handoff=from_patrol_handoff)
+                                                post_kill_handoff=active_post_kill_handoff,patrol_handoff=from_patrol_handoff,
+                                                recent_face_rejected=(time.monotonic()<recent_face_rejected_until))
                     if pending_three is not None:continue
                 if not incoming:
                     st_after=b.drain();me_after=st_after['self']
                     if triple_tick(st_after):continue
                     if healthy_search(st_after):
+                        recent_face_rejected_until=0.0
                         continue
                     if can_recover_out_of_combat_in_place(st_after,self_guid=self_guid,health_floor=combat_floor(),deadline=deadline,mono_now=time.monotonic(),stop_requested=stop_requested):
+                        recent_face_rejected_until=0.0
                         continue
                     if soft_stop and me_after['in_combat'] is False and not directed_attacker_ids(st_after,self_guid):
                         if stop_requested['reason']:
@@ -7634,6 +7893,7 @@ def main():
             else:
                 recovery_incoming_handoff=False
                 post_kill_low_hp_handoff=False
+                recent_face_rejected_until=0.0
                 if not inside(here):
                     ok_ret_b,_=return_to_bounds_if_needed()
                     if ok_ret_b:
@@ -7901,11 +8161,19 @@ def main():
             melee_dispatch_at=None
             before=player_progress(b.state);proof=CombatOutcome(b.session_id,o['guid'],b.cursor,encounter_check=encounter if add_trial else None);start=bow_started_at or time.time()
             commit_logged=False
+            stand_and_fight_slowed=False
+            stand_and_fight_logged=False
             def on_commit(info):
                 nonlocal commit_logged
                 if not commit_logged:
                     commit_logged=True
                     d.setdefault('commit_to_kill',[]).append({**info,'epoch':time.time()})
+            def on_stand_and_fight(info):
+                nonlocal stand_and_fight_slowed,stand_and_fight_logged
+                stand_and_fight_slowed=True
+                if not stand_and_fight_logged:
+                    stand_and_fight_logged=True
+                    d.setdefault('stand_and_fight_events',[]).append({**info,'guid':o['guid'],'epoch':time.time()})
             fight_health_floor=(
                 post_kill_anti_burst_floor(((b.state or {}).get('self') or {}).get('max_health') or 0,base_floor=combat_floor())
                 if active_post_kill_handoff else combat_floor()
@@ -7920,7 +8188,9 @@ def main():
                 maybe_drink_emergency_potion(s,'combat_refresh')
                 stopped,dead_target=evaluate_refresh_guard(
                     s,o['guid'],current,b.stream_now(),deadline,time.monotonic(),
-                    fight_health_floor,bool(P.get('progression')),encounter,b.cursor,on_commit=on_commit)
+                    fight_health_floor,bool(P.get('progression')),encounter,b.cursor,
+                    on_commit=on_commit,active_auras=_self_active_auras(),
+                    on_stand_and_fight=on_stand_and_fight)
                 if stopped is not None:
                     reason,detail=stopped
                     d['attack_stop_reason']=dict(detail,branch=reason)
@@ -7964,16 +8234,22 @@ def main():
                     d.setdefault('attack_dispatch',[]).append({'guid':o['guid'],'epoch':melee_dispatch_at,**telemetry})
                 return b.rpc(method,params)
             def combat_tick(st,tgt,dist):
+                nonlocal stand_and_fight_slowed
                 ids=directed_attacker_ids(st,self_guid)
                 if jadefire_aggressive_pack() and len(ids)>=4:
                     raise DispatchStop('jadefire_four_attackers',{'cursor':b.cursor,'directed_attackers':sorted(ids)})
                 maybe_drink_emergency_potion(st,'combat_tick')
+                if not stand_and_fight_slowed:
+                    st_slow,st_info=should_stand_and_fight_slowed(st,self_guid=self_guid,active_auras=_self_active_auras())
+                    if st_slow and (len(ids)>max_simultaneous_attackers() or int((st.get('self') or {}).get('health') or 0)<=fight_health_floor):
+                        on_stand_and_fight({**st_info,'trigger':'combat_tick','cursor':b.cursor})
                 if combat_rot is not None:
                     if jadefire_aggressive_pack() and len(ids)>=2 and jadefire_pack_units(st,ids,now=b.stream_now()) is not None:
                         count=jadefire_three.burst_melee_count(st,list(b.submitted_position[:3]),tgt,b.stream_now(),self_guid,ids,hostile)
                         return combat_rot.tick_combat(st,tgt,dist,jadefire_melees=count,
-                            jadefire_retaliation=bool(triple and triple['mode']=='try_burst'))
-                    return combat_rot.tick_combat(st,tgt,dist)
+                            jadefire_retaliation=bool(triple and triple['mode']=='try_burst'),
+                            stand_and_fight=stand_and_fight_slowed)
+                    return combat_rot.tick_combat(st,tgt,dist,stand_and_fight=stand_and_fight_slowed)
                 return []
             first_start_times={}
             try:
@@ -7985,6 +8261,7 @@ def main():
                 combat_rot.update(state)
                 d['warrior_combat']=combat_rot.summary()
             if terminal.terminal=='dead':
+                recent_face_rejected_until=0.0
                 last_progress=last_kill=time.monotonic()
                 resumes_without_kill=0
                 step_via_streak.update(key=None,count=0,origins=[])
@@ -8032,7 +8309,8 @@ def main():
                 break
             if terminal.terminal=='dead' and jadefire_committed_pack(state,now=b.stream_now()):
                 b.target=None;continue
-            if terminal.recovery_required and not post_kill_low_hp_safe(state,terminal,self_guid=self_guid):
+            post_stand_slow,_=should_stand_and_fight_slowed(state,self_guid=self_guid,active_auras=_self_active_auras())
+            if terminal.recovery_required and not post_kill_low_hp_safe(state,terminal,self_guid=self_guid) and not (post_stand_slow and set(terminal.reasons)<={'actual100'}):
                 if not after.get('ghost') and (after.get('health') or 0)>0:
                     d['field_stop']='combat_recovery_retreat'
                     if maybe_resume_via_anchor(d['field_stop']):continue
@@ -8046,8 +8324,13 @@ def main():
                     add_trial=bool(add_trial),
                     engage_on_contact=bool(P.get('engage_on_contact_trial')),
                     encounter_fn=encounter,
+                    active_auras=_self_active_auras(),
                 )
                 if action in ('combat_handoff','pre_combat_attacker_handoff'):
+                    if result['outcome']=='face_rejected':
+                        recent_face_rejected_until=time.monotonic()+float(P.get('cc_wait_budget_seconds',DEFAULT_CC_WAIT_BUDGET_SECONDS))
+                        if is_temporary_cc_state(state):
+                            time.sleep(.2)
                     d.setdefault('combat_handoffs',[]).append({
                         'guid':o['guid'],
                         'outcome':result['outcome'],
@@ -8080,6 +8363,7 @@ def main():
                 if (add_trial or P.get('engage_on_contact_trial')):
                     can_handoff, low_hp_handoff = should_handoff_post_kill_attacker(
                         state, self_guid=self_guid, encounter_fn=encounter, base_floor=combat_floor(),
+                        active_auras=_self_active_auras(),
                     )
                     if can_handoff:
                         post_kill_low_hp_handoff = bool(low_hp_handoff)

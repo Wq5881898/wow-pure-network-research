@@ -704,6 +704,82 @@ class ChainSupervisorTests(unittest.TestCase):
                 'db': _db(flags=16, online=1, health=1),
             }))
 
+    def test_default_corpse_recover_reuses_stage_base_back_corridor_for_gadgetzan(self):
+        import math
+        import types
+        from unittest import mock
+
+        stage_path = Path(__file__).resolve().parents[1] / 'data/stages/43_46_tanaris_manual.json'
+        spec = json.loads(stage_path.read_text(encoding='utf-8'))
+        anchor = spec['base']['login_anchor']
+        base_back = spec['base']['back']
+
+        def fake_query(start, end, map_id=1):
+            mid = [(start[i] + end[i]) / 2.0 for i in range(3)]
+            return [list(map(float, start[:3])), mid, list(map(float, end[:3]))]
+
+        # 1) Corpse in SE Tanaris loop joins base.back near goal and reuses east-gate corridor to anchor
+        corpse_se = [-8300.0, -4100.0, 10.5]
+        built = lc._build_corpse_retreat_via_base_back(corpse_se, anchor, base_back, map_id=1, query_fn=fake_query)
+        self.assertIsNotNone(built)
+        path_se, info_se = built
+        self.assertLessEqual(math.dist(path_se[0], corpse_se), 0.1)
+        self.assertLessEqual(math.dist(path_se[-1], anchor), 0.1)
+        self.assertGreaterEqual(math.dist(info_se['join_point'], anchor), 65.0)
+        # Verify east-gate waypoint [-7080, -3755] is traversed in the stitched corridor
+        self.assertTrue(any(math.hypot(p[0] - (-7080.0), p[1] - (-3755.0)) < 1.0 for p in path_se))
+
+        # 2) Corpse directly north of Gadgetzan north wall MUST NOT join inside town (<65yd of anchor);
+        #    must route around to an outside-town base.back point (>=65yd from anchor, east gate)
+        corpse_north = [-7150.0, -3600.0, 9.5]
+        built_n = lc._build_corpse_retreat_via_base_back(corpse_north, anchor, base_back, map_id=1, query_fn=fake_query)
+        self.assertIsNotNone(built_n)
+        path_n, info_n = built_n
+        self.assertGreaterEqual(math.dist(info_n['join_point'], anchor), 65.0)
+        self.assertLessEqual(math.dist(path_n[-1], anchor), 0.1)
+
+        # 3) Corpse already inside town (<=55yd of anchor) returns None so direct Detour is used
+        self.assertIsNone(lc._build_corpse_retreat_via_base_back([-7160.0, -3770.0, 8.5], anchor, base_back, map_id=1, query_fn=fake_query))
+
+        # 4) End-to-end default_corpse_recover prefers stage_base_back and passes Detour-only corridors to corpse_recovery_run.py
+        with tempfile.TemporaryDirectory() as td:
+            fake_cache = Path(td) / '.cache'
+            fake_results = Path(td) / 'results'
+            fake_results.mkdir(parents=True, exist_ok=True)
+            rid = 'unit_gadgetzan_back_corridor'
+            report_file = fake_results / f'corpse_recovery_{rid}.json'
+            report_file.write_text(json.dumps({
+                'status': 'recovered_and_safe',
+                'revived': True,
+                'corpse': {'position': corpse_se, 'map': 1},
+                'after': {'health': 2131, 'ghost': False},
+            }), encoding='utf-8')
+
+            captured_cmd = []
+            def fake_run(cmd, **kw):
+                captured_cmd.extend(cmd)
+                return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+            with mock.patch.object(lc, 'ROOT', Path(td)), \
+                 mock.patch.object(lc, 'CACHE', fake_cache), \
+                 mock.patch.object(lc, 'RESULTS', fake_results), \
+                 mock.patch.object(lc, 'query_live_corpse', return_value={'position': corpse_se, 'map': 1}), \
+                 mock.patch.object(lc, '_query_detour_surface_path', side_effect=fake_query), \
+                 mock.patch.object(lc.subprocess, 'run', side_effect=fake_run):
+                res = lc.default_corpse_recover(
+                    stage_path, rid, char_guid='14',
+                    db_state={'position': [-7100.0, -3850.0, 9.0], 'map': 1},
+                    spec=spec,
+                )
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['retreat_corridor_source'], 'stage_base_back')
+            self.assertIsNotNone(res['corridor_join'])
+            tail_pts = json.loads((Path(td) / res['corridors']['tail']).read_text(encoding='utf-8'))['path']
+            # tail_path is reversed(retreat_path), so tail_pts[0] is anchor and east-gate is included
+            self.assertLessEqual(math.dist(tail_pts[0], anchor), 0.1)
+            self.assertTrue(any(math.hypot(p[0] - (-7080.0), p[1] - (-3755.0)) < 1.0 for p in tail_pts))
+            self.assertIn('--follow-corridor', captured_cmd)
+
 
 if __name__ == '__main__':
     unittest.main()
