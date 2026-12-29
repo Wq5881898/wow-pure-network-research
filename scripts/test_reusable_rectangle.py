@@ -3753,6 +3753,302 @@ class ReusableRectangleTests(unittest.TestCase):
                 else:
                     os.environ['AGENT_WOW_NAV_INCLUDE_FLAGS'] = old_flags
 
+    def test_accepted_prefix_segment_projection_mid_stop_and_strict_offpath_reject(self):
+        """Bug 1A: stun/slow/daze mid-segment landing projects onto [p[i], p[i+1]] strictly (<=0.12yd, t in [0,1])."""
+        from agent_wow_accepted_escape import accepted_prefix, bind_reverse
+
+        anchor = [-7168.0, -3778.0, 8.37]
+        origin = [-7160.0, -3778.0, 8.50]
+        p1 = {'x': -7152.0, 'y': -3778.0, 'z': 8.70}
+        p2 = {'x': -7144.0, 'y': -3778.0, 'z': 8.90}
+        p3 = {'x': -7136.0, 'y': -3778.0, 'z': 9.10}
+        chunk = [
+            {'x': origin[0], 'y': origin[1], 'z': origin[2]},
+            p1,
+            p2,
+            p3,
+        ]
+        base_escape = {
+            'origin': list(origin),
+            'points': [
+                {'x': origin[0], 'y': origin[1], 'z': origin[2]},
+                {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]},
+            ],
+            'safe_anchor': list(anchor),
+            'source': 'prepared',
+        }
+
+        # 1) Exact midpoint between p1 and p2 (e.g. Crystal Flash stun mid-segment) MUST PASS
+        #    and exclude the unwalked tail [p2, p3].
+        mid_12 = [
+            0.5 * (p1['x'] + p2['x']),
+            0.5 * (p1['y'] + p2['y']),
+            0.5 * (p1['z'] + p2['z']),
+        ]
+        visited = accepted_prefix(chunk, origin, [{'result': {'submittedPosition': [*mid_12, 0.0]}}])
+        self.assertLessEqual(math.dist(worker.xyz(visited[-1]), mid_12), 1e-6)
+        self.assertFalse(any(math.dist(worker.xyz(pt), worker.xyz(p2)) < 0.5 for pt in visited))
+        self.assertFalse(any(math.dist(worker.xyz(pt), worker.xyz(p3)) < 0.5 for pt in visited))
+        rebound = bind_reverse(base_escape, visited, mid_12)
+        self.assertEqual(rebound['origin'], mid_12)
+        self.assertLessEqual(math.dist(worker.xyz(rebound['points'][0]), mid_12), 1e-6)
+        self.assertLessEqual(math.dist(worker.xyz(rebound['points'][-1]), anchor), 1e-6)
+
+        # 2) Small perpendicular offset within tolerance (0.08 yd <= 0.12 yd, t=0.5) MUST PASS.
+        near_mid = [mid_12[0], mid_12[1] + 0.08, mid_12[2]]
+        visited_near = accepted_prefix(chunk, origin, [{'result': {'submittedPosition': [*near_mid, 0.0]}}])
+        self.assertLessEqual(math.dist(worker.xyz(visited_near[-1]), near_mid), 1e-6)
+
+        # 3) Off-path landings (> 0.25 yd lateral, > 0.15 yd vertical, or beyond segment t > 1 / t < 0)
+        #    MUST STILL BE STRICTLY REJECTED.
+        for bad_land in (
+            [mid_12[0], mid_12[1] + 0.26, mid_12[2]],
+            [mid_12[0], mid_12[1], mid_12[2] + 0.26],
+            [mid_12[0], mid_12[1], mid_12[2] + 0.15],
+            [p3['x'] + 0.30, p3['y'], p3['z']],
+            [origin[0] - 0.30, origin[1], origin[2]],
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'landing is not on submitted path'):
+                accepted_prefix(chunk, origin, [{'result': {'submittedPosition': [*bad_land, 0.0]}}])
+
+    def test_finally_retreat_recalibrate_escape_origin_mismatch_no_assertion_error(self):
+        """Bug 1B: mismatched escape['origin'] in finally/retreat recalibrates cleanly without AssertionError."""
+        anchor = [-7168.0, -3778.0, 8.37]
+
+        def _line(a, b, step=4.0):
+            n = max(1, int(math.ceil(math.dist(a, b) / step)))
+            return [
+                {'x': a[0] + (b[0] - a[0]) * i / n,
+                 'y': a[1] + (b[1] - a[1]) * i / n,
+                 'z': a[2] + (b[2] - a[2]) * i / n}
+                for i in range(n + 1)
+            ]
+
+        stale_origin = [-7140.0, -3778.0, 9.0]
+        esc_pts = _line(stale_origin, anchor)
+        stale_escape = {
+            'origin': list(stale_origin),
+            'points': esc_pts,
+            'safe_anchor': list(anchor),
+            'source': 'stale_before_exception',
+        }
+
+        # 1) Actual position lies on a segment of escape['points'] (e.g. 10 yd forward along escape) ->
+        #    trims cleanly onto escape['points'] with zero replanning and no AssertionError.
+        on_seg_actual = [
+            0.5 * (esc_pts[2]['x'] + esc_pts[3]['x']),
+            0.5 * (esc_pts[2]['y'] + esc_pts[3]['y']),
+            0.5 * (esc_pts[2]['z'] + esc_pts[3]['z']),
+        ]
+        recal_seg, info_seg = worker.recalibrate_retreat_escape(
+            stale_escape, on_seg_actual, anchor, replan_fn=None,
+        )
+        self.assertIsNotNone(info_seg)
+        self.assertEqual(info_seg['mode'], 'recalibrated_on_escape_polyline')
+        self.assertEqual(recal_seg['origin'], on_seg_actual)
+        self.assertTrue(worker.validate_escape_points(recal_seg['points'], on_seg_actual, anchor))
+
+        # 2) Actual position is off stale escape['origin'] by ~14 yd (e.g. after mid-move exception) ->
+        #    invokes replan_fn to rebuild verified route from actual to anchor; never AssertionError.
+        displaced_actual = [-7128.0, -3770.0, 9.2]
+        replan_calls = []
+
+        def _replan(cur_act):
+            replan_calls.append(list(cur_act))
+            pts = _line(cur_act, anchor)
+            return (
+                {'origin': list(cur_act), 'points': pts, 'safe_anchor': list(anchor), 'source': 'detour_recalibrated'},
+                {'mode': 'detour_recalibrated', 'source': 'detour_recalibrated'},
+            )
+
+        recal_rep, info_rep = worker.recalibrate_retreat_escape(
+            stale_escape, displaced_actual, anchor, replan_fn=_replan,
+        )
+        self.assertEqual(len(replan_calls), 1)
+        self.assertEqual(replan_calls[0], displaced_actual)
+        self.assertEqual(recal_rep['origin'], displaced_actual)
+        self.assertTrue(worker.validate_escape_points(recal_rep['points'], displaced_actual, anchor))
+        self.assertGreater(info_rep['origin_gap'], 10.0)
+
+        # 3) Missing escape / failed replan fails closed with RuntimeError (NEVER AssertionError or loop).
+        with self.assertRaisesRegex(RuntimeError, 'retreat escape'):
+            worker.recalibrate_retreat_escape(stale_escape, displaced_actual, anchor, replan_fn=None)
+        with self.assertRaisesRegex(RuntimeError, 'retreat escape missing'):
+            worker.recalibrate_retreat_escape(None, displaced_actual, anchor, replan_fn=None)
+
+    def test_field_leash_retreat_resumes_after_partial_stun_and_rejects_offpath_or_stall(self):
+        """Bug 2: field_leash_retreat accepts on-path mid-chunk stun stop, waits out stun, resumes, and fails closed off-path/stalled."""
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure('fixture_tanaris_partial_leash', ROOT / 'data/stages/40_43_tanaris_manual.json', char_guid='14')
+
+        anchor = [-7168.0, -3778.0, 8.37]
+        start = [-7118.0, -3778.0, 8.37]
+
+        def _line(a, b, step=5.0):
+            n = max(1, int(math.ceil(math.dist(a, b) / step)))
+            return [
+                {'x': a[0] + (b[0] - a[0]) * i / n,
+                 'y': a[1] + (b[1] - a[1]) * i / n,
+                 'z': a[2] + (b[2] - a[2]) * i / n}
+                for i in range(n + 1)
+            ]
+
+        base_pts = _line(start, anchor, step=5.0)
+
+        def _make_state(in_combat, hp=1800, ghost=False):
+            return {
+                'connected': True,
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': [],
+                'self': {
+                    'guid': '14',
+                    'level': 40,
+                    'health': hp,
+                    'max_health': 1909,
+                    'in_combat': in_combat,
+                    'ghost': ghost,
+                },
+            }
+
+        # 1) Stunned mid-chunk (t=0.5 on segment 1->2), then 2 zero-progress ticks while stunned,
+        #    then stun clears and next chunk reaches safe field leash position -> PASS!
+        pos_box = {'pos': list(start)}
+        esc_box = {'esc': {'origin': list(start), 'points': list(base_pts), 'safe_anchor': list(anchor), 'source': 'test'}}
+        t_now = [0.0]
+        call_n = [0]
+        moves_rec = []
+
+        def _stun_rpc(method, params):
+            if method != 'bridge.follow_path':
+                return {'result': {'ok': True}}
+            call_n[0] += 1
+            pts = params['points']
+            if call_n[0] == 1:
+                # Stopped halfway between pts[1] and pts[2] due to Crystal Flash stun.
+                mid = [
+                    0.5 * (pts[1]['x'] + pts[2]['x']),
+                    0.5 * (pts[1]['y'] + pts[2]['y']),
+                    0.5 * (pts[1]['z'] + pts[2]['z']),
+                ]
+                return {'result': {'submittedPosition': [*mid, 0.0]}}
+            if call_n[0] in (2, 3):
+                # Still stunned: bridge returns current pos with 0 displacement.
+                return {'result': {'submittedPosition': [*pos_box['pos'], 0.0]}}
+            # Stun expired: complete the chunk!
+            end_pt = pts[-1]
+            return {'result': {'submittedPosition': [end_pt['x'], end_pt['y'], end_pt['z'], 0.0]}}
+
+        def _drain_stun():
+            # Out of combat once character has retreated >= 25 yd from start.
+            dist_from_start = math.dist(pos_box['pos'], start)
+            return _make_state(in_combat=(dist_from_start < 25.0))
+
+        resumed, rec = worker.execute_field_leash_retreat_and_resume(
+            reason='incoming encounter not eligible for continued combat',
+            kills_so_far=1,
+            anchor=anchor,
+            self_guid='14',
+            hostile=set(),
+            deadline=1000.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos_box['pos'],
+            set_pos=lambda p: pos_box.__setitem__('pos', list(p[:3])),
+            get_escape=lambda: esc_box['esc'],
+            set_escape=lambda e: esc_box.__setitem__('esc', e),
+            drain_fn=_drain_stun,
+            rpc_fn=_stun_rpc,
+            stream_now_fn=lambda: int(t_now[0] * 1000),
+            wait_recovery_fn=lambda *_a, **_kw: ('ready', {}),
+            return_to_bounds_fn=lambda: (True, {'status': 'ok'}),
+            inside_fn=lambda _p: True,
+            record_move_fn=lambda phase, h, ch, act: moves_rec.append((phase, list(h), list(act))),
+            clock=lambda: t_now[0],
+            wall_clock=lambda: t_now[0],
+            sleep=lambda s: t_now.__setitem__(0, t_now[0] + float(s)),
+        )
+        self.assertTrue(resumed)
+        self.assertTrue(rec['leashed_in_field'])
+        self.assertEqual(rec['partial_stops'], 3)
+        self.assertGreaterEqual(rec['chunks_retreated'], 2)
+        self.assertGreaterEqual(rec['distance_retreated'], 25.0)
+        # Zero-progress stunned ticks must not pollute moves_rec.
+        self.assertEqual(len(moves_rec), 2)
+
+        # 2) Off-path partial landing (> 0.25 yd off submitted chunk) MUST STILL FAIL CLOSED.
+        pos_off = {'pos': list(start)}
+        esc_off = {'esc': {'origin': list(start), 'points': list(base_pts), 'safe_anchor': list(anchor), 'source': 'test'}}
+        t_off = [0.0]
+
+        def _offpath_rpc(method, params):
+            if method != 'bridge.follow_path':
+                return {'result': {'ok': True}}
+            pts = params['points']
+            bad = [0.5 * (pts[1]['x'] + pts[2]['x']), pts[1]['y'] + 0.50, pts[1]['z']]
+            return {'result': {'submittedPosition': [*bad, 0.0]}}
+
+        with self.assertRaisesRegex(RuntimeError, 'partial field leash recovery endpoint; retain owner'):
+            worker.execute_field_leash_retreat_and_resume(
+                reason='incoming encounter not eligible for continued combat',
+                kills_so_far=1,
+                anchor=anchor,
+                self_guid='14',
+                hostile=set(),
+                deadline=1000.0,
+                stop_requested={'reason': None},
+                get_pos=lambda: pos_off['pos'],
+                set_pos=lambda p: pos_off.__setitem__('pos', list(p[:3])),
+                get_escape=lambda: esc_off['esc'],
+                set_escape=lambda e: esc_off.__setitem__('esc', e),
+                drain_fn=lambda: _make_state(in_combat=True),
+                rpc_fn=_offpath_rpc,
+                stream_now_fn=lambda: int(t_off[0] * 1000),
+                wait_recovery_fn=lambda *_a, **_kw: ('ready', {}),
+                return_to_bounds_fn=lambda: (True, {'status': 'ok'}),
+                inside_fn=lambda _p: True,
+                clock=lambda: t_off[0],
+                wall_clock=lambda: t_off[0],
+                sleep=lambda s: t_off.__setitem__(0, t_off[0] + float(s)),
+            )
+
+        # 3) Permanent zero-progress root/stall MUST terminate cleanly via stall budget (never infinite loop).
+        pos_st = {'pos': list(start)}
+        esc_st = {'esc': {'origin': list(start), 'points': list(base_pts), 'safe_anchor': list(anchor), 'source': 'test'}}
+        t_st = [0.0]
+        stall_calls = [0]
+
+        def _always_rooted_rpc(method, params):
+            if method != 'bridge.follow_path':
+                return {'result': {'ok': True}}
+            stall_calls[0] += 1
+            return {'result': {'submittedPosition': [*pos_st['pos'], 0.0]}}
+
+        with self.assertRaisesRegex(RuntimeError, 'partial field leash recovery stalled; retain owner'):
+            worker.execute_field_leash_retreat_and_resume(
+                reason='incoming encounter not eligible for continued combat',
+                kills_so_far=1,
+                anchor=anchor,
+                self_guid='14',
+                hostile=set(),
+                deadline=1000.0,
+                stop_requested={'reason': None},
+                get_pos=lambda: pos_st['pos'],
+                set_pos=lambda p: pos_st.__setitem__('pos', list(p[:3])),
+                get_escape=lambda: esc_st['esc'],
+                set_escape=lambda e: esc_st.__setitem__('esc', e),
+                drain_fn=lambda: _make_state(in_combat=True),
+                rpc_fn=_always_rooted_rpc,
+                stream_now_fn=lambda: int(t_st[0] * 1000),
+                wait_recovery_fn=lambda *_a, **_kw: ('ready', {}),
+                return_to_bounds_fn=lambda: (True, {'status': 'ok'}),
+                inside_fn=lambda _p: True,
+                clock=lambda: t_st[0],
+                wall_clock=lambda: t_st[0],
+                sleep=lambda s: t_st.__setitem__(0, t_st[0] + float(s)),
+            )
+        self.assertLessEqual(stall_calls[0], worker.MAX_CONSECUTIVE_PARTIAL_RETREAT_STALLS)
+
 
 if __name__ == '__main__':
     unittest.main()

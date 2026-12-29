@@ -20,7 +20,12 @@ from agent_wow_stage_cache import staged_build
 from agent_wow_combat_outcome import CombatOutcome
 from agent_wow_rectangle_return import remaining_return_suffix, return_chunks, saved_return_suffix
 from agent_wow_rectangle_surface import ProjectionFailures, melee_surface_prefix, surface_prefix
-from agent_wow_accepted_escape import bind_reverse,accepted_prefix
+from agent_wow_accepted_escape import (
+    SEGMENT_MATCH_TOL,
+    accepted_prefix,
+    bind_reverse,
+    remaining_polyline_after_landing,
+)
 from agent_wow_direct_escape import build,xyz,shape,surface
 from agent_wow_field_guard import assess
 from efficiency_session import player_progress
@@ -2707,6 +2712,173 @@ def reconcile_retreat_escape_after_chunk(
     )
 
 
+MAX_CONSECUTIVE_PARTIAL_RETREAT_STALLS = 30
+MAX_PARTIAL_RETREAT_STALL_SECONDS = 12.0
+MAX_TOTAL_PARTIAL_RETREAT_STOPS = 60
+PARTIAL_RETREAT_PROGRESS_YARDS = 0.25
+PARTIAL_RETREAT_STALL_SLEEP_SECONDS = 0.35
+PARTIAL_RETREAT_PROGRESS_SLEEP_SECONDS = 0.25
+
+
+def reconcile_partial_retreat_chunk(
+    escape,
+    chunks,
+    chunk,
+    here,
+    actual,
+    solved_info=None,
+    *,
+    replan_fn=None,
+    segment_tol=SEGMENT_MATCH_TOL,
+):
+    """Validate a mid-chunk retreat stop on the submitted polyline and return `(new_escape, suffix, info)`.
+
+    Returns `(None, None, None)` when `actual` is off the submitted polyline (callers must fail closed).
+    """
+    act = list(actual[:3])
+    anchor = escape['safe_anchor']
+    committed = submitted_path_points(chunk, solved_info)
+    rem_chunk = remaining_polyline_after_landing(committed, here, act, segment_tol=segment_tol)
+    if rem_chunk is None:
+        return None, None, None
+
+    moved_dist = math.dist(here, act)
+    if math.dist(act, anchor[:3]) <= 0.15:
+        return (
+            dict(escape, origin=act, points=points([act]), source='partial_retreat_reached_anchor'),
+            [],
+            {'mode': 'partial_retreat_reached_anchor', 'moved_dist': round(moved_dist, 3)},
+        )
+
+    tail_after_chunk = remaining_return_suffix(chunks)
+
+    def _build_candidate(rem_pts):
+        cand_tail = list(rem_pts)
+        if tail_after_chunk:
+            if cand_tail and math.dist(xyz(cand_tail[-1]), xyz(tail_after_chunk[0])) < 1e-3:
+                cand_tail.extend(tail_after_chunk[1:])
+            else:
+                cand_tail.extend(tail_after_chunk)
+        return cand_tail, points([act]) + cand_tail
+
+    cand_tail, cand_pts = _build_candidate(rem_chunk)
+    if validate_escape_points(cand_pts, act, anchor):
+        return (
+            dict(escape, origin=act, points=cand_pts, source='partial_retreat_chunk_resumed'),
+            cand_tail,
+            {
+                'mode': 'partial_retreat_chunk_resumed',
+                'moved_dist': round(moved_dist, 3),
+                'remaining_chunk_pts': len(rem_chunk),
+            },
+        )
+
+    if committed is not chunk and len(committed) == len(chunk) and rem_chunk:
+        raw_rem = [dict(p) for p in chunk[len(chunk) - len(rem_chunk):]]
+        raw_tail, raw_pts = _build_candidate(raw_rem)
+        if validate_escape_points(raw_pts, act, anchor):
+            return (
+                dict(escape, origin=act, points=raw_pts, source='partial_retreat_chunk_resumed_raw_tail'),
+                raw_tail,
+                {
+                    'mode': 'partial_retreat_chunk_resumed_raw_tail',
+                    'moved_dist': round(moved_dist, 3),
+                    'remaining_chunk_pts': len(raw_rem),
+                },
+            )
+
+    if moved_dist <= 0.1 and validate_escape_points(escape.get('points') or [], act, anchor):
+        kept_pts = points([act]) + list(escape['points'][1:])
+        return (
+            dict(escape, origin=act, points=kept_pts, source='partial_retreat_zero_progress_keep'),
+            list(kept_pts[1:]),
+            {
+                'mode': 'partial_retreat_zero_progress_keep',
+                'moved_dist': round(moved_dist, 3),
+                'remaining_chunk_pts': len(rem_chunk),
+            },
+        )
+
+    return reconcile_retreat_escape_after_chunk(escape, chunks, act, replan_fn=replan_fn)
+
+
+def recalibrate_retreat_escape(
+    escape,
+    actual,
+    safe_anchor,
+    *,
+    replan_fn=None,
+    origin_tol=0.15,
+    anchor_tol=0.2,
+    segment_tol=SEGMENT_MATCH_TOL,
+):
+    """Ensure retreat `escape` is anchored at `actual` without raising AssertionError."""
+    act = list(actual[:3])
+    anc = list(((escape.get('safe_anchor') if escape else None) or safe_anchor)[:3])
+    origin_gap = (
+        math.dist(act, escape['origin'][:3])
+        if (escape and escape.get('origin') is not None)
+        else None
+    )
+    if (
+        escape
+        and escape.get('points')
+        and origin_gap is not None
+        and origin_gap <= float(origin_tol)
+        and escape.get('safe_anchor') is not None
+        and math.dist(escape['safe_anchor'][:3], anc) <= float(anchor_tol)
+    ):
+        return escape, None
+
+    if math.dist(act, anc) <= float(anchor_tol):
+        return (
+            dict(escape or {}, origin=act, points=points([act]), safe_anchor=anc, source='recalibrated_at_anchor'),
+            {
+                'mode': 'recalibrated_at_anchor',
+                'origin_gap': round(origin_gap, 3) if origin_gap is not None else None,
+            },
+        )
+
+    if escape and escape.get('points') and escape.get('origin') is not None:
+        tail = remaining_polyline_after_landing(
+            escape['points'], escape['origin'], act, segment_tol=segment_tol,
+        )
+        if tail is not None:
+            cand_pts = points([act]) + tail
+            if validate_escape_points(cand_pts, act, anc):
+                return (
+                    dict(
+                        escape,
+                        origin=act,
+                        points=cand_pts,
+                        safe_anchor=anc,
+                        source='recalibrated_on_escape_polyline',
+                    ),
+                    {
+                        'mode': 'recalibrated_on_escape_polyline',
+                        'origin_gap': round(origin_gap, 3) if origin_gap is not None else None,
+                    },
+                )
+
+    if replan_fn is not None:
+        rebound, info = replan_fn(act)
+        if rebound is not None and info is not None and validate_escape_points(rebound.get('points') or [], act, anc):
+            return (
+                rebound,
+                {
+                    **info,
+                    'mode': info.get('mode') or 'recalibrated_origin_mismatch',
+                    'origin_gap': round(origin_gap, 3) if origin_gap is not None else None,
+                },
+            )
+
+    if origin_gap is None:
+        raise RuntimeError('retreat escape missing; could not recalibrate verified route')
+    raise RuntimeError(
+        f'retreat escape origin mismatch ({origin_gap:.2f}yd); could not recalibrate verified route'
+    )
+
+
 def straighten_escape(
     *,
     escape,
@@ -3669,7 +3841,11 @@ def execute_field_leash_retreat_and_resume(
         attempt_start_chunks = rec['chunks_retreated']
         escape = get_escape()
         max_steps = max(len((escape or {}).get('points') or ()) + 20, 200)
-        for _ in range(max_steps):
+        progress_steps = 0
+        total_partial_stops = 0
+        consecutive_stalled_partials = 0
+        stalled_since = None
+        while progress_steps < max_steps:
             if stop_requested.get('reason'):
                 rec['retreat_seconds'] = round(rec['retreat_seconds'] + max(0.0, clock() - t_ret), 2)
                 return finish('aborted_stop_requested', stop_reason=stop_requested['reason'])
@@ -3734,9 +3910,9 @@ def execute_field_leash_retreat_and_resume(
                 raise RuntimeError('field leash recovery command not accepted')
             actual = list(land[:3])
             set_pos(land)
-            expected_end = expected_landing_endpoint(chunk, getattr(rpc_fn, 'last_solved_info', None))
-            if math.dist(actual, expected_end) > 0.1:
-                raise RuntimeError('partial field leash recovery endpoint; retain owner')
+            last_solved = getattr(rpc_fn, 'last_solved_info', None)
+            expected_end = expected_landing_endpoint(chunk, last_solved)
+
             def _replan_fl_detour(cur_act):
                 if repair_escape_fn is None:
                     return None, None
@@ -3749,10 +3925,70 @@ def execute_field_leash_retreat_and_resume(
                 if after_esc and after_esc is not before_esc:
                     return after_esc, {'mode': 'field_leash_detour_repair', 'source': after_esc.get('source', 'repaired')}
                 return None, None
+
+            if math.dist(actual, expected_end) > 0.1:
+                cur_state = drain_fn()
+                me_s = (cur_state or {}).get('self') or {}
+                if (me_s.get('health') or 0) <= 0 or me_s.get('ghost'):
+                    raise RuntimeError('corpse recovery required')
+                new_escape, suffix, _partial_info = reconcile_partial_retreat_chunk(
+                    escape, chunks, chunk, here, actual, last_solved, replan_fn=_replan_fl_detour,
+                )
+                if new_escape is None:
+                    raise RuntimeError('partial field leash recovery endpoint; retain owner')
+                set_escape(new_escape)
+                total_partial_stops += 1
+                rec['partial_stops'] = int(rec.get('partial_stops', 0)) + 1
+                moved_dist = math.dist(here, actual)
+                if moved_dist >= 0.05:
+                    rec['distance_retreated'] = round(rec['distance_retreated'] + moved_dist, 2)
+                    if record_move_fn is not None:
+                        record_move_fn('field_leash_retreat', here, chunk, actual)
+                if moved_dist >= PARTIAL_RETREAT_PROGRESS_YARDS:
+                    rec['chunks_retreated'] += 1
+                    progress_steps += 1
+                    consecutive_stalled_partials = 0
+                    stalled_since = None
+                else:
+                    consecutive_stalled_partials += 1
+                    if stalled_since is None:
+                        stalled_since = clock()
+                handoff = handoff_if_eligible(cur_state, actual, since=t_ret)
+                if handoff is not None:
+                    return handoff
+                if (hamstring_mid_fn is not None and moved_dist >= PARTIAL_RETREAT_PROGRESS_YARDS
+                        and me_s.get('in_combat') is True and math.dist(actual, escape['safe_anchor']) > 0.2):
+                    hamstring_mid_fn(cur_state, here, actual)
+                    cur_state = drain_fn()
+                if not suffix:
+                    rec['reached_anchor'] = math.dist(actual, anchor[:3]) <= 0.25
+                    break
+                if (total_partial_stops >= MAX_TOTAL_PARTIAL_RETREAT_STOPS
+                        or consecutive_stalled_partials >= MAX_CONSECUTIVE_PARTIAL_RETREAT_STALLS
+                        or (stalled_since is not None and (clock() - stalled_since) >= MAX_PARTIAL_RETREAT_STALL_SECONDS)):
+                    raise RuntimeError('partial field leash recovery stalled; retain owner')
+                if stop_requested.get('reason'):
+                    rec['retreat_seconds'] = round(rec['retreat_seconds'] + max(0.0, clock() - t_ret), 2)
+                    return finish('aborted_stop_requested', stop_reason=stop_requested['reason'])
+                wait_s = (
+                    PARTIAL_RETREAT_STALL_SLEEP_SECONDS
+                    if moved_dist < PARTIAL_RETREAT_PROGRESS_YARDS
+                    else PARTIAL_RETREAT_PROGRESS_SLEEP_SECONDS
+                )
+                sleep(wait_s)
+                cur_state = drain_fn()
+                me_w = (cur_state or {}).get('self') or {}
+                if (me_w.get('health') or 0) <= 0 or me_w.get('ghost'):
+                    raise RuntimeError('corpse recovery required')
+                continue
+
             new_escape, suffix, _detour_info = reconcile_retreat_escape_after_chunk(
                 escape, chunks, actual, replan_fn=_replan_fl_detour,
             )
             set_escape(new_escape)
+            consecutive_stalled_partials = 0
+            stalled_since = None
+            progress_steps += 1
             rec['chunks_retreated'] += 1
             rec['distance_retreated'] = round(rec['distance_retreated'] + math.dist(here, actual), 2)
             if record_move_fn is not None:
@@ -5430,10 +5666,54 @@ def main():
     def retreat():
         nonlocal escape,last_search_heading
         last_search_heading=None
-        assert escape and math.dist(b.submitted_position[:3],escape['origin'])<=.15
         def _face_for_hamstring(angle):
             b.rpc('bridge.face',{'angle':float(angle)})
         cur_state=b.drain()
+        if cur_state['self']['health']<=0 or cur_state['self'].get('ghost'):
+            raise RuntimeError('corpse recovery required')
+        target_anchor=list(((escape.get('safe_anchor') if escape else None) or anchor)[:3])
+        escape_valid=False
+        def _replan_retreat_from(cur_origin, st_live, *, force_repair=False):
+            in_c_loc=st_live['self'].get('in_combat') is not False or bool(active_attackers(st_live,self_guid))
+            seed_esc=(
+                escape
+                if (escape and escape.get('points'))
+                else {
+                    'origin': list(cur_origin[:3]),
+                    'points': points([cur_origin[:3], target_anchor]),
+                    'safe_anchor': list(target_anchor),
+                    'source': 'emergency_recalibrate_seed',
+                }
+            )
+            return straighten_escape(
+                escape=seed_esc,
+                actual=cur_origin,
+                anchor=target_anchor,
+                bounds=active_bounds_rects() or P.get('bounds'),
+                route_back=route.get('back') or [],
+                reviewed_returns=reviewed_node_returns,
+                state=st_live,
+                hostile=hostile,
+                self_guid=self_guid,
+                now=b.stream_now(),
+                backend=b,
+                emergency=in_c_loc,
+                use_emergency_nav=True,
+                max_targets=12 if (not escape_valid or force_repair) else 8,
+                wall_budget=(1.60 if in_c_loc else 4.00) if (not escape_valid or force_repair) else (0.40 if in_c_loc else 0.80),
+                query_timeout=(0.45 if in_c_loc else 0.80) if (not escape_valid or force_repair) else (0.22 if in_c_loc else 0.40),
+                force_repair=force_repair,
+            )
+        here_entry=list(b.submitted_position[:3])
+        escape,recal_info=recalibrate_retreat_escape(
+            escape,
+            here_entry,
+            target_anchor,
+            replan_fn=(None if P.get('return_only') else (lambda cur_act: _replan_retreat_from(cur_act, cur_state, force_repair=True))),
+        )
+        b._escape_route=b.travel_return_route=escape
+        if recal_info:
+            d.setdefault('emergency_escape_replans',[]).append({**recal_info,'trigger':'retreat_origin_mismatch','cursor':b.cursor,'epoch':time.time()})
         maybe_drink_emergency_potion(cur_state,'pre_retreat')
         if combat_rot is not None:
             combat_rot.update(cur_state)
@@ -5459,27 +5739,6 @@ def main():
         here_now=list(b.submitted_position[:3])
         escape_valid=validate_escape_points(escape['points'],here_now,escape['safe_anchor'])
         prefix_walkable=(_retreat_prefix_walkable(b,here_now,escape['points'],escape['safe_anchor']) if escape_valid else False)
-        def _replan_retreat_from(cur_origin, st_live, *, force_repair=False):
-            in_c_loc=st_live['self'].get('in_combat') is not False or bool(active_attackers(st_live,self_guid))
-            return straighten_escape(
-                escape=escape,
-                actual=cur_origin,
-                anchor=escape['safe_anchor'],
-                bounds=active_bounds_rects() or P.get('bounds'),
-                route_back=route.get('back') or [],
-                reviewed_returns=reviewed_node_returns,
-                state=st_live,
-                hostile=hostile,
-                self_guid=self_guid,
-                now=b.stream_now(),
-                backend=b,
-                emergency=in_c_loc,
-                use_emergency_nav=True,
-                max_targets=12 if (not escape_valid or force_repair) else 8,
-                wall_budget=(1.60 if in_c_loc else 4.00) if (not escape_valid or force_repair) else (0.40 if in_c_loc else 0.80),
-                query_timeout=(0.45 if in_c_loc else 0.80) if (not escape_valid or force_repair) else (0.22 if in_c_loc else 0.40),
-                force_repair=force_repair,
-            )
         if not P.get('return_only') and ((not escape_valid) or (not prefix_walkable) or (not reverse_peel and math.dist(here_now,escape['safe_anchor'])>15.0)):
             geom=escape_geometry_metrics(escape['points'],here_now,escape['safe_anchor'])
             if (not escape_valid) or (not prefix_walkable) or geom['crooked'] or geom['bloated'] or (geom['straight']>=40.0 and geom['length']>geom['straight']*1.22+20.0):
@@ -5515,8 +5774,12 @@ def main():
                     except Exception as exc:
                         d.setdefault('emergency_escape_replans', []).append({'status': 'post_mount_fallback_existing', 'reason': repr(exc), 'cursor': b.cursor, 'epoch': time.time()})
         last_valerr_replan_origin=None
+        progress_steps=0
+        total_partial_stops=0
+        consecutive_stalled_partials=0
+        stalled_since=None
         try:
-            for _ in range(max_steps):
+            while progress_steps<max_steps:
                 here=list(b.submitted_position[:3])
                 if math.dist(here,escape['safe_anchor'])<=.1:
                     break
@@ -5556,10 +5819,77 @@ def main():
                 land=reply.get('result',{}).get('submittedPosition')
                 if not land:raise RuntimeError('recovery command not accepted')
                 actual=list(land[:3]);b.submitted_position=actual;b.position_context.submitted(land,b.cursor,RUN+str(len(d['moves'])),time.monotonic())
-                expected_end=expected_landing_endpoint(chunk,getattr(movement_rpc,'last_solved_info',None))
+                last_solved=getattr(movement_rpc,'last_solved_info',None)
+                expected_end=expected_landing_endpoint(chunk,last_solved)
                 if math.dist(actual,expected_end)>.1:
-                    d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'cursor':b.cursor}
-                    raise RuntimeError('partial recovery endpoint; retain owner')
+                    if P.get('return_only'):
+                        d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'cursor':b.cursor}
+                        raise RuntimeError('partial recovery endpoint; retain owner')
+                    cur_state=b.drain()
+                    maybe_drink_emergency_potion(cur_state,'mid_retreat')
+                    if combat_rot is not None:
+                        combat_rot.update(cur_state)
+                    if cur_state['self']['health']<=0 or cur_state['self'].get('ghost'):
+                        raise RuntimeError('corpse recovery required')
+                    new_escape,suffix,partial_info=reconcile_partial_retreat_chunk(
+                        escape,
+                        chunks,
+                        chunk,
+                        here,
+                        actual,
+                        last_solved,
+                        replan_fn=(lambda cur_act: _replan_retreat_from(cur_act, cur_state, force_repair=True)),
+                    )
+                    if new_escape is None:
+                        d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'cursor':b.cursor}
+                        raise RuntimeError('partial recovery endpoint; retain owner')
+                    escape=new_escape;b._escape_route=b.travel_return_route=escape
+                    total_partial_stops+=1
+                    moved_dist=math.dist(here,actual)
+                    d.setdefault('partial_returns',[]).append({
+                        'origin':here,'requested':list(expected_end),'submitted':actual,
+                        'moved_dist':round(moved_dist,3),'mode':(partial_info or {}).get('mode'),
+                        'cursor':b.cursor,'epoch':time.time(),
+                    })
+                    if moved_dist>=0.05:
+                        d['moves'].append({'phase':'recovery','origin':here,'points':chunk,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
+                    if moved_dist>=PARTIAL_RETREAT_PROGRESS_YARDS:
+                        progress_steps+=1
+                        consecutive_stalled_partials=0
+                        stalled_since=None
+                        if (combat_rot is not None and cur_state['self'].get('in_combat') is True
+                            and math.dist(actual,escape['safe_anchor'])>.2
+                            and combat_rot.needs_hamstring_chunk(cur_state,actual,estimated_position,b.stream_now())):
+                            back_angle=math.atan2(here[1]-actual[1],here[0]-actual[0])%(2*math.pi)
+                            ham=combat_rot.cast_retreat_hamstring(cur_state,actual,estimated_position,b.stream_now(),face_fn=_face_for_hamstring,fallback_face_angle=back_angle)
+                            if ham is not None:
+                                d.setdefault('retreat_hamstrings',[]).append({**ham,'stage':'mid_retreat','cursor':b.cursor})
+                                time.sleep(.08)
+                                cur_state=b.drain()
+                                combat_rot.update(cur_state)
+                    else:
+                        consecutive_stalled_partials+=1
+                        if stalled_since is None:
+                            stalled_since=time.monotonic()
+                    if not suffix:
+                        break
+                    if (total_partial_stops>=MAX_TOTAL_PARTIAL_RETREAT_STOPS
+                            or consecutive_stalled_partials>=MAX_CONSECUTIVE_PARTIAL_RETREAT_STALLS
+                            or (stalled_since is not None and (time.monotonic()-stalled_since)>=MAX_PARTIAL_RETREAT_STALL_SECONDS)):
+                        d['partial_return']={'origin':here,'requested':list(expected_end),'submitted':actual,'stalled':True,'cursor':b.cursor}
+                        raise RuntimeError('partial recovery stalled; retain owner')
+                    time.sleep(
+                        PARTIAL_RETREAT_STALL_SLEEP_SECONDS
+                        if moved_dist<PARTIAL_RETREAT_PROGRESS_YARDS
+                        else PARTIAL_RETREAT_PROGRESS_SLEEP_SECONDS
+                    )
+                    cur_state=b.drain()
+                    if cur_state['self']['health']<=0 or cur_state['self'].get('ghost'):
+                        raise RuntimeError('corpse recovery required')
+                    continue
+                consecutive_stalled_partials=0
+                stalled_since=None
+                progress_steps+=1
                 d['moves'].append({'phase':'recovery','origin':here,'points':chunk,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
                 cur_state=b.drain()
                 maybe_drink_emergency_potion(cur_state,'mid_retreat')
@@ -7923,15 +8253,17 @@ def main():
         try:
             try:
                 if not d.get('settled_at'):
-                    if escape:
-                        need_retreat=math.dist(b.submitted_position,escape['safe_anchor'])>.2
-                        if not need_retreat and not P.get('return_only') and resolve_guard_retreat_tail(P)[0]:
-                            st_fin=b.drain();me_fin=st_fin.get('self') or {}
-                            if (not me_fin.get('ghost') and (me_fin.get('health') or 0)>0
-                                    and (me_fin.get('in_combat') is not False or active_attackers(st_fin,self_guid))
-                                    and math.dist(b.submitted_position[:3],escape['origin'])<=.15):
-                                need_retreat=True
-                        if need_retreat:retreat()
+                    safe_target=escape['safe_anchor'] if escape else anchor
+                    need_retreat=bool(
+                        b.submitted_position
+                        and math.dist(b.submitted_position[:3],safe_target[:3])>.2
+                    )
+                    if not need_retreat and escape and not P.get('return_only') and resolve_guard_retreat_tail(P)[0]:
+                        st_fin=b.drain();me_fin=st_fin.get('self') or {}
+                        if (not me_fin.get('ghost') and (me_fin.get('health') or 0)>0
+                                and (me_fin.get('in_combat') is not False or active_attackers(st_fin,self_guid))):
+                            need_retreat=True
+                    if need_retreat:retreat()
                     if not escape or math.dist(b.submitted_position,escape['safe_anchor'])>=.2:
                         raise RuntimeError('return_anchor_not_reached')
                     if not readiness(time.monotonic()+90):
