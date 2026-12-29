@@ -1898,20 +1898,20 @@ def post_kill_anti_burst_floor(max_hp, base_floor=None):
     return floor
 
 
-def should_handoff_post_kill_attacker(state, *, self_guid, encounter_fn, base_floor, active_auras=None):
+def should_handoff_post_kill_attacker(state, *, self_guid, encounter_fn, base_floor, active_auras=None, latched_stand_and_fight=False):
     """Decide whether to immediately hand off to remaining in-combat attacker(s) after a kill.
 
     Normal case: HP > base_floor and encounter is eligible.
     1v2->1v1 low-HP finish case: if only 1 legal ordinary mob remains (rank==0, <= self+max_defend_level_delta),
     keep fighting as long as HP is above the anti-burst floor max(220, 0.15*max_hp) OR above the mob's HP.
-    Slowed/snared stand-and-fight case: if slowed/snared and all attackers are killable ordinary mobs,
-    never turn our back to flee — continue fighting.
+    Slowed/snared stand-and-fight case: if slowed/snared (or latched for this combat) and all attackers are killable
+    ordinary mobs, never turn our back to flee — continue fighting.
     """
     me = (state or {}).get('self') or {}
     if me.get('ghost') or (me.get('health') or 0) <= 0:
         return False, False
     stand_slow, _ = should_stand_and_fight_slowed(
-        state, self_guid=self_guid, active_auras=active_auras,
+        state, self_guid=self_guid, active_auras=active_auras, latched=latched_stand_and_fight,
     )
     if stand_slow:
         return True, True
@@ -4275,8 +4275,9 @@ def should_stand_and_fight_slowed(
     defend_delta=None,
     speed_threshold=SLOW_RUN_SPEED_THRESHOLD,
     now=None,
+    latched=False,
 ):
-    """Prohibit fleeing when slowed/snared against exclusively killable ordinary mobs; stand and fight instead."""
+    """Prohibit fleeing when slowed/snared (or latched for this combat) against exclusively killable ordinary mobs."""
     if not state or state.get('errors') or not (state.get('transport_poll') or {}).get('caught_up'):
         return False, {'reason': 'unsafe_transport_or_errors'}
     me = state.get('self') or {}
@@ -4285,14 +4286,88 @@ def should_stand_and_fight_slowed(
     slowed, slow_info = self_slowed_snared(
         state, self_guid=self_guid, active_auras=active_auras, speed_threshold=speed_threshold, now=now,
     )
-    if not slowed:
+    if not slowed and not latched:
         return False, slow_info
     killable, att_info = all_attackers_killable_ordinary(
         state, self_guid=self_guid, defend_delta=defend_delta,
     )
     if not killable:
         return False, {**slow_info, **att_info}
-    return True, {'stand_and_fight_slowed': True, **slow_info, **att_info}
+    if not slowed and latched:
+        return True, {'stand_and_fight_slowed': True, 'latched': True, **slow_info, 'reason': 'stand_and_fight_latched', **att_info}
+    return True, {'stand_and_fight_slowed': True, 'latched': bool(latched), **slow_info, **att_info}
+
+
+def should_reset_stand_and_fight_latch(state, *, self_guid=None, defend_delta=None):
+    """True when combat-scoped stand_and_fight_slowed latch must be cleared.
+
+    Clears on death/ghost, clean out-of-combat transition, or when an elite/over-level
+    attacker (> self + max_defend_level_delta) joins and retreat must be unlocked.
+    """
+    if not state:
+        return True
+    me = state.get('self') or {}
+    if me.get('ghost') or (me.get('health') or 0) <= 0:
+        return True
+    guid = str(self_guid or current_char_guid())
+    att_ids = directed_attacker_ids(state, guid)
+    if me.get('in_combat') is False and not att_ids:
+        return True
+    if att_ids:
+        killable, att_info = all_attackers_killable_ordinary(
+            state, self_guid=guid, defend_delta=defend_delta,
+        )
+        if not killable and att_info.get('reason') in ('elite_attacker', 'over_level_attacker'):
+            return True
+    return False
+
+
+def retreat_slowed_stand_and_fight_handoff(
+    state,
+    here,
+    escape,
+    *,
+    self_guid,
+    active_auras=None,
+    defend_delta=None,
+    max_attacker_distance=25.0,
+    now_ms=None,
+    latched=False,
+):
+    """Abort retreat and turn around to stand-and-fight if slowed/dazed/rooted mid-retreat against ordinary mobs."""
+    if not state or ((state.get('self') or {}).get('in_combat') is not True):
+        return None
+    if not _escape_origin_matches(escape, here):
+        return None
+    stand_slow, stand_info = should_stand_and_fight_slowed(
+        state, self_guid=self_guid, active_auras=active_auras, defend_delta=defend_delta, latched=latched,
+    )
+    if not stand_slow:
+        return None
+    attackers = active_attackers(state, self_guid)
+    if not attackers:
+        return None
+    nearby = []
+    for unit in attackers:
+        dist = None
+        if now_ms is not None and (unit.get('server_motion') or (unit.get('movement') or {}).get('position_xyzo')):
+            ref, source = estimated_position(unit, now_ms)
+            if not source.startswith('unsupported'):
+                dist = math.dist(here[:3], ref)
+        if dist is None or dist <= float(max_attacker_distance):
+            nearby.append((float(dist) if dist is not None else 0.0, unit['guid'], unit))
+    if not nearby:
+        return None
+    distance, _, unit = min(nearby)
+    return {
+        **stand_info,
+        'guid': unit['guid'],
+        'entry': unit.get('entry'),
+        'distance': round(distance, 3),
+        'health': (state.get('self') or {}).get('health'),
+        'slow_reason': stand_info.get('reason'),
+        'reason': 'stand_and_fight_slowed',
+    }
 
 
 def is_temporary_cc_state(state):
@@ -4353,7 +4428,7 @@ def sync_escape_vertical_origin(escape, here, *, max_dz=VERTICAL_SETTLE_ESCAPE_M
     return escape, False
 
 
-def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms, *, allow_outside_bounds=False, post_kill_handoff=False, active_auras=None):
+def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, now_ms, *, allow_outside_bounds=False, post_kill_handoff=False, active_auras=None, latched_stand_and_fight=False):
     self_guid=current_char_guid()
     me=state['self']; ids=directed_attacker_ids(state,self_guid)
     if jadefire_aggressive_pack() and len(ids)>=4:
@@ -4362,7 +4437,7 @@ def evaluate_recovery_incoming(state, here, escape, health_floor, encounter_fn, 
     here_ok = True if allow_outside_bounds else inside(here)
     committed=jadefire_committed_pack(state,now=now_ms)
     stand_slow, stand_info = should_stand_and_fight_slowed(
-        state, self_guid=self_guid, active_auras=active_auras,
+        state, self_guid=self_guid, active_auras=active_auras, latched=latched_stand_and_fight,
     )
     if committed or stand_slow:
         health_floor=0
@@ -4543,6 +4618,7 @@ def evaluate_reconcile_incoming_action(
     cc_wait_elapsed=0.0,
     cc_wait_budget=DEFAULT_CC_WAIT_BUDGET_SECONDS,
     recent_face_rejected=False,
+    latched_stand_and_fight=False,
 ):
     """Pure per-tick policy for `reconcile_incoming`.
 
@@ -4550,7 +4626,7 @@ def evaluate_reconcile_incoming_action(
     pending `in_combat` before `SMSG_ATTACKSTART`, fleeing low-HP mobs, temporary
     CC/stun `face_rejected`, and melee-desync/ranged attackers while strictly
     preserving all elite/rare/over-level/3+-attacker/low-HP retreats (unless slowed
-    against exclusively killable ordinary mobs).
+    or latched stand-and-fight against exclusively killable ordinary mobs).
     """
     me = (state or {}).get('self') or {}
     ids = directed_attacker_ids(state, self_guid)
@@ -4564,6 +4640,7 @@ def evaluate_reconcile_incoming_action(
         allow_outside_bounds=allow_outside_bounds,
         post_kill_handoff=post_kill_handoff,
         active_auras=active_auras,
+        latched_stand_and_fight=latched_stand_and_fight,
     )
     if decision == 'retreat':
         return 'retreat', detail
@@ -4857,7 +4934,7 @@ def should_continue_in_combat_past_soft_stop(
     return True
 
 
-def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadline, mono_now, health_floor, progression, encounter_fn, cursor, *, on_commit=None, execute_hp=DEFAULT_EXECUTE_HP, execute_ratio=DEFAULT_EXECUTE_RATIO, deadline_grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS, active_auras=None, on_stand_and_fight=None):
+def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadline, mono_now, health_floor, progression, encounter_fn, cursor, *, on_commit=None, execute_hp=DEFAULT_EXECUTE_HP, execute_ratio=DEFAULT_EXECUTE_RATIO, deadline_grace_seconds=REFRESH_DEADLINE_GRACE_SECONDS, active_auras=None, on_stand_and_fight=None, latched_stand_and_fight=False):
     if jadefire_aggressive_pack():
         ids=directed_attacker_ids(state,current_char_guid())
         if len(ids)>=4:
@@ -4896,9 +4973,10 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
             'bounds': P['bounds'],
         }), None
     eff_floor, multi_attackers = effective_combat_floor(state, health_floor, self_guid=self_guid)
+    pre_slow_eff_floor = eff_floor
     jadefire_committed=jadefire_committed_pack(state,now=stream_now_ms)
     stand_slow, stand_detail = should_stand_and_fight_slowed(
-        state, self_guid=self_guid, active_auras=active_auras,
+        state, self_guid=self_guid, active_auras=active_auras, latched=latched_stand_and_fight,
     )
     if jadefire_committed or stand_slow:
         eff_floor=0
@@ -4913,7 +4991,8 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
         # Stand and fight up to `max_simultaneous_attackers` ordinary fightable mobs
         # (lv <= self+multi_attacker_max_level_delta, rank 0) down to eff_floor; only early-abort
         # when exceeding max_attackers, encountering elites, or exceeding multi defend level delta.
-        # If slowed/snared against exclusively killable ordinary mobs, do NOT turn back to run.
+        # If slowed/snared (or latched for this combat) against exclusively killable ordinary mobs,
+        # do NOT turn back to run.
         multi_defend_delta = multi_attacker_max_level_delta()
         overwhelming = len(att_ids) > max_att or any_elite or max_att_lv > self_lv + multi_defend_delta
         if overwhelming and t_max > 0 and t_hp > t_max * MULTI_ATTACKER_ABORT_TARGET_RATIO:
@@ -4959,6 +5038,8 @@ def evaluate_refresh_guard(state, target_guid, proof_state, stream_now_ms, deadl
     elif proof_state.recovery_required and stand_slow and set(proof_state.reasons) <= {'actual100'}:
         if on_stand_and_fight is not None:
             on_stand_and_fight({**stand_detail, 'trigger': 'low_hp_actual100', 'cursor': cursor})
+    if stand_slow and me['health'] <= pre_slow_eff_floor and on_stand_and_fight is not None:
+        on_stand_and_fight({**stand_detail, 'trigger': 'low_health', 'cursor': cursor})
     if me['health'] <= eff_floor:
         if committed is None:
             override, commit_detail = commit_to_kill_allowed(
@@ -5273,13 +5354,14 @@ def classify_non_dead_post_fight(
     engage_on_contact,
     encounter_fn,
     active_auras=None,
+    latched_stand_and_fight=False,
 ):
     """Decide next action when a fight ends with terminal != 'dead'.
 
     Never fall through to bare segment exit ('stop') while an active attacker
     is already targeting the character (even if in_combat is still False for the
     first 100ms before the mob swings). Either hand off directly into combat if
-    the encounter is eligible (or slowed stand-and-fight applies), or trigger
+    the encounter is eligible (or slowed/latched stand-and-fight applies), or trigger
     combat_recovery_retreat (which uses in-field leash when enabled) instead of
     blindly running back to camp.
     """
@@ -5288,7 +5370,7 @@ def classify_non_dead_post_fight(
     directed = directed_attacker_ids(state, self_guid)
     live_attackers = active_attackers(state, self_guid)
     stand_slow, _ = should_stand_and_fight_slowed(
-        state, self_guid=self_guid, active_auras=active_auras,
+        state, self_guid=self_guid, active_auras=active_auras, latched=latched_stand_and_fight,
     )
     if in_combat is not False:
         if (add_trial or engage_on_contact) and (encounter_fn(state, None) or stand_slow) and not me.get('ghost'):
@@ -5445,8 +5527,27 @@ def main():
     movement_rpc.last_solved_info=None
 
     add_trial=P.get('bounded_add_trial',False)
-    def _self_active_auras():
+    combat_stand_and_fight_latched=False
+    combat_stand_and_fight_logged=False
+    def _self_active_auras(st=None):
+        if st is not None and combat_rot is not None:
+            combat_rot.update(st)
         return (combat_rot.auras.get(self_guid) if combat_rot is not None else None)
+    def sync_stand_and_fight_latch(st):
+        nonlocal combat_stand_and_fight_latched,combat_stand_and_fight_logged
+        if combat_stand_and_fight_latched and should_reset_stand_and_fight_latch(st,self_guid=self_guid):
+            combat_stand_and_fight_latched=False
+            combat_stand_and_fight_logged=False
+        return combat_stand_and_fight_latched
+    def latch_stand_and_fight(info, *, guid=None):
+        nonlocal combat_stand_and_fight_latched,combat_stand_and_fight_logged
+        combat_stand_and_fight_latched=True
+        if not combat_stand_and_fight_logged:
+            combat_stand_and_fight_logged=True
+            row={**info,'epoch':time.time()}
+            if guid is not None:
+                row['guid']=guid
+            d.setdefault('stand_and_fight_events',[]).append(row)
     def encounter(state,guid):
         if jadefire_aggressive_pack():
             ids=directed_attacker_ids(state,self_guid) | ({guid} if guid else set())
@@ -5461,7 +5562,10 @@ def main():
             if add_trial else not (directed_attacker_ids(state,self_guid)-{guid})
         )
         if not ok and (guid is None or guid in directed_attacker_ids(state,self_guid)):
-            stand_slow,_=should_stand_and_fight_slowed(state,self_guid=self_guid,active_auras=_self_active_auras())
+            stand_slow,_=should_stand_and_fight_slowed(
+                state,self_guid=self_guid,active_auras=_self_active_auras(state),
+                latched=sync_stand_and_fight_latch(state),
+            )
             if stand_slow:
                 return True
         return ok
@@ -6182,7 +6286,9 @@ def main():
                         if time.monotonic()-cc_wait_since<cc_wait_budget_s:
                             time.sleep(.15);continue
                     cc_wait_since=None
-                    decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds,active_auras=_self_active_auras())
+                    decision,detail=evaluate_recovery_incoming(s,cur_here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=allow_outside_bounds,active_auras=_self_active_auras(s),latched_stand_and_fight=sync_stand_and_fight_latch(s))
+                    if decision=='engage' and detail.get('reason')=='stand_and_fight_slowed':
+                        latch_stand_and_fight({**detail,'trigger':'recovery_slowed','cursor':b.cursor})
                     if decision=='pending':
                         if pending_since is None:pending_since=time.monotonic()
                         flee_ok,_=fleeing_return_wait_eligible(s,cur_here,self_guid=self_guid,hostile=hostile)
@@ -6193,6 +6299,7 @@ def main():
                         time.sleep(.08);continue
                     d.setdefault('recovery_incoming_decisions',[]).append({'decision':decision,'cursor':b.cursor,'epoch':time.time(),**detail})
                     return ('incoming_engage' if decision=='engage' else 'incoming_retreat'),detail
+                sync_stand_and_fight_latch(s)
                 pending_since=None
                 anchor_combat_since=None
                 if combat_rot is not None:
@@ -7302,11 +7409,14 @@ def main():
                     stepped_in=stepped_in,non_closing_seconds=non_closing_s,
                     post_kill_handoff=post_kill_handoff,
                     hostile=hostile,
-                    active_auras=_self_active_auras(),
+                    active_auras=_self_active_auras(state),
                     cc_wait_elapsed=elapsed_cc,
                     cc_wait_budget=cc_wait_budget_s,
                     recent_face_rejected=recent_face_rejected,
+                    latched_stand_and_fight=sync_stand_and_fight_latch(state),
                 )
+                if action!='retreat' and detail.get('reason')=='stand_and_fight_slowed':
+                    latch_stand_and_fight({**detail,'trigger':'reconcile_slowed','cursor':b.cursor})
                 if detail.get('fleeing_wait'):
                     until=max(until,min(deadline+REFRESH_DEADLINE_GRACE_SECONDS,t_rec_start+flee_wait_budget_s))
                 if detail.get('cc_wait'):
@@ -7381,7 +7491,7 @@ def main():
                                     ref_now=estimated_position(live_u,b.stream_now())[0]
                                     if not 5<math.dist(cur_h,ref_now)<=limit or math.dist(ref_now,step_ref)>3:break
                                     if restricted_step and (state['self']['in_combat'] is not True
-                                        or evaluate_recovery_incoming(state,cur_h,escape,combat_floor(),encounter,b.stream_now())[0]!='engage'
+                                        or evaluate_recovery_incoming(state,cur_h,escape,combat_floor(),encounter,b.stream_now(),active_auras=_self_active_auras(state),latched_stand_and_fight=sync_stand_and_fight_latch(state))[0]!='engage'
                                         or not incoming_surface_clear(state,cur_h,ch,live_u,ids_now,restricted=True)):break
                                     reply=movement_rpc('bridge.follow_path',{'points':ch,'run':True})
                                     land=reply.get('result',{}).get('submittedPosition')
@@ -7392,7 +7502,7 @@ def main():
                                     d['moves'].append({'phase':'incoming_step_in','origin':cur_h,'points':committed,'actual':actual,'run':True,'cursor':b.cursor,'epoch':time.time()})
                                     moved_chunks+=1
                                     state=b.drain();here=actual
-                                    dec_chk,_=evaluate_recovery_incoming(state,here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=not inside(here))
+                                    dec_chk,_=evaluate_recovery_incoming(state,here,escape,combat_floor(),encounter,b.stream_now(),allow_outside_bounds=not inside(here),active_auras=_self_active_auras(state),latched_stand_and_fight=sync_stand_and_fight_latch(state))
                                     if dec_chk=='retreat':break
                                     live_u=next((v for v in state.get('visible_objects',[]) if v.get('guid')==step_unit['guid']),None)
                                     if live_u and math.dist(here,estimated_position(live_u,b.stream_now())[0])<=4.2:break
@@ -7562,6 +7672,30 @@ def main():
                     detail=patrol_retreat_handoff(st_h,cur_h,escape,self_guid=self_guid,
                         health_floor=combat_floor(),encounter_fn=encounter,now_ms=b.stream_now())
                     return dict(detail,cursor=b.cursor) if detail is not None else None
+                pre_retreat_latched=bool(combat_stand_and_fight_latched)
+                def _retreat_handoff(st_h,cur_h):
+                    if (single_pursuer_counterattack
+                            and stop_reason in ('unsafe hold',dry_patrol_stop)):
+                        single_det=_single_pursuer_handoff(st_h,cur_h)
+                        if single_det is not None:
+                            return single_det
+                    if stop_reason=='incoming encounter not eligible for continued combat' and pre_retreat_latched:
+                        return None
+                    sync_stand_and_fight_latch(st_h)
+                    slow_det=retreat_slowed_stand_and_fight_handoff(
+                        st_h,cur_h,escape,
+                        self_guid=self_guid,
+                        active_auras=_self_active_auras(st_h),
+                        now_ms=b.stream_now(),
+                        latched=combat_stand_and_fight_latched,
+                    )
+                    if slow_det is not None:
+                        latch_stand_and_fight(
+                            {**slow_det,'trigger':'retreat_slowed_turnaround','cursor':b.cursor},
+                            guid=slow_det.get('guid'),
+                        )
+                        return dict(slow_det,cursor=b.cursor)
+                    return None
                 def _set_pos_fl(land):
                     pos3=list(land[:3])
                     b.submitted_position=pos3
@@ -7624,8 +7758,7 @@ def main():
                     hamstring_before_fn=_ham_before if combat_rot is not None else None,
                     hamstring_mid_fn=_ham_mid if combat_rot is not None else None,
                     needs_hamstring_chunk_fn=_needs_ham if combat_rot is not None else None,
-                    incoming_handoff_fn=(_single_pursuer_handoff if single_pursuer_counterattack and not jadefire_field_only
-                                         and stop_reason in ('unsafe hold',dry_patrol_stop) else None),
+                    incoming_handoff_fn=(_retreat_handoff if not jadefire_field_only else None),
                     fallback_anchor_resume_fn=(None if strict_field_leash and not (continuous_jadefire and resume_enabled)
                                                else _run_anchor_resume),
                     record_move_fn=_rec_move_fl,
@@ -7775,6 +7908,7 @@ def main():
         while True:
             now_loop=time.monotonic()
             state=b.drain();me=state['self'];here=list(b.submitted_position[:3]);view=[]
+            sync_stand_and_fight_latch(state)
             triple_stop=triple_tick(state)
             if triple_stop=='jadefire_peel_after_one':
                 d['field_stop']=triple_stop
@@ -8161,25 +8295,24 @@ def main():
             melee_dispatch_at=None
             before=player_progress(b.state);proof=CombatOutcome(b.session_id,o['guid'],b.cursor,encounter_check=encounter if add_trial else None);start=bow_started_at or time.time()
             commit_logged=False
-            stand_and_fight_slowed=False
-            stand_and_fight_logged=False
+            stand_and_fight_slowed=bool(sync_stand_and_fight_latch(b.state))
             def on_commit(info):
                 nonlocal commit_logged
                 if not commit_logged:
                     commit_logged=True
                     d.setdefault('commit_to_kill',[]).append({**info,'epoch':time.time()})
             def on_stand_and_fight(info):
-                nonlocal stand_and_fight_slowed,stand_and_fight_logged
+                nonlocal stand_and_fight_slowed
                 stand_and_fight_slowed=True
-                if not stand_and_fight_logged:
-                    stand_and_fight_logged=True
-                    d.setdefault('stand_and_fight_events',[]).append({**info,'guid':o['guid'],'epoch':time.time()})
+                latch_stand_and_fight(info,guid=o['guid'])
             fight_health_floor=(
                 post_kill_anti_burst_floor(((b.state or {}).get('self') or {}).get('max_health') or 0,base_floor=combat_floor())
                 if active_post_kill_handoff else combat_floor()
             )
             def refresh():
+                nonlocal stand_and_fight_slowed
                 s=b.state
+                stand_and_fight_slowed=bool(sync_stand_and_fight_latch(s))
                 decision=triple_tick(s)
                 if decision:raise DispatchStop(decision,{'cursor':b.cursor})
                 if observe_three(s,'melee'):
@@ -8189,8 +8322,9 @@ def main():
                 stopped,dead_target=evaluate_refresh_guard(
                     s,o['guid'],current,b.stream_now(),deadline,time.monotonic(),
                     fight_health_floor,bool(P.get('progression')),encounter,b.cursor,
-                    on_commit=on_commit,active_auras=_self_active_auras(),
-                    on_stand_and_fight=on_stand_and_fight)
+                    on_commit=on_commit,active_auras=_self_active_auras(s),
+                    on_stand_and_fight=on_stand_and_fight,
+                    latched_stand_and_fight=combat_stand_and_fight_latched)
                 if stopped is not None:
                     reason,detail=stopped
                     d['attack_stop_reason']=dict(detail,branch=reason)
@@ -8218,6 +8352,13 @@ def main():
                         tgt_d=next((v for v in s_d.get('visible_objects',()) if v.get('guid')==o['guid']),None)
                         if tgt_d and int(me_d.get('health') or 0)>int(tgt_d.get('health') or 0)>0:
                             disp_floor=0
+                    if disp_floor>0:
+                        disp_slow,_=should_stand_and_fight_slowed(
+                            b.state,self_guid=self_guid,active_auras=_self_active_auras(b.state),
+                            latched=sync_stand_and_fight_latch(b.state),
+                        )
+                        if disp_slow:
+                            disp_floor=0
                     stopped,telemetry=evaluate_dispatch_guard(
                         b.state,o['guid'],params['guid'],b.submitted_position[:3],b.stream_now,
                         deadline,time.monotonic(),contact,escape,anchor,hostile,add_trial,handoff,
@@ -8235,12 +8376,13 @@ def main():
                 return b.rpc(method,params)
             def combat_tick(st,tgt,dist):
                 nonlocal stand_and_fight_slowed
+                stand_and_fight_slowed=bool(sync_stand_and_fight_latch(st))
                 ids=directed_attacker_ids(st,self_guid)
                 if jadefire_aggressive_pack() and len(ids)>=4:
                     raise DispatchStop('jadefire_four_attackers',{'cursor':b.cursor,'directed_attackers':sorted(ids)})
                 maybe_drink_emergency_potion(st,'combat_tick')
                 if not stand_and_fight_slowed:
-                    st_slow,st_info=should_stand_and_fight_slowed(st,self_guid=self_guid,active_auras=_self_active_auras())
+                    st_slow,st_info=should_stand_and_fight_slowed(st,self_guid=self_guid,active_auras=_self_active_auras(st))
                     if st_slow and (len(ids)>max_simultaneous_attackers() or int((st.get('self') or {}).get('health') or 0)<=fight_health_floor):
                         on_stand_and_fight({**st_info,'trigger':'combat_tick','cursor':b.cursor})
                 if combat_rot is not None:
@@ -8309,7 +8451,8 @@ def main():
                 break
             if terminal.terminal=='dead' and jadefire_committed_pack(state,now=b.stream_now()):
                 b.target=None;continue
-            post_stand_slow,_=should_stand_and_fight_slowed(state,self_guid=self_guid,active_auras=_self_active_auras())
+            post_latched=sync_stand_and_fight_latch(state)
+            post_stand_slow,_=should_stand_and_fight_slowed(state,self_guid=self_guid,active_auras=_self_active_auras(state),latched=post_latched)
             if terminal.recovery_required and not post_kill_low_hp_safe(state,terminal,self_guid=self_guid) and not (post_stand_slow and set(terminal.reasons)<={'actual100'}):
                 if not after.get('ghost') and (after.get('health') or 0)>0:
                     d['field_stop']='combat_recovery_retreat'
@@ -8324,7 +8467,8 @@ def main():
                     add_trial=bool(add_trial),
                     engage_on_contact=bool(P.get('engage_on_contact_trial')),
                     encounter_fn=encounter,
-                    active_auras=_self_active_auras(),
+                    active_auras=_self_active_auras(state),
+                    latched_stand_and_fight=post_latched,
                 )
                 if action in ('combat_handoff','pre_combat_attacker_handoff'):
                     if result['outcome']=='face_rejected':
@@ -8363,7 +8507,8 @@ def main():
                 if (add_trial or P.get('engage_on_contact_trial')):
                     can_handoff, low_hp_handoff = should_handoff_post_kill_attacker(
                         state, self_guid=self_guid, encounter_fn=encounter, base_floor=combat_floor(),
-                        active_auras=_self_active_auras(),
+                        active_auras=_self_active_auras(state),
+                        latched_stand_and_fight=post_latched,
                     )
                     if can_handoff:
                         post_kill_low_hp_handoff = bool(low_hp_handoff)

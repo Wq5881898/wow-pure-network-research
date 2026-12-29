@@ -4311,6 +4311,232 @@ class ReusableRectangleTests(unittest.TestCase):
         )
         self.assertEqual(act_el, 'retreat')
 
+    def test_stand_and_fight_slowed_latch_persists_across_slow_expiry_and_resets_on_ooc_or_elite_overlevel(self):
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure('fixture_slow_latch', ROOT / 'data/stages/43_46_tanaris_manual.json', char_guid='14')
+
+        here = [-8379.77, -4260.91, 12.34]
+        escape = {'origin': list(here), 'points': [dict(zip('xyz', here)), {'x': -8350.0, 'y': -4260.0, 'z': 11.2}]}
+        proof = types.SimpleNamespace(terminal='alive', recovery_required=False, reasons=())
+
+        def mk_state(self_hp, mobs, *, run_speed=7.0, rooted=False, in_combat=True, ghost=False):
+            vis = []
+            evs = []
+            for idx, (guid, entry, lv, hp, rank) in enumerate(mobs, 1):
+                vis.append({
+                    'guid': guid, 'type_id': 3, 'entry': entry, 'level': lv, 'rank': rank,
+                    'health': hp, 'max_health': 2310, 'health_transmitted': True,
+                    'in_combat': in_combat, 'target_guid': '14' if in_combat else None,
+                    'movement': {'position_xyzo': [here[0] + 2.5, here[1], here[2], 0.0]},
+                })
+                if in_combat:
+                    evs.append({'sequence': idx, 'kind': 'attack_start', 'attack': {'attacker_guid': guid, 'target_guid': '14'}})
+            return {
+                'self': {
+                    'guid': '14', 'level': 43, 'health': self_hp, 'max_health': 2131,
+                    'in_combat': in_combat, 'ghost': ghost, 'run_speed': run_speed, 'rooted': rooted,
+                },
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': vis,
+                'event_log': evs,
+            }
+
+        # 1) r1_s1 replay: slow triggers stand-and-fight vs 3 ordinary mobs, then slow expires 0.94s later (run_speed=7.0).
+        # With latch=True, evaluate_refresh_guard MUST NOT retreat with refresh_multi_attacker_retreat!
+        three_ord = [('m1', 5420, 46, 533, 0), ('m2', 5426, 44, 1800, 0), ('m3', 5423, 44, 1900, 0)]
+        st_r1_slow = mk_state(1340, three_ord, run_speed=3.5)
+        latched_events = []
+        stopped_r1_1, _ = worker.evaluate_refresh_guard(
+            st_r1_slow, 'm1', proof, 1000, 9999.0, 100.0, 760, True, lambda s, g: False, 2885,
+            on_stand_and_fight=latched_events.append, latched_stand_and_fight=False,
+        )
+        self.assertIsNone(stopped_r1_1)
+        self.assertEqual(len(latched_events), 1)
+
+        st_r1_clear = mk_state(1340, three_ord, run_speed=7.0, rooted=False)
+        stopped_r1_2, _ = worker.evaluate_refresh_guard(
+            st_r1_clear, 'm1', proof, 1940, 9999.0, 101.0, 760, True, lambda s, g: False, 2905,
+            latched_stand_and_fight=True,
+        )
+        self.assertIsNone(stopped_r1_2)
+
+        # 2) r2_s1 replay: 2 Lv44 Scorpid Tail Lashers; rooted/dazed at low HP triggers latch, then 0.5s later Daze clears at HP=356 <= 426.
+        two_lashers = [('s1', 5423, 44, 1192, 0), ('s2', 5423, 44, 2139, 0)]
+        st_r2_root = mk_state(410, two_lashers, run_speed=7.0, rooted=True)
+        low_events = []
+        stopped_r2_1, _ = worker.evaluate_refresh_guard(
+            st_r2_root, 's1', proof, 2000, 9999.0, 200.0, 760, True, lambda s, g: True, 4700,
+            on_stand_and_fight=low_events.append, latched_stand_and_fight=False,
+        )
+        self.assertIsNone(stopped_r2_1)
+        self.assertTrue(any(e.get('trigger') == 'low_health' for e in low_events))
+
+        st_r2_clear = mk_state(356, two_lashers, run_speed=7.0, rooted=False)
+        stopped_r2_2, _ = worker.evaluate_refresh_guard(
+            st_r2_clear, 's1', proof, 2500, 9999.0, 200.5, 760, True, lambda s, g: True, 4766,
+            latched_stand_and_fight=True,
+        )
+        self.assertIsNone(stopped_r2_2)
+
+        # Handoff / recovery / post-kill also respect the latch even when slow has temporarily expired.
+        self.assertEqual(
+            worker.classify_non_dead_post_fight(
+                st_r2_clear, self_guid='14', progression=True, healthy=False,
+                add_trial=True, engage_on_contact=True, encounter_fn=lambda s, g: False,
+                latched_stand_and_fight=True,
+            ),
+            'combat_handoff',
+        )
+        dec_rec, det_rec = worker.evaluate_recovery_incoming(
+            st_r2_clear, here, escape, 760, lambda s, g: False, 2500,
+            allow_outside_bounds=True, latched_stand_and_fight=True,
+        )
+        self.assertEqual((dec_rec, det_rec['reason']), ('engage', 'stand_and_fight_slowed'))
+        self.assertTrue(det_rec.get('latched'))
+        act_rec, _ = worker.evaluate_reconcile_incoming_action(
+            st_r2_clear, here, escape, self_guid='14', health_floor=760,
+            encounter_fn=lambda s, g: False, now_ms=2500, allow_outside_bounds=True,
+            latched_stand_and_fight=True,
+        )
+        self.assertEqual(act_rec, 'contact')
+        self.assertEqual(
+            worker.should_handoff_post_kill_attacker(
+                st_r2_clear, self_guid='14', encounter_fn=lambda s, g: False, base_floor=760,
+                latched_stand_and_fight=True,
+            ),
+            (True, True),
+        )
+
+        # 3) Safety release: elite or over-level (> 43 + 4 = 48) MUST break latch and allow retreat; OOC resets latch!
+        st_elite = mk_state(1200, [('m1', 5423, 44, 1500, 0), ('e1', 5423, 44, 5000, 1)], run_speed=7.0)
+        self.assertTrue(worker.should_reset_stand_and_fight_latch(st_elite, self_guid='14'))
+        stopped_el, _ = worker.evaluate_refresh_guard(
+            st_elite, 'm1', proof, 3000, 9999.0, 201.0, 760, True, lambda s, g: False, 4800,
+            latched_stand_and_fight=True,
+        )
+        self.assertIsNotNone(stopped_el)
+        self.assertEqual(stopped_el[0], 'refresh_multi_attacker_retreat')
+
+        st_over = mk_state(1200, [('m1', 5423, 48, 2500, 0), ('m2', 5423, 44, 1500, 0)], run_speed=7.0)
+        self.assertTrue(worker.should_reset_stand_and_fight_latch(st_over, self_guid='14'))
+        stopped_ov, _ = worker.evaluate_refresh_guard(
+            st_over, 'm1', proof, 3000, 9999.0, 201.0, 760, True, lambda s, g: False, 4801,
+            latched_stand_and_fight=True,
+        )
+        self.assertIsNotNone(stopped_ov)
+        self.assertEqual(stopped_ov[0], 'refresh_multi_attacker_retreat')
+
+        # Still latched during active ordinary combat, cleared once OOC or dead
+        self.assertFalse(worker.should_reset_stand_and_fight_latch(st_r2_clear, self_guid='14'))
+        st_ooc = mk_state(900, [], run_speed=7.0, in_combat=False)
+        self.assertTrue(worker.should_reset_stand_and_fight_latch(st_ooc, self_guid='14'))
+
+    def test_mid_retreat_daze_or_slow_triggers_stand_and_fight_turnaround_in_field_leash(self):
+        orig_cfg = (worker.RUN, worker.PLAN)
+        self.addCleanup(worker.configure, *orig_cfg)
+        worker.configure('fixture_retreat_slow_turn', ROOT / 'data/stages/43_46_tanaris_manual.json', char_guid='14')
+
+        p0 = [-8061.5, -4056.374, 9.49135]
+        p1 = [-8041.5, -4056.374, 9.49135]
+        anchor = [-7168.0, -3778.0, 8.46135]
+        pos = list(p0)
+        esc_box = {
+            'esc': {
+                'origin': list(p0),
+                'safe_anchor': list(anchor),
+                'points': [{'x': p0[0], 'y': p0[1], 'z': p0[2]}, {'x': p1[0], 'y': p1[1], 'z': p1[2]}, {'x': anchor[0], 'y': anchor[1], 'z': anchor[2]}],
+            }
+        }
+        drains = {'n': 0}
+
+        def mk_retreat_state(run_speed, mobs, cur_pos):
+            vis = [
+                {
+                    'guid': g, 'type_id': 3, 'entry': ent, 'level': lv, 'rank': rk,
+                    'health': hp, 'max_health': 2200, 'health_transmitted': True,
+                    'in_combat': True, 'target_guid': '14',
+                    'movement': {'position_xyzo': [cur_pos[0] - 4.0, cur_pos[1], cur_pos[2], 0.0]},
+                }
+                for g, ent, lv, hp, rk in mobs
+            ]
+            evs = [{'sequence': i, 'kind': 'attack_start', 'attack': {'attacker_guid': g, 'target_guid': '14'}} for i, (g, *_) in enumerate(mobs, 1)]
+            return {
+                'self': {
+                    'guid': '14', 'level': 43, 'health': 1200, 'max_health': 2131,
+                    'in_combat': True, 'ghost': False, 'run_speed': run_speed, 'rooted': False,
+                },
+                'transport_poll': {'caught_up': True},
+                'errors': [],
+                'visible_objects': vis,
+                'event_log': evs,
+            }
+
+        three_ord = [('m1', 5420, 45, 1900, 0), ('m2', 5420, 46, 2200, 0), ('m3', 5429, 43, 1600, 0)]
+
+        def drain_fn():
+            drains['n'] += 1
+            # First drain (before chunk 0): normal 7.0 speed -> retreat starts.
+            # Second drain (after chunk 0): hit with 1604 Dazed (run_speed=3.5) -> must turn around and latch!
+            spd = 7.0 if drains['n'] <= 1 else 3.5
+            return mk_retreat_state(spd, three_ord, pos)
+
+        def rpc_fn(method, params):
+            if method == 'bridge.follow_path':
+                end = params['points'][-1]
+                return {'result': {'submittedPosition': [end['x'], end['y'], end['z'], 0.0]}}
+            return {'result': {}}
+
+        latched_flag = {'v': False}
+
+        def handoff_fn(st_h, cur_h):
+            det = worker.retreat_slowed_stand_and_fight_handoff(
+                st_h, cur_h, esc_box['esc'], self_guid='14', now_ms=1000, latched=latched_flag['v'],
+            )
+            if det is not None:
+                latched_flag['v'] = True
+            return det
+
+        now_c = {'t': 100.0}
+        resumed, rec = worker.execute_field_leash_retreat_and_resume(
+            reason='combat_recovery_retreat',
+            kills_so_far=0,
+            anchor=anchor,
+            self_guid='14',
+            hostile={5420, 5429},
+            deadline=500.0,
+            stop_requested={'reason': None},
+            get_pos=lambda: pos,
+            set_pos=lambda land: pos.__setitem__(slice(None), list(land[:3])),
+            get_escape=lambda: esc_box['esc'],
+            set_escape=lambda e: esc_box.__setitem__('esc', e),
+            drain_fn=drain_fn,
+            rpc_fn=rpc_fn,
+            stream_now_fn=lambda: 1000.0,
+            wait_recovery_fn=lambda *a, **kw: ('ready', {}),
+            return_to_bounds_fn=lambda: (True, {}),
+            inside_fn=lambda pt: True,
+            incoming_handoff_fn=handoff_fn,
+            clock=lambda: now_c['t'],
+            wall_clock=lambda: 1798580000.0,
+            sleep=lambda s: now_c.__setitem__('t', now_c['t'] + s),
+        )
+        self.assertTrue(resumed)
+        self.assertEqual(rec['status'], 'resumed_incoming_engage')
+        self.assertEqual(rec['chunks_retreated'], 1)
+        self.assertTrue(latched_flag['v'])
+        self.assertEqual(rec['retreat_incoming']['reason'], 'stand_and_fight_slowed')
+        self.assertEqual(rec['retreat_incoming']['slow_reason'], 'run_speed_slowed')
+
+        # Elite attacker mid-retreat while slowed MUST NOT turn around (retreat continues!)
+        st_elite_slow = mk_retreat_state(3.5, [('m1', 5420, 45, 1900, 0), ('e1', 5420, 45, 5000, 1)], pos)
+        self.assertIsNone(
+            worker.retreat_slowed_stand_and_fight_handoff(
+                st_elite_slow, pos, esc_box['esc'], self_guid='14', now_ms=1000, latched=True,
+            )
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
