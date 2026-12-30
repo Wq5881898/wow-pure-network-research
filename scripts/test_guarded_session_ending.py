@@ -64,6 +64,22 @@ class EndingTests(unittest.TestCase):
         self.assertFalse(result['transport_closed'])
         backend.close.assert_not_called()
 
+    def test_temp_airborne_reason3_out_of_combat_breaks_deadloop(self):
+        backend = Mock()
+        backend.observe.return_value = Observation(2311, in_combat=False)
+        reason3 = {
+            'status': 'resolved',
+            'initial_self': {'health': 2311, 'ghost': False, 'in_combat': False},
+            'logout': {'error': 'logout rejected', 'reply': {'error': {'data': {'reason': 3}}}},
+        }
+        with patch('agent_wow_exit_recovery.close_session', return_value=reason3):
+            result = finish_session(backend, report={}, budget_seconds=60,
+                                    hold_ownership=True, clock=Clock(), sleep=sleeper)
+        self.assertTrue(result['transport_closed'])
+        self.assertEqual(result['closed_after'], 'temp_airborne_logout_reason3_workaround')
+        self.assertEqual(result['attempt_count'], 10)
+        backend.close.assert_called_once_with()
+
 
 class TravelRunnerTests(unittest.TestCase):
     def backend(self):

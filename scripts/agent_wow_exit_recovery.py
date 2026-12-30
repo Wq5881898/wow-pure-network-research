@@ -853,6 +853,10 @@ def finish_session(backend, *, report, budget_seconds=120, poll_interval=0.5,
         raise ValueError('supervision budget and poll interval must be positive')
     deadline = clock() + budget_seconds
     attempts = []
+    # TEMPORARY WORKAROUND (2026-12-31): break out of infinite out-of-combat
+    # logout rejection (reason 3 = MOVEMENTFLAG_FALLING after 0x0EF knockback)
+    # until the official physics-engine knockback landing fix is deployed.
+    consecutive_airborne_logout_rejects = 0
     result = {'status': 'requires_supervision', 'transport_closed': False,
               'attempts': attempts, 'attempt_count': 0, 'windows_expired': 0}
     report['session_ending'] = result
@@ -890,6 +894,26 @@ def finish_session(backend, *, report, budget_seconds=120, poll_interval=0.5,
                 result.update(status='closed', transport_closed=True,
                               closed_after='logout' if logout_closed else 'death_or_ghost')
                 break
+            # TEMPORARY WORKAROUND (2026-12-31): out-of-combat reason=3 airborne
+            # logout rejection loop guard (no fabricated landing packets).
+            init_self = final.get('initial_self') or {}
+            logout_err = ((final.get('logout') or {}).get('reply') or {}).get('error') or {}
+            logout_reason = (logout_err.get('data') or {}).get('reason')
+            if (final.get('status') == 'resolved'
+                    and init_self.get('in_combat') is False
+                    and init_self.get('ghost') is False
+                    and logout_reason == 3):
+                consecutive_airborne_logout_rejects += 1
+                if consecutive_airborne_logout_rejects >= 10:
+                    backend.close()
+                    result.update(
+                        status='closed',
+                        transport_closed=True,
+                        closed_after='temp_airborne_logout_reason3_workaround',
+                    )
+                    break
+            else:
+                consecutive_airborne_logout_rejects = 0
         except Exception as exc:  # Preserve ownership on observation/recovery errors.
             attempts.append({'error': f'{type(exc).__name__}: {exc}'})
             result['attempt_count'] += 1
