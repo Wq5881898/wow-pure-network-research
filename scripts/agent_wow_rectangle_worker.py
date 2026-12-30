@@ -5487,6 +5487,83 @@ def main():
         else ('map_only' if surface_solver else 'disabled')
     )
 
+    def _temp_settle_airborne_knockback():
+        """TEMPORARY WORKAROUND (2026-12-31): settle 0x0EF knockback airborne state
+        via the real parabolic gravity solver until the official engine fix lands."""
+        if surface_solver is None or not hasattr(surface_solver, 'solve_fall_segment'):
+            return False
+        import base64 as _b64, struct as _struct
+        vcos, vsin, hspd, wire_z = 0.0, 0.0, 0.0, 0.0
+        kb_seq = None
+        for pkt in reversed(getattr(b, 'packets', None) or []):
+            if int(pkt.get('opcode') or 0) != 0x0EF:
+                continue
+            b64 = pkt.get('payload_base64') or ''
+            if not b64:
+                continue
+            raw = _b64.b64decode(b64)
+            if len(raw) < 22:
+                continue
+            mask = raw[0]
+            off = 1
+            pg = 0
+            for bit in range(8):
+                if mask & (1 << bit):
+                    if off >= len(raw):
+                        pg = -1
+                        break
+                    pg |= raw[off] << (bit * 8)
+                    off += 1
+            if str(pg) != str(self_guid) or off + 20 > len(raw):
+                continue
+            _ctr, vcos, vsin, hspd, wire_z = _struct.unpack_from('<Iffff', raw, off)
+            kb_seq = pkt.get('sequence')
+            break
+        cur = list((b.submitted_position or b.observed_position)[:3])
+        if hspd > 1e-4 and (abs(vcos) > 1e-4 or abs(vsin) > 1e-4):
+            target_xyz = [cur[0] + vcos * 20.0, cur[1] + vsin * 20.0, cur[2]]
+        else:
+            target_xyz = [cur[0], cur[1], cur[2] - 20.0]
+        steps, end_fstate, land_ev = surface_solver.solve_fall_segment(
+            cur, target_xyz, xy_speed=float(hspd), initial_vz=float(-wire_z), allow_swim=True
+        )
+        if not steps or not bool(steps[0].get('falling')):
+            return False
+        vpts = [{'x': st['x'], 'y': st['y'], 'z': st['z']} for st in steps]
+        vswim = [bool(st.get('swim')) for st in steps]
+        vfall = [bool(st.get('falling')) for st in steps]
+        from agent_wow_surface import chunk_solved_path as _chunk_solved_path
+        subchunks = _chunk_solved_path(vpts, origin=cur, swim_flags=vswim, fall_flags=vfall, target_length=50.0)
+        offset = 0
+        settled_ok = False
+        for sc_pts, sc_swim, sc_fall, _, _ in subchunks:
+            arc = steps[offset:offset + len(sc_pts)]
+            offset += len(sc_pts)
+            sc_params = {'points': sc_pts, 'run': True}
+            if any(sc_swim):
+                sc_params['swimSegments'] = sc_swim
+            if any(sc_fall):
+                sc_params['fallSegments'] = sc_fall
+                sc_params['fallStepMs'] = [s['step_ms'] for s in arc]
+                sc_params['fallZspeeds'] = [-s['vz'] if s['falling'] else 0.0 for s in arc]
+            rep = b.rpc('bridge.follow_path', sc_params)
+            if 'error' in rep:
+                d.setdefault('temp_knockback_settles', []).append({
+                    'seq': kb_seq, 'origin': cur, 'hspd': hspd, 'wire_z': wire_z,
+                    'ok': False, 'error': str(rep.get('error')),
+                })
+                return False
+            sub_p = (rep.get('result') or {}).get('submittedPosition')
+            if sub_p is not None:
+                b.submitted_position = [float(sub_p[0]), float(sub_p[1]), float(sub_p[2])]
+                settled_ok = True
+        b.fall_state = end_fstate
+        d.setdefault('temp_knockback_settles', []).append({
+            'seq': kb_seq, 'origin': cur, 'landed': list(b.submitted_position[:3]),
+            'hspd': hspd, 'wire_z': wire_z, 'steps': len(steps), 'land_ev': land_ev, 'ok': settled_ok,
+        })
+        return settled_ok
+
     def movement_rpc(method, params):
         if method!='bridge.follow_path':
             return b.rpc(method,params)
@@ -5510,6 +5587,25 @@ def main():
             dismount_before_swim_fn=_dismount_before_swim,
             drain_between_chunks_fn=b.drain,
         )
+        # TEMPORARY WORKAROUND (2026-12-31): if 0x0EF knockback left the bridge
+        # airborne, settle the real parabolic landing arc and retry once.
+        if (isinstance(reply, dict)
+                and 'airborne continuation requires fresh gravity solution' in str(reply.get('error') or '')
+                and _temp_settle_airborne_knockback()):
+            origin = list(b.submitted_position[:3])
+            reply,solved_info=send_solved_follow_path(
+                b,
+                params.get('points') or [],
+                run=bool(params.get('run',True)),
+                origin=origin,
+                target_length=50.0,
+                allow_swim=bool(P.get('allow_water_nav')),
+                enable_gravity=gravity_enabled_by_env(),
+                extra_params=extra,
+                liquid=liquid,
+                dismount_before_swim_fn=_dismount_before_swim,
+                drain_between_chunks_fn=b.drain,
+            )
         movement_rpc.last_solved_info=solved_info
         if solved_info.get('solved'):
             st=d.setdefault('surface_stats',{'calls':0,'map_snapped':0,'vmap_snapped':0,'fallback_nav':0,'wade_points':0,'fall_events':0,'steep_count':0,'max_z_delta':0.0})
