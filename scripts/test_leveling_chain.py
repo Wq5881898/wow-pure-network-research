@@ -780,6 +780,90 @@ class ChainSupervisorTests(unittest.TestCase):
             self.assertTrue(any(math.hypot(p[0] - (-7080.0), p[1] - (-3755.0)) < 1.0 for p in tail_pts))
             self.assertIn('--follow-corridor', captured_cmd)
 
+    def test_default_corpse_recover_falls_back_to_2hop_ghost_relay_on_corridor_reject(self):
+        import math
+        import types
+        from unittest import mock
+
+        stage_path = Path(__file__).resolve().parents[1] / 'data/stages/43_46_tanaris_manual.json'
+        spec = json.loads(stage_path.read_text(encoding='utf-8'))
+        ghost_gy = [-8591.8, -3629.76, 13.5564]
+        corpse_pos = [-8356.3, -3806.44, 9.94665]
+        # Reject single-hop ghost->reclaim and the first 2 closest patrol relays, accept the 3rd relay
+        accepted_relay = [-8447.73, -3809.43, 11.22423]
+        queried_pairs = []
+
+        def fake_query(start, end, map_id=1):
+            s = list(map(float, start[:3]))
+            e = list(map(float, end[:3]))
+            queried_pairs.append((s, e))
+            if math.dist(s, ghost_gy) < 1.0:
+                if math.dist(e, accepted_relay) > 1.0:
+                    raise RuntimeError('detour nav path rejected: surface walk left planned corridor')
+            mid = [(s[i] + e[i]) / 2.0 for i in range(3)]
+            return [s, mid, e]
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_cache = Path(td) / '.cache'
+            fake_results = Path(td) / 'results'
+            fake_results.mkdir(parents=True, exist_ok=True)
+            rid = 'unit_tanaris_ghost_2hop_relay'
+            report_file = fake_results / f'corpse_recovery_{rid}.json'
+            report_file.write_text(json.dumps({
+                'status': 'recovered_and_safe',
+                'revived': True,
+                'corpse': {'position': corpse_pos, 'map': 1},
+                'after': {'health': 2131, 'ghost': False},
+            }), encoding='utf-8')
+
+            captured_cmd = []
+            def fake_run(cmd, **kw):
+                captured_cmd.extend(cmd)
+                return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+            with mock.patch.object(lc, 'ROOT', Path(td)), \
+                 mock.patch.object(lc, 'CACHE', fake_cache), \
+                 mock.patch.object(lc, 'RESULTS', fake_results), \
+                 mock.patch.object(lc, 'query_live_corpse', return_value={'position': corpse_pos, 'map': 1}), \
+                 mock.patch.object(lc, '_query_detour_surface_path', side_effect=fake_query), \
+                 mock.patch.object(lc.subprocess, 'run', side_effect=fake_run):
+                res = lc.default_corpse_recover(
+                    stage_path, rid, char_guid='14',
+                    db_state={'position': ghost_gy, 'map': 1},
+                    spec=spec,
+                )
+
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['ghost_corridor_source'], 'stage_waypoint_2hop')
+            self.assertIsNotNone(res['ghost_relay'])
+            self.assertLessEqual(math.dist(res['ghost_relay']['relay_point'], accepted_relay), 0.1)
+            self.assertGreaterEqual(res['ghost_relay']['candidates_tried'], 2)
+            prefix_pts = json.loads((Path(td) / res['corridors']['prefix']).read_text(encoding='utf-8'))['path']
+            self.assertLessEqual(math.dist(prefix_pts[0], ghost_gy), 0.1)
+            self.assertTrue(any(math.dist(p, accepted_relay) < 0.1 for p in prefix_pts))
+            self.assertLessEqual(math.dist(prefix_pts[-1], res['reclaim_point']), 0.1)
+            self.assertIn('--follow-corridor', captured_cmd)
+
+            # When all relays also fail, original single-hop error is re-raised
+            def always_fail_ghost(start, end, map_id=1):
+                if math.dist(start[:3], ghost_gy) < 1.0:
+                    raise RuntimeError('detour nav path rejected: surface walk left planned corridor')
+                s = list(map(float, start[:3]))
+                e = list(map(float, end[:3]))
+                return [s, [(s[i] + e[i]) / 2.0 for i in range(3)], e]
+
+            with mock.patch.object(lc, 'ROOT', Path(td)), \
+                 mock.patch.object(lc, 'CACHE', fake_cache), \
+                 mock.patch.object(lc, 'RESULTS', fake_results), \
+                 mock.patch.object(lc, 'query_live_corpse', return_value={'position': corpse_pos, 'map': 1}), \
+                 mock.patch.object(lc, '_query_detour_surface_path', side_effect=always_fail_ghost):
+                with self.assertRaisesRegex(RuntimeError, 'surface walk left planned corridor'):
+                    lc.default_corpse_recover(
+                        stage_path, rid + '_fail', char_guid='14',
+                        db_state={'position': ghost_gy, 'map': 1},
+                        spec=spec,
+                    )
+
 
 if __name__ == '__main__':
     unittest.main()

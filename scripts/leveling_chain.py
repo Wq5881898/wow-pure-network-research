@@ -609,6 +609,109 @@ def _build_corpse_retreat_via_base_back(
     return None
 
 
+def _extract_stage_waypoint_candidates(stage_spec):
+    """Collect real stage waypoints from patrol / base.back / base.out / base.outbound / out_via / back_via."""
+    if not isinstance(stage_spec, dict):
+        return []
+    base = stage_spec.get('base') if isinstance(stage_spec.get('base'), dict) else {}
+    sources = (
+        stage_spec.get('patrol'),
+        base.get('back'),
+        base.get('outbound'),
+        base.get('out'),
+        stage_spec.get('back_via'),
+        stage_spec.get('out_via'),
+    )
+    pts = []
+    for seq in sources:
+        if not isinstance(seq, list):
+            continue
+        for p in seq:
+            if isinstance(p, (list, tuple)) and len(p) >= 3:
+                pts.append([float(p[0]), float(p[1]), float(p[2])])
+            elif isinstance(p, dict) and all(k in p for k in ('x', 'y', 'z')):
+                pts.append([float(p['x']), float(p['y']), float(p['z'])])
+    return pts
+
+
+def _build_ghost_inbound_via_relay(
+    ghost_pos,
+    reclaim_pt,
+    stage_spec,
+    *,
+    map_id=1,
+    query_fn=_query_detour_surface_path,
+    max_candidates=12,
+    min_relay_spacing=20.0,
+    min_endpoint_clearance=15.0,
+):
+    """Build a strict 2-hop Detour ghost path ghost_pos -> relay -> reclaim_pt using real stage waypoints.
+
+    Used only as a fallback when single-hop Detour from graveyard to corpse is rejected
+    (e.g. `surface walk left planned corridor` across sand dunes). Never fabricates coordinates
+    and never uses a Spirit Healer.
+    """
+    ghost = [float(ghost_pos[0]), float(ghost_pos[1]), float(ghost_pos[2])]
+    reclaim = [float(reclaim_pt[0]), float(reclaim_pt[1]), float(reclaim_pt[2])]
+    raw_pts = _extract_stage_waypoint_candidates(stage_spec)
+    if not raw_pts:
+        return None
+
+    eligible = [
+        pt for pt in raw_pts
+        if math.dist(ghost, pt) > float(min_endpoint_clearance)
+        and math.dist(pt, reclaim) > float(min_endpoint_clearance)
+    ]
+    if not eligible:
+        return None
+
+    ranked = sorted(eligible, key=lambda pt: math.dist(ghost, pt) + math.dist(pt, reclaim))
+    candidates = []
+    for pt in ranked:
+        if any(math.dist(pt, prev) < float(min_relay_spacing) for prev in candidates):
+            continue
+        candidates.append(pt)
+        if len(candidates) >= int(max_candidates):
+            break
+
+    tried = 0
+    for relay_pt in candidates:
+        tried += 1
+        try:
+            leg1 = query_fn(ghost, relay_pt, map_id=map_id)
+        except Exception:
+            continue
+        if not leg1 or len(leg1) < 2:
+            continue
+        if math.dist(leg1[0][:3], ghost) > 1.0 or math.dist(leg1[-1][:3], relay_pt) > 1.0:
+            continue
+        relay_actual = [float(leg1[-1][0]), float(leg1[-1][1]), float(leg1[-1][2])]
+        try:
+            leg2 = query_fn(relay_actual, reclaim, map_id=map_id)
+        except Exception:
+            continue
+        if not leg2 or len(leg2) < 2:
+            continue
+        if math.dist(leg2[0][:3], relay_actual) > 1.0 or math.dist(leg2[-1][:3], reclaim) > 1.0:
+            continue
+        raw_stitched = [list(map(float, p[:3])) for p in leg1[:-1]] + [
+            list(map(float, p[:3])) for p in leg2
+        ]
+        stitched = []
+        for pt in raw_stitched:
+            if not stitched or math.dist(stitched[-1], pt) > 1e-4:
+                stitched.append(pt)
+        if len(stitched) >= 2 and math.dist(stitched[-1], reclaim) <= 1.0:
+            return stitched, {
+                'relay_point': relay_actual,
+                'candidate_point': relay_pt,
+                'leg1_points': len(leg1),
+                'leg2_points': len(leg2),
+                'candidates_tried': tried,
+            }
+    return None
+
+
 def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=None, spec=None,
                            reclaim_via=None, ghost_via=()):
     """Run Detour-only corpse recovery via scripts/corpse_recovery_run.py (never uses Spirit Healer)."""
@@ -680,7 +783,11 @@ def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=No
             if math.dist(path[0], retreat_path[-1]) > .55 or math.dist(path[-1], stop) > .55:
                 raise ValueError('reviewed corpse retreat endpoint moved')
             retreat_path.extend([*path[1:-1], stop])
+    ghost_corridor_source = 'direct_detour'
+    ghost_relay_info = None
     if ghost_via or reclaim_via is not None:
+        if ghost_via:
+            ghost_corridor_source = 'reviewed_ghost_via'
         prefix_path = [ghost_pos]
         for stop in [*ghost_via, reclaim_pt]:
             path = _query_detour_surface_path(prefix_path[-1], stop, map_id=map_id)
@@ -688,7 +795,16 @@ def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=No
                 raise ValueError('reviewed ghost path endpoint moved')
             prefix_path.extend([*path[1:-1], stop])
     else:
-        prefix_path = _query_detour_surface_path(ghost_pos, reclaim_pt, map_id=map_id)
+        try:
+            prefix_path = _query_detour_surface_path(ghost_pos, reclaim_pt, map_id=map_id)
+        except Exception as direct_exc:
+            via_relay = _build_ghost_inbound_via_relay(
+                ghost_pos, reclaim_pt, stage_spec, map_id=map_id, query_fn=_query_detour_surface_path,
+            )
+            if via_relay is None:
+                raise direct_exc
+            prefix_path, ghost_relay_info = via_relay
+            ghost_corridor_source = 'stage_waypoint_2hop'
     tail_path = list(reversed(retreat_path))
     road_path = [reclaim_pt]
 
@@ -728,6 +844,8 @@ def default_corpse_recover(plan_path, recovery_run_id, *, char_guid, db_state=No
         'returncode': proc.returncode,
         'report_path': str(report_path),
         'corridors': {'prefix': prefix_rel, 'road': road_rel, 'tail': tail_rel},
+        'ghost_corridor_source': ghost_corridor_source,
+        'ghost_relay': ghost_relay_info,
         'retreat_corridor_source': retreat_corridor_source,
         'corridor_join': corridor_join_info,
         'status': report.get('status'),
